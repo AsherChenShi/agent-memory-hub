@@ -1,0 +1,94 @@
+version: 1
+updated_at: "2026-06-18"
+
+# Staleness thresholds for time-drift detection.
+# Used by memory.context_pack and memory.search:
+#   if now - last_validated_at > threshold_days:
+#     attach stale_warning to the returned item
+#
+# Thresholds DO NOT auto-change a memory's status.
+# They produce a signal; weekly/monthly hygiene decides
+# whether to deprecate, refresh, or supersede.
+
+defaults:
+  threshold_days_by_authority_level:
+    hard_rule: null              # never goes stale
+    user_confirmed: 180
+    project_doc: 90
+    accepted_decision: null      # never stale unless explicitly superseded
+    trusted_source: 60
+    inferred: 30
+    external_source: 30
+
+  threshold_days_by_type:
+    profile: 180
+    preference: 180
+    project_rule: 90
+    decision: null
+    procedural: 120
+    episodic: 60
+    source: 365
+    knowledge_node: 120
+    source_index: 365
+    daily_insight: 30
+    writing_seed: 60
+    commitment: 14
+    sensitive_ref: 90
+
+  # Resolution rule when authority_level and type both have a threshold:
+  #
+  #   Each dimension that returns a NUMBER votes its value.
+  #   Each dimension that returns NULL abstains (does NOT mean "never stale" here).
+  #   Final threshold = min(votes).
+  #   If ALL dimensions abstain (no number anywhere), the memory is "never stale".
+  #
+  # Example:
+  #   type=knowledge_node -> 120
+  #   authority_level=hard_rule -> null (abstain)
+  #   tag_overrides=tag:model-pricing -> 14
+  #   => min(120, 14) = 14
+  resolution: min_of_numeric_votes
+
+# Per-scope overrides for fast-moving areas.
+# `project:` must match a real subdirectory under projects/. Unknown projects
+# are skipped at load time with a warning, not an error.
+scope_overrides:
+  - scope: project
+    project: ai-security
+    threshold_days_by_type:
+      project_rule: 60          # security project rules drift faster
+      decision: 365             # but accepted decisions are durable
+
+# Per-tag overrides for topics that move fast regardless of project.
+tag_overrides:
+  - tag: model-pricing
+    threshold_days: 14
+  - tag: tool-version
+    threshold_days: 30
+  - tag: dependency-version
+    threshold_days: 30
+
+# Hygiene flags. Read by weekly/monthly hygiene CLI:
+#   agent-memory-cli hygiene stale
+hygiene:
+  weekly:
+    # surface_recall_count_above requires querying audit log for "how often was
+    # this memory recalled in the last 7 days". Implementation depends on
+    # logs/mcp-audit.ndjson being indexed (Phase 4). Until then the CLI treats
+    # this field as "0" and only filters by staleness age.
+    surface_recall_count_above: 3
+    require_validation_above_days: 30
+  monthly:
+    require_validation_above_days: 60
+    auto_propose_deprecate_above_days: 365  # only proposes, never auto-applies
+
+# How stale_warning is rendered in context_pack output.
+warning_format:
+  level: warn                    # warn | info | error
+  # Substitution uses Python str.format(). Available placeholders:
+  #   {days_since}      - integer days since last_validated_at
+  #   {threshold_days}  - resolved threshold for this memory
+  #   {memory_id}       - memory id
+  #   {authority_level} - memory's authority_level value
+  template: "[stale: last validated {days_since} days ago, threshold {threshold_days} days]"
+  include_in_audit: true

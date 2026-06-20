@@ -1,0 +1,31 @@
+version: 1
+updated_at: "2026-06-13"
+levels:
+  public:
+    description: "Safe to share publicly."
+    default_query: allow
+    default_export: allow
+  project-public:
+    description: "Safe within the current project context."
+    default_query: allow
+    default_export: allow_to_project
+  local-private:
+    description: "Personal local context. Do not export to repositories."
+    default_query: redact
+    default_export: local_only
+  confidential:
+    description: "Private or sensitive context. Return references only by default."
+    default_query: reference_only
+    default_export: deny
+  secret:
+    description: "Credentials, tokens, cookies, passwords, private keys."
+    default_query: deny
+    default_export: deny
+rules:
+  - id: no_secret_values
+    description: "Secret values must never be stored in memory content, indexes, exports, or logs."
+  - id: confidential_reference_only
+    description: "Confidential memory defaults to reference-only unless the user explicitly authorizes a task-specific release."
+  - id: local_private_no_repo_export
+    description: "Local-private memory must not be exported into repository-level AGENTS.md or CLAUDE.md files."
+

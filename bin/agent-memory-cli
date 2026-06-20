@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""Personal Agent Memory unified maintenance CLI.
+
+One binary, subcommand groups (design doc §5.5.1):
+
+  agent-memory-cli secrets   check | set | rotate | device | export | import
+  agent-memory-cli proposals list | approve | reject   (Phase 3)
+  agent-memory-cli export    ...        (Phase 4, not yet implemented)
+  agent-memory-cli emergency ...        (Phase 4, not yet implemented)
+  agent-memory-cli backup    ...        (v0.2, not yet implemented)
+
+This file implements the `secrets` group (v0.1 subset: check / set / rotate;
+device/export/import are v0.2 placeholders that fail loudly) and the
+`proposals` group (list / approve / reject) — the Phase 3 write loop that
+promotes agent-proposed durable memories into the canonical wiki.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+ROOT = Path(__file__).resolve().parents[1]
+ROTATION_LOG = ROOT / "logs" / "secret-rotation.ndjson"
+
+sys.path.insert(0, str(ROOT / "scripts"))
+import secret_backend as sb  # noqa: E402
+
+
+def _now() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _print(obj: Dict[str, Any]) -> None:
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+# ---------------------------------------------------------------------------
+# secrets check
+# ---------------------------------------------------------------------------
+
+
+def secrets_check(args: argparse.Namespace) -> int:
+    refs = sb.load_refs()
+    required = set(sb.required_here())
+    rows: List[Dict[str, Any]] = []
+    missing_required = 0
+    locked = 0
+
+    for secret_id, ref in refs["secrets"].items():
+        service = ref.get("service", "")
+        account = ref.get("account", "")
+        status: str
+        try:
+            present = sb.keychain_present(service, account)
+            status = "present" if present else "absent"
+        except sb.SecretBackendError as exc:
+            status = exc.code  # e.g. SECRET_BACKEND_LOCKED
+            if exc.code == "SECRET_BACKEND_LOCKED":
+                locked += 1
+
+        is_required = secret_id in required
+        if is_required and status != "present":
+            missing_required += 1
+
+        rows.append({
+            "secret_id": secret_id,
+            "service": service,
+            "account": account,
+            "required_here": is_required,
+            "status": status,
+        })
+
+    report = {
+        "checked_at": _now(),
+        "total": len(rows),
+        "required_here": sorted(required),
+        "missing_required": missing_required,
+        "locked": locked,
+        "secrets": rows,
+    }
+    _print(report)
+    # Fail-closed exit semantics: non-zero if a required secret is missing
+    # or the backend is locked.
+    if missing_required > 0 or locked > 0:
+        return 1
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# secrets set
+# ---------------------------------------------------------------------------
+
+
+def secrets_set(args: argparse.Namespace) -> int:
+    try:
+        service, account, ref = sb.resolve(args.secret_id)
+    except sb.SecretBackendError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"Setting {args.secret_id} -> Keychain {service}/{account}", file=sys.stderr)
+    print("security will prompt for the value (hidden input):", file=sys.stderr)
+    try:
+        sb.keychain_set_interactive(service, account)
+    except sb.SecretBackendError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    # Verify without echoing the value.
+    ok = sb.keychain_present(service, account)
+    _print({"secret_id": args.secret_id, "service": service, "account": account,
+            "stored": ok})
+    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------------------
+# secrets rotate
+# ---------------------------------------------------------------------------
+
+
+def _signal_consumers(consumers: List[str]) -> List[Dict[str, Any]]:
+    """Send SIGHUP to each consumer process so it re-reads the secret.
+
+    Best-effort: a consumer that isn't running is reported, not an error.
+    """
+    results = []
+    for name in consumers:
+        if name == "agent-memory-cli":
+            results.append({"consumer": name, "action": "self_no_restart"})
+            continue
+        try:
+            out = subprocess.run(["pgrep", "-f", name], capture_output=True, text=True)
+            pids = [p for p in out.stdout.split() if p]
+            if not pids:
+                results.append({"consumer": name, "action": "not_running"})
+                continue
+            for pid in pids:
+                os.kill(int(pid), signal.SIGHUP)
+            results.append({"consumer": name, "action": "sighup", "pids": pids})
+        except (ProcessLookupError, ValueError, PermissionError) as exc:
+            results.append({"consumer": name, "action": "signal_failed", "error": str(exc)})
+    return results
+
+
+def _append_rotation_log(entry: Dict[str, Any]) -> None:
+    ROTATION_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with ROTATION_LOG.open("a", encoding="utf-8") as fp:
+        fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def secrets_rotate(args: argparse.Namespace) -> int:
+    try:
+        service, account, ref = sb.resolve(args.secret_id)
+    except sb.SecretBackendError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"Rotating {args.secret_id}. Enter the NEW value (hidden):", file=sys.stderr)
+    try:
+        sb.keychain_set_interactive(service, account)
+    except sb.SecretBackendError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if not sb.keychain_present(service, account):
+        print("error: value not present after set", file=sys.stderr)
+        return 1
+
+    consumers = ref.get("consumers") or []
+    signalled = _signal_consumers(consumers)
+
+    # Redacted rotation log: secret_id + time + affected consumers only.
+    # NEVER the value.
+    entry = {
+        "event": "secret_rotated",
+        "secret_id": args.secret_id,
+        "service": service,
+        "account": account,
+        "rotated_at": _now(),
+        "consumers_signalled": signalled,
+    }
+    _append_rotation_log(entry)
+    _print({"rotated": args.secret_id, "consumers_signalled": signalled,
+            "log": str(ROTATION_LOG.relative_to(ROOT))})
+    print("Remember to revoke the OLD value at the issuing service.", file=sys.stderr)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# v0.2 placeholders
+# ---------------------------------------------------------------------------
+
+
+def _v02_placeholder(name: str) -> int:
+    print(json.dumps({
+        "command": name,
+        "status": "not_implemented",
+        "note": "age cross-device migration is a v0.2 capability; "
+                "v0.1 uses Keychain + interactive re-entry (design doc §12.1).",
+    }, ensure_ascii=False, indent=2), file=sys.stderr)
+    return 3
+
+
+# ---------------------------------------------------------------------------
+# proposals (Phase 3): review agent-proposed durable memories in
+# inbox/proposals/, promote into the canonical wiki, or reject them.
+# ---------------------------------------------------------------------------
+
+PROPOSALS_DIR = ROOT / "inbox" / "proposals"
+REJECTED_DIR = ROOT / "inbox" / "rejected"
+MCP_PATH = ROOT / "bin" / "agent-memory-mcp"
+
+# Approved memory lands in a wiki subdir chosen by type (fallback: wiki/nodes).
+TYPE_TARGET_DIR = {
+    "decision": "wiki/decisions",
+    "knowledge_node": "wiki/nodes",
+    "procedural": "wiki/runbooks",
+    "preference": "wiki/preferences",
+    "profile": "wiki/profiles",
+    "pitfall": "wiki/pitfalls",
+    "project_rule": "wiki/project-rules",
+}
+
+_mcp_mod = None
+
+
+def _mcp():
+    """Load agent-memory-mcp as a module to reuse its frontmatter + index code."""
+    global _mcp_mod
+    if _mcp_mod is None:
+        loader = importlib.machinery.SourceFileLoader("_amm_cli", str(MCP_PATH))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        _mcp_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(_mcp_mod)
+    return _mcp_mod
+
+
+def _find_proposal(proposal_id: str) -> Optional[Path]:
+    exact = PROPOSALS_DIR / f"{proposal_id}.md"
+    if exact.is_file():
+        return exact
+    matches = sorted(PROPOSALS_DIR.glob(f"{proposal_id}*.md"))
+    return matches[0] if matches else None
+
+
+def _age_days(meta: Dict[str, Any]) -> Optional[int]:
+    created = str(meta.get("created_at") or "")[:10]
+    try:
+        return (dt.date.today() - dt.date.fromisoformat(created)).days
+    except ValueError:
+        return None
+
+
+def _resolve_approval_target(target: Optional[str], mem_type: str) -> Path:
+    target_rel = target or TYPE_TARGET_DIR.get(mem_type, "wiki/nodes")
+    target_path = (ROOT / target_rel).resolve()
+    try:
+        repo_rel = target_path.relative_to(ROOT)
+    except ValueError as exc:
+        raise ValueError("target must stay inside the repository") from exc
+    if not repo_rel.parts or repo_rel.parts[0] != "wiki":
+        raise ValueError("approved proposals must land under wiki/")
+    return target_path
+
+
+def proposals_list(args: argparse.Namespace) -> int:
+    mcp = _mcp()
+    rows: List[Dict[str, Any]] = []
+    for path in sorted(PROPOSALS_DIR.glob("*.md")):
+        meta, _ = mcp.split_frontmatter(path.read_text(encoding="utf-8"))
+        if args.project and str(meta.get("project") or "") != args.project:
+            continue
+        if args.type and str(meta.get("type") or "") != args.type:
+            continue
+        rows.append({
+            "id": str(meta.get("id") or path.stem),
+            "type": meta.get("type"),
+            "title": meta.get("title"),
+            "project": meta.get("project"),
+            "status": meta.get("status"),
+            "proposed_by": meta.get("proposed_by"),
+            "created_at": meta.get("created_at"),
+            "age_days": _age_days(meta),
+        })
+    _print({"count": len(rows), "proposals": rows})
+    return 0
+
+
+def proposals_approve(args: argparse.Namespace) -> int:
+    mcp = _mcp()
+    path = _find_proposal(args.id)
+    if not path:
+        _print({"error": "not_found", "id": args.id})
+        return 1
+    meta, body = mcp.split_frontmatter(path.read_text(encoding="utf-8"))
+    mem_type = str(meta.get("type") or "knowledge_node")
+    try:
+        target_dir = _resolve_approval_target(args.target, mem_type)
+    except ValueError as exc:
+        _print({"error": "invalid_target", "message": str(exc)})
+        return 2
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    today = dt.date.today().isoformat()
+    meta["status"] = "active"
+    meta["approved_by"] = "user"
+    meta["approved_at"] = today
+    meta["last_validated_at"] = today
+    meta["updated_at"] = today
+
+    src_rel = str(path.relative_to(ROOT))
+    target_path = target_dir / path.name
+    target_path.write_text(mcp.markdown_with_frontmatter(meta, body), encoding="utf-8")
+    path.unlink()
+    result = mcp.refresh_index()
+    _print({
+        "approved": str(meta.get("id")),
+        "from": src_rel,
+        "to": str(target_path.relative_to(ROOT)),
+        "status": "active",
+        "indexed_total": result.get("total"),
+    })
+    return 0
+
+
+def proposals_reject(args: argparse.Namespace) -> int:
+    mcp = _mcp()
+    path = _find_proposal(args.id)
+    if not path:
+        _print({"error": "not_found", "id": args.id})
+        return 1
+    meta, body = mcp.split_frontmatter(path.read_text(encoding="utf-8"))
+    today = dt.date.today().isoformat()
+    meta["status"] = "rejected"
+    meta["rejected_at"] = today
+    meta["updated_at"] = today
+    meta["reject_reason"] = args.reason
+    body = body.rstrip() + f"\n\n## Rejection\n- {today}: {args.reason}\n"
+    REJECTED_DIR.mkdir(parents=True, exist_ok=True)
+    target_path = REJECTED_DIR / path.name
+    target_path.write_text(mcp.markdown_with_frontmatter(meta, body), encoding="utf-8")
+    path.unlink()
+    mcp.refresh_index()
+    _print({
+        "rejected": str(meta.get("id")),
+        "to": str(target_path.relative_to(ROOT)),
+        "reason": args.reason,
+    })
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# argparse wiring
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="agent-memory-cli")
+    groups = parser.add_subparsers(dest="group", required=True)
+
+    secrets = groups.add_parser("secrets", help="Manage Keychain-backed secrets")
+    sub = secrets.add_subparsers(dest="action", required=True)
+
+    sub.add_parser("check", help="Check all SecretRefs against Keychain")
+
+    p_set = sub.add_parser("set", help="Set/update a secret via hidden prompt")
+    p_set.add_argument("secret_id")
+
+    p_rot = sub.add_parser("rotate", help="Rotate a secret and signal consumers")
+    p_rot.add_argument("secret_id")
+
+    sub.add_parser("device", help="(v0.2) init device migration identity")
+    sub.add_parser("export", help="(v0.2) export encrypted migration bundle")
+    sub.add_parser("import", help="(v0.2) import encrypted migration bundle")
+
+    proposals = groups.add_parser("proposals", help="Review and promote agent-proposed memories")
+    psub = proposals.add_subparsers(dest="action", required=True)
+    p_list = psub.add_parser("list", help="List pending proposals in inbox/proposals")
+    p_list.add_argument("--project")
+    p_list.add_argument("--type")
+    p_app = psub.add_parser("approve", help="Approve a proposal into the canonical wiki")
+    p_app.add_argument("id")
+    p_app.add_argument("--target", help="Target dir relative to repo root (default: by type)")
+    p_rej = psub.add_parser("reject", help="Reject a proposal (moves to inbox/rejected)")
+    p_rej.add_argument("id")
+    p_rej.add_argument("--reason", required=True)
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.group == "secrets":
+        if args.action == "check":
+            return secrets_check(args)
+        if args.action == "set":
+            return secrets_set(args)
+        if args.action == "rotate":
+            return secrets_rotate(args)
+        if args.action in {"device", "export", "import"}:
+            return _v02_placeholder(f"secrets {args.action}")
+    if args.group == "proposals":
+        if args.action == "list":
+            return proposals_list(args)
+        if args.action == "approve":
+            return proposals_approve(args)
+        if args.action == "reject":
+            return proposals_reject(args)
+    print("unknown command", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

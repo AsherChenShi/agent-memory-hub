@@ -1,0 +1,44 @@
+version: 1
+updated_at: "2026-06-14"
+users:
+  - platform: local
+    sender_id: local_test
+    name: local-test
+    default_project: ai-security
+    permissions:
+      - ask
+      - search
+      - context
+      - save
+      - status
+      - report
+      - write
+  - platform: telegram
+    sender_id: telegram_test_user
+    name: telegram-test
+    default_project: ai-security
+    permissions:
+      - ask
+      - search
+      - context
+      - save
+      - status
+      - report
+      - write
+  - platform: feishu
+    sender_id: feishu_test_user
+    name: feishu-test
+    default_project: ai-security
+    permissions:
+      - ask
+      - search
+      - context
+      - save
+      - status
+      - report
+      - write
+
+notes:
+  - "Replace test sender IDs with real Telegram user IDs or Feishu open_id/user_id before live use."
+  - "Bot tokens, app secrets, verification tokens, and encrypt keys must stay in environment variables or a secret manager."
+

@@ -1,0 +1,19 @@
+version: 1
+updated_at: "2026-06-14"
+users:
+  - platform: telegram
+    sender_id: "123456789"
+    name: "my-telegram"
+    default_project: ai-security
+    permissions:
+      - ask
+      - search
+      - context
+      - save
+      - status
+      - report
+      - write
+
+notes:
+  - "Copy this file to gateway/trusted-users.local.yaml and replace sender_id with your real Telegram from.id."
+  - "The .local.yaml file is gitignored. Keep real user IDs and operational details there."

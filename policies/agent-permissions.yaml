@@ -1,0 +1,54 @@
+version: 1
+updated_at: "2026-06-13"
+agents:
+  codex:
+    allowed_scopes:
+      - global
+      - project
+      - repo
+    max_sensitivity: local-private
+    sensitive_access: reference_only
+    write_mode: proposal_only
+    export_targets:
+      - user_agents_md
+    cloud_processing: false
+  claude_code:
+    allowed_scopes:
+      - global
+      - project
+      - repo
+    max_sensitivity: local-private
+    sensitive_access: reference_only
+    write_mode: proposal_only
+    export_targets:
+      - claude_md
+    cloud_processing: false
+  hermes:
+    allowed_scopes:
+      - global
+      - project
+    max_sensitivity: local-private
+    sensitive_access: reference_only
+    write_mode: proposal_only
+    export_targets:
+      - hermes_md
+    cloud_processing: false
+  openclaw:
+    allowed_scopes:
+      - global
+      - project
+    max_sensitivity: local-private
+    sensitive_access: reference_only
+    write_mode: import_as_source
+    export_targets:
+      - openclaw_memory_md
+    cloud_processing: false
+  chatgpt:
+    allowed_scopes:
+      - global
+    max_sensitivity: public
+    sensitive_access: deny
+    write_mode: none
+    export_targets: []
+    cloud_processing: true
+

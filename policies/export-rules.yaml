@@ -1,0 +1,52 @@
+version: 1
+updated_at: "2026-06-13"
+targets:
+  repo_agents_md:
+    description: "Project AGENTS.md that may be committed to Git."
+    allow:
+      - public
+      - project-public
+    redact:
+      - local-private
+    reference_only: []
+    deny:
+      - confidential
+      - secret
+  user_agents_md:
+    description: "User-level local AGENTS.md."
+    allow:
+      - public
+      - project-public
+      - local-private
+    redact: []
+    reference_only:
+      - confidential
+    deny:
+      - secret
+  claude_md:
+    description: "User-level or project-level Claude Code context file."
+    allow:
+      - public
+      - project-public
+    redact:
+      - local-private
+    reference_only:
+      - confidential
+    deny:
+      - secret
+  context_pack:
+    description: "Runtime context returned to an agent."
+    allow:
+      - public
+      - project-public
+    redact:
+      - local-private
+    reference_only:
+      - confidential
+    deny:
+      - secret
+checks:
+  - secret_scan
+  - git_target_check
+  - sensitivity_filter
+

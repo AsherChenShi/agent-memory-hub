@@ -1,0 +1,851 @@
+#!/usr/bin/env python3
+"""Phase 1.5 phone/message gateway for Personal Agent Memory.
+
+The gateway normalizes Telegram, Feishu, and local test messages into a
+GatewayCommand, enforces trusted-users.yaml, routes slash commands to the
+Memory Hub CLI, and records redacted audit logs.
+
+Live credentials are read from macOS Keychain via secret_backend
+(design doc §12.1), resolved through secrets/refs.yaml. There is NO
+environment-variable fallback: a missing or locked Keychain item is
+fail-closed and raises SECRET_BACKEND_* rather than silently degrading.
+
+Dev-only escape hatch: set AGENT_MEMORY_ALLOW_ENV_SECRETS=1 to permit
+reading TELEGRAM_BOT_TOKEN from the environment (e.g. CI without Keychain).
+Off by default; never use in normal operation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import http.server
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MCP = ROOT / "bin" / "agent-memory-mcp"
+TRUSTED_USERS = ROOT / "gateway" / "trusted-users.yaml"
+
+sys.path.insert(0, str(ROOT / "scripts"))
+import secret_backend as _sb  # noqa: E402
+
+
+def get_telegram_token() -> str:
+    """Resolve the Telegram bot token, Keychain-first, fail-closed.
+
+    Dev-only env fallback gated behind AGENT_MEMORY_ALLOW_ENV_SECRETS=1.
+    """
+    if os.environ.get("AGENT_MEMORY_ALLOW_ENV_SECRETS") == "1":
+        env_val = os.environ.get("TELEGRAM_BOT_TOKEN")
+        if env_val:
+            return env_val
+    try:
+        return _sb.get_secret("telegram_bot_token")
+    except _sb.SecretBackendError as exc:
+        if exc.code == "SECRET_BACKEND_LOCKED":
+            raise RuntimeError(
+                "SECRET_BACKEND_LOCKED: Keychain is locked. Unlock it "
+                "(security unlock-keychain) before running the gateway."
+            ) from exc
+        raise RuntimeError(
+            f"{exc.code}: telegram_bot_token unavailable. Set it with "
+            "`agent-memory-cli secrets set telegram_bot_token`. "
+            "No env fallback unless AGENT_MEMORY_ALLOW_ENV_SECRETS=1."
+        ) from exc
+TRUSTED_USERS_LOCAL = ROOT / "gateway" / "trusted-users.local.yaml"
+COMMAND_ROUTES = ROOT / "gateway" / "command-routes.yaml"
+RATE_LIMITS = ROOT / "gateway" / "rate-limits.yaml"
+CAPTURE_INBOX = ROOT / "captures" / "inbox"
+AUDIT_LOG = ROOT / "logs" / "gateway-audit.ndjson"
+RATE_COUNTERS = ROOT / "logs" / "rate-counters.json"
+TELEGRAM_OFFSET_STATE = ROOT / "logs" / "telegram-offset.txt"
+
+
+def parse_scalar(value: str) -> Any:
+    value = value.strip()
+    if value == "":
+        return None
+    if value in {"true", "True"}:
+        return True
+    if value in {"false", "False"}:
+        return False
+    if value in {"null", "Null", "NULL", "~"}:
+        return None
+    if (value.startswith('"') and value.endswith('"')) or (
+        value.startswith("'") and value.endswith("'")
+    ):
+        return value[1:-1]
+    if value.startswith("[") and value.endswith("]"):
+        inner = value[1:-1].strip()
+        if not inner:
+            return []
+        return [parse_scalar(part.strip()) for part in inner.split(",")]
+    try:
+        return int(value)
+    except ValueError:
+        return value
+
+
+def strip_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    for idx, char in enumerate(line):
+        if char == "'" and not in_double:
+            in_single = not in_single
+        elif char == '"' and not in_single:
+            in_double = not in_double
+        elif char == "#" and not in_single and not in_double:
+            return line[:idx].rstrip()
+    return line.rstrip()
+
+
+def yaml_like_load(text: str) -> Any:
+    raw_lines: List[Tuple[int, str]] = []
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        cleaned = strip_comment(raw)
+        if not cleaned.strip():
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        raw_lines.append((indent, cleaned.strip()))
+
+    def parse_block(index: int, indent: int) -> Tuple[Any, int]:
+        if index >= len(raw_lines):
+            return {}, index
+        is_list = raw_lines[index][0] == indent and raw_lines[index][1].startswith("- ")
+        container: Any = [] if is_list else {}
+        while index < len(raw_lines):
+            line_indent, line = raw_lines[index]
+            if line_indent < indent:
+                break
+            if line_indent > indent:
+                index += 1
+                continue
+            if isinstance(container, list):
+                if not line.startswith("- "):
+                    break
+                item_text = line[2:].strip()
+                if item_text and ":" in item_text and not item_text.startswith(("'", '"')):
+                    key, rest = item_text.split(":", 1)
+                    item: Dict[str, Any] = {key.strip(): parse_scalar(rest.strip())}
+                    index += 1
+                    while index < len(raw_lines) and raw_lines[index][0] > line_indent:
+                        child_indent, child_line = raw_lines[index]
+                        if child_indent < line_indent + 2 or ":" not in child_line:
+                            break
+                        child_key, child_rest = child_line.split(":", 1)
+                        child_key = child_key.strip()
+                        child_rest = child_rest.strip()
+                        if child_rest:
+                            item[child_key] = parse_scalar(child_rest)
+                            index += 1
+                        else:
+                            next_index = index + 1
+                            if next_index < len(raw_lines) and raw_lines[next_index][0] > child_indent:
+                                child, index = parse_block(next_index, raw_lines[next_index][0])
+                                item[child_key] = child
+                            else:
+                                item[child_key] = None
+                                index += 1
+                    container.append(item)
+                else:
+                    container.append(parse_scalar(item_text))
+                    index += 1
+                continue
+            if ":" not in line:
+                index += 1
+                continue
+            key, rest = line.split(":", 1)
+            key = key.strip()
+            rest = rest.strip()
+            if rest:
+                container[key] = parse_scalar(rest)
+                index += 1
+            else:
+                next_index = index + 1
+                if next_index < len(raw_lines) and raw_lines[next_index][0] > line_indent:
+                    child, index = parse_block(next_index, raw_lines[next_index][0])
+                    container[key] = child
+                else:
+                    container[key] = None
+                    index += 1
+        return container, index
+
+    parsed, _ = parse_block(0, raw_lines[0][0] if raw_lines else 0)
+    return parsed
+
+
+def load_yaml(path: Path) -> Dict[str, Any]:
+    if not path.exists():
+        return {}
+    parsed = yaml_like_load(path.read_text(encoding="utf-8"))
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def short_hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
+def extract_url(text: str) -> Optional[str]:
+    match = re.search(r"https?://[^\s<>'\")]+", text or "")
+    if not match:
+        return None
+    return match.group(0).rstrip(".,;:!?。，“”’）)")
+
+
+def json_out(payload: Dict[str, Any]) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def run_memory(*args: str) -> Dict[str, Any]:
+    result = subprocess.run(
+        [str(MCP), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(result.stdout)
+
+
+def trusted_user(platform: str, sender_id: str) -> Optional[Dict[str, Any]]:
+    users: List[Dict[str, Any]] = []
+    for path in (TRUSTED_USERS, TRUSTED_USERS_LOCAL):
+        data = load_yaml(path)
+        users.extend(user for user in data.get("users", []) if isinstance(user, dict))
+    for user in users:
+        if str(user.get("platform")) == platform and str(user.get("sender_id")) == str(sender_id):
+            return user
+    return None
+
+
+def route_for(command: str) -> Dict[str, Any]:
+    routes = load_yaml(COMMAND_ROUTES).get("routes", {})
+    route = routes.get(command)
+    if not route:
+        raise ValueError(f"unknown command: {command}")
+    return route
+
+
+def parse_command(text: str, chat_type: str = "private") -> Dict[str, Any]:
+    stripped = (text or "").strip()
+    if not stripped:
+        return {"command": "help", "payload": {}}
+
+    if stripped.startswith("/"):
+        command_token, _, rest = stripped.partition(" ")
+        command = command_token[1:].split("@", 1)[0].lower()
+        payload_text = rest.strip()
+        auto_process = False
+    elif chat_type == "private" and extract_url(stripped):
+        command = "save"
+        payload_text = stripped
+        auto_process = True
+    elif chat_type == "private":
+        command = "ask"
+        payload_text = stripped
+        auto_process = False
+    else:
+        command = "ignore"
+        payload_text = stripped
+        auto_process = False
+
+    if command in {"ask", "search", "context", "save", "status", "report", "write"}:
+        return {"command": command, "payload": {"text": payload_text, "auto_process": auto_process}}
+    if command in {"help", "start"}:
+        return {"command": "help", "payload": {}}
+    return {"command": command or "help", "payload": {"text": payload_text}}
+
+
+def normalize_local(args: argparse.Namespace) -> Dict[str, Any]:
+    parsed = parse_command(args.text, args.chat_type)
+    return {
+        "id": f"local_{int(time.time())}",
+        "platform": "local",
+        "sender_id": args.sender_id,
+        "chat_type": args.chat_type,
+        "received_at": now_iso(),
+        "raw_text": args.text,
+        "command": parsed["command"],
+        "payload": parsed["payload"],
+    }
+
+
+def normalize_telegram(update: Dict[str, Any]) -> Dict[str, Any]:
+    message = update.get("message") or update.get("edited_message") or {}
+    sender = message.get("from") or {}
+    chat = message.get("chat") or {}
+    text = message.get("text") or message.get("caption") or ""
+    chat_type = chat.get("type") or "private"
+    parsed = parse_command(text, chat_type)
+    return {
+        "id": f"telegram_{update.get('update_id', int(time.time()))}",
+        "platform": "telegram",
+        "sender_id": str(sender.get("id", "")),
+        "chat_id": str(chat.get("id", "")),
+        "chat_type": chat_type,
+        "received_at": now_iso(),
+        "raw_text": text,
+        "command": parsed["command"],
+        "payload": parsed["payload"],
+    }
+
+
+def normalize_feishu(event: Dict[str, Any]) -> Dict[str, Any]:
+    body = event.get("event") or event
+    sender = body.get("sender") or {}
+    sender_id_data = sender.get("sender_id") or {}
+    sender_id = (
+        sender_id_data.get("open_id")
+        or sender_id_data.get("user_id")
+        or body.get("open_id")
+        or body.get("user_id")
+        or ""
+    )
+    message = body.get("message") or {}
+    content = message.get("content") or body.get("content") or ""
+    text = content
+    if isinstance(content, str):
+        try:
+            parsed_content = json.loads(content)
+            text = parsed_content.get("text") or content
+        except json.JSONDecodeError:
+            text = content
+    chat_type = "private" if (message.get("chat_type") or body.get("chat_type")) == "p2p" else "group"
+    parsed = parse_command(text, chat_type)
+    return {
+        "id": f"feishu_{body.get('message_id') or event.get('uuid') or int(time.time())}",
+        "platform": "feishu",
+        "sender_id": str(sender_id),
+        "chat_type": chat_type,
+        "received_at": now_iso(),
+        "raw_text": text,
+        "command": parsed["command"],
+        "payload": parsed["payload"],
+    }
+
+
+def audit(command: Dict[str, Any], status: str, capture_id: Optional[str] = None) -> None:
+    AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    raw_text = command.get("raw_text") or ""
+    record = {
+        "ts": now_iso(),
+        "platform": command.get("platform"),
+        "sender_hash": short_hash(str(command.get("sender_id") or "")),
+        "command": command.get("command"),
+        "status": status,
+        "text_hash": short_hash(raw_text),
+        "text_length": len(raw_text),
+        "capture_id": capture_id,
+    }
+    with AUDIT_LOG.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def queue_capture(command: Dict[str, Any], user: Dict[str, Any]) -> Dict[str, Any]:
+    text = command.get("payload", {}).get("text") or ""
+    if not text:
+        raise ValueError("/save requires text or URL")
+    capture_id = f"cap_{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}_{short_hash(text)}"
+    capture_type = "link" if re.search(r"https?://", text) else "text"
+    CAPTURE_INBOX.mkdir(parents=True, exist_ok=True)
+    path = CAPTURE_INBOX / f"{capture_id}.json"
+    record = {
+        "capture_id": capture_id,
+        "status": "queued",
+        "capture_type": capture_type,
+        "platform": command.get("platform"),
+        "sender_hash": short_hash(str(command.get("sender_id") or "")),
+        "trusted_user": user.get("name"),
+        "received_at": command.get("received_at"),
+        "project": user.get("default_project") or "personal-knowledge",
+        "sensitivity": "local-private",
+        "source_trust": "user-provided",
+        "payload": {"text": text},
+    }
+    path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {
+        "capture_id": capture_id,
+        "status": "queued",
+        "capture_type": capture_type,
+        "path": str(path),
+        "message": f"Saved to capture inbox as {capture_id}.",
+    }
+
+
+def process_capture(capture_id: str, agent: str, project: str) -> Dict[str, Any]:
+    return run_memory(
+        "process-captures",
+        "--capture-id",
+        capture_id,
+        "--agent",
+        agent,
+        "--project",
+        project,
+    )
+
+
+def capture_status(capture_id: str) -> Dict[str, Any]:
+    capture_id = normalize_capture_id(capture_id)
+    if not capture_id:
+        raise ValueError("/status requires a capture_id")
+    path = CAPTURE_INBOX / f"{capture_id}.json"
+    if not path.exists():
+        return {"capture_id": capture_id, "status": "not_found"}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return {
+        "capture_id": capture_id,
+        "status": data.get("status", "queued"),
+        "capture_type": data.get("capture_type"),
+        "project": data.get("project"),
+        "source_id": data.get("source_id"),
+        "node_ids": data.get("node_ids") or [],
+        "fetch_status": data.get("fetch_status"),
+        "fetch_error": data.get("fetch_error"),
+        "warnings": data.get("warnings") or [],
+        "error": data.get("error"),
+    }
+
+
+def normalize_capture_id(value: str) -> str:
+    return (value or "").strip().strip("`'\" \t\r\n.。,，;；:：!！?？")
+
+
+def help_response() -> Dict[str, Any]:
+    return {
+        "message": "Commands: /ask <question>, /search <query>, /context <task>, /save <url or text>, /status <capture_id>, /report [date], /write <topic>, /help"
+    }
+
+
+def _rate_limit_for(user_name: str, command_name: str) -> Optional[int]:
+    """Resolve the per-day limit for (user, command), applying overrides."""
+    cfg = load_yaml(RATE_LIMITS)
+    if not cfg:
+        return None  # no config => no limiting
+    key = f"{command_name}_per_day"
+    defaults = (cfg.get("defaults") or {}).get("per_user") or {}
+    limit = defaults.get(key)
+    override = ((cfg.get("users") or {}).get(user_name) or {}).get("per_user") or {}
+    if key in override:
+        limit = override[key]
+    return int(limit) if isinstance(limit, (int, float)) else None
+
+
+def check_rate_limit(user_name: str, command_name: str) -> Optional[str]:
+    """Increment today's counter; return a denial reason if over the limit.
+
+    Counters persist in logs/rate-counters.json (gitignored). Returns None
+    when allowed.
+    """
+    limit = _rate_limit_for(user_name, command_name)
+    if limit is None:
+        return None
+    today = dt.date.today().isoformat()
+    try:
+        store = json.loads(RATE_COUNTERS.read_text(encoding="utf-8")) if RATE_COUNTERS.exists() else {}
+    except (json.JSONDecodeError, OSError):
+        store = {}
+    # Prune other days to keep the file small.
+    store = {today: store.get(today, {})}
+    day = store[today]
+    bucket_key = f"{user_name}:{command_name}"
+    count = int(day.get(bucket_key, 0))
+    if count >= limit:
+        return f"rate_limited: {command_name} reached daily cap {limit}"
+    day[bucket_key] = count + 1
+    RATE_COUNTERS.parent.mkdir(parents=True, exist_ok=True)
+    RATE_COUNTERS.write_text(json.dumps(store, ensure_ascii=False), encoding="utf-8")
+    return None
+
+
+def handle_command(command: Dict[str, Any]) -> Dict[str, Any]:
+    if command.get("command") == "ignore":
+        audit(command, "ignored")
+        return {"ok": True, "status": "ignored", "reply": "Ignored non-command group message."}
+
+    user = trusted_user(command["platform"], command["sender_id"])
+    if not user:
+        audit(command, "unauthorized")
+        return {"ok": False, "status": "unauthorized", "reply": "Sender is not trusted."}
+
+    command_name = command.get("command") or "help"
+    permissions = user.get("permissions") or []
+    if command_name not in permissions and command_name != "help":
+        audit(command, "forbidden")
+        return {"ok": False, "status": "forbidden", "reply": f"Command not allowed: {command_name}"}
+
+    # Rate limit (help is never limited). Counter is per-user per-command per-day.
+    if command_name != "help":
+        denial = check_rate_limit(user.get("name") or "unknown", command_name)
+        if denial:
+            audit(command, "rate_limited")
+            return {"ok": False, "status": "rate_limited", "reply": denial}
+
+    route = route_for(command_name)
+    text = command.get("payload", {}).get("text", "")
+    project = user.get("default_project") or "personal-knowledge"
+
+    if command_name == "help":
+        result = help_response()
+    elif command_name == "ask":
+        result = run_memory("answer", text, "--agent", command["platform"], "--project", project, "--max-results", "5")
+    elif command_name == "search":
+        result = run_memory("search", text, "--agent", command["platform"], "--project", project, "--limit", "5")
+    elif command_name == "context":
+        result = run_memory("context-pack", "--task", text or "Phone gateway context request", "--agent", command["platform"], "--project", project, "--budget-tokens", "1000")
+    elif command_name == "save":
+        result = queue_capture(command, user)
+        if command.get("payload", {}).get("auto_process"):
+            process_result = process_capture(result["capture_id"], command["platform"], project)
+            processed = (process_result.get("results") or [{}])[0]
+            result["processing"] = process_result
+            if processed.get("status") in {"processed", "failed"}:
+                result["status"] = processed.get("status")
+            for key in ("source_id", "source_path", "node_ids", "node_paths", "warnings", "fetch_status", "fetch_error"):
+                if key in processed:
+                    result[key] = processed[key]
+    elif command_name == "status":
+        result = capture_status(text)
+    elif command_name == "report":
+        result = {"status": "queued", "message": "Report generation is reserved for Phase 2.5.", "project": project}
+    elif command_name == "write":
+        result = {"status": "queued", "message": "Writing workflow is reserved for Phase 2.5.", "project": project, "topic": text}
+    else:
+        result = {"status": "unknown", "message": f"Unknown command: {command_name}"}
+
+    capture_id = result.get("capture_id") if isinstance(result, dict) else None
+    audit(command, "ok", capture_id=capture_id)
+    return {
+        "ok": True,
+        "status": "ok",
+        "platform": command.get("platform"),
+        "command": command_name,
+        "route": route.get("action"),
+        "trusted_user": user.get("name"),
+        "result": result,
+    }
+
+
+def compact_line(value: str, limit: int = 180) -> str:
+    text = re.sub(r"\s+", " ", value or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def strip_markdown_noise(value: str) -> str:
+    lines = []
+    for raw in (value or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        line = re.sub(r"^#+\s*", "", line)
+        line = re.sub(r"^[-*]\s*", "", line)
+        lines.append(line)
+    return " ".join(lines)
+
+
+def compact_answer(payload: Dict[str, Any]) -> str:
+    query = payload.get("query") or ""
+    source_ids = payload.get("source_ids") or []
+    raw_answer = payload.get("answer") or ""
+    if not source_ids:
+        return f"没有找到和「{query}」直接相关的记忆。"
+
+    items = []
+    for line in raw_answer.splitlines():
+        match = re.match(r"^-\s+`([^`]+)`:\s+(.+)$", line.strip())
+        if match:
+            items.append((match.group(1), match.group(2)))
+    lead = f"找到 {len(source_ids)} 条相关记忆。"
+    if items:
+        lead += f"最相关的是 `{items[0][0]}`：{items[0][1]}。"
+
+    details = []
+    for memory_id, title in items[:3]:
+        details.append(f"- {memory_id}: {compact_line(strip_markdown_noise(title), 80)}")
+    if not details:
+        details = [f"- {memory_id}" for memory_id in source_ids[:3]]
+
+    refs = ", ".join(source_ids[:3])
+    if len(source_ids) > 3:
+        refs += f" +{len(source_ids) - 3}"
+    return "\n".join([lead, "要点：", *details, f"Refs: {refs}"])
+
+
+def compact_context(payload: Dict[str, Any]) -> str:
+    source_ids = payload.get("source_ids") or []
+    task = payload.get("task") or "context request"
+    lines = [
+        "已生成上下文包。",
+        f"任务：{compact_line(task, 90)}",
+        f"项目：{payload.get('project') or 'unknown'}",
+        f"来源：{len(source_ids)} 条记忆；脱敏引用：{payload.get('redacted_count', 0)}；拒绝：{payload.get('denied_count', 0)}。",
+    ]
+    if source_ids:
+        refs = ", ".join(source_ids[:5])
+        if len(source_ids) > 5:
+            refs += f" +{len(source_ids) - 5}"
+        lines.append(f"Refs: {refs}")
+    lines.append("完整 context pack 已在本机生成；手机端只返回摘要，避免刷屏。")
+    return "\n".join(lines)
+
+
+def read_json_arg(path_or_dash: str) -> Dict[str, Any]:
+    if path_or_dash == "-":
+        return json.load(sys.stdin)
+    return json.loads(Path(path_or_dash).read_text(encoding="utf-8"))
+
+
+def compact_warning(payload: Dict[str, Any]) -> str:
+    warnings = payload.get("warnings") or []
+    for warning in warnings:
+        if "Fetch failed" in warning or "Fetch blocked" in warning:
+            return compact_line(str(warning), 220)
+    if warnings:
+        return compact_line(str(warnings[0]), 220)
+    return compact_line(str(payload.get("fetch_error") or ""), 220)
+
+
+def format_phone_reply(result: Dict[str, Any]) -> str:
+    if not result.get("ok"):
+        return str(result.get("reply") or result.get("status") or "Request failed.")
+    command = result.get("command")
+    payload = result.get("result") or {}
+    if command == "ask":
+        text = compact_answer(payload)
+    elif command == "search":
+        items = payload.get("items") or []
+        lines = ["Search results:"]
+        for item in items[:5]:
+            lines.append(f"- {item.get('id')}: {item.get('title') or item.get('path')}")
+        text = "\n".join(lines) if items else "No matching memory found."
+    elif command == "context":
+        text = compact_context(payload)
+    elif command == "save":
+        text = payload.get("message") or f"Saved: {payload.get('capture_id')}"
+        if payload.get("status") == "processed":
+            if payload.get("fetch_status") in {"blocked", "failed"}:
+                text = f"Saved URL only: {payload.get('capture_id')}"
+            else:
+                text = f"Saved and processed: {payload.get('capture_id')}"
+        elif payload.get("status") == "failed":
+            text = f"Saved but processing failed: {payload.get('capture_id')}"
+        if payload.get("source_id"):
+            text += f"\nSource: {payload.get('source_id')}"
+        if payload.get("node_ids"):
+            text += "\nNodes: " + ", ".join(payload.get("node_ids")[:3])
+        if payload.get("fetch_status"):
+            text += f"\nFetch: {payload.get('fetch_status')}"
+        warning = compact_warning(payload)
+        if warning and "Fetch failed" in warning and not payload.get("fetch_status"):
+            text += "\nFetch: failed"
+        if warning and (
+            payload.get("fetch_status") in {"failed", "blocked"}
+            or "Fetch failed" in warning
+            or "Fetch blocked" in warning
+        ):
+            text += f"\nReason: {warning}"
+    elif command == "status":
+        text = f"{payload.get('capture_id')}: {payload.get('status')}"
+        if payload.get("source_id"):
+            text += f"\nSource: {payload.get('source_id')}"
+        if payload.get("node_ids"):
+            text += "\nNodes: " + ", ".join(payload.get("node_ids")[:3])
+        if payload.get("fetch_status"):
+            text += f"\nFetch: {payload.get('fetch_status')}"
+        warning = compact_warning(payload)
+        if warning and "Fetch failed" in warning and not payload.get("fetch_status"):
+            text += "\nFetch: failed"
+        if warning and (
+            payload.get("fetch_status") in {"failed", "blocked"}
+            or "Fetch failed" in warning
+            or "Fetch blocked" in warning
+        ):
+            text += f"\nReason: {warning}"
+        if payload.get("error"):
+            text += f"\nError: {payload.get('error')}"
+    elif command in {"report", "write"}:
+        text = payload.get("message") or "Queued."
+    else:
+        text = payload.get("message") or result.get("reply") or "OK"
+    return text[:3900]
+
+
+def telegram_send_message(bot_credential: str, chat_id: str, text: str) -> Dict[str, Any]:
+    if not chat_id:
+        return {"ok": False, "status": "missing_chat_id"}
+    url = f"https://api.telegram.org/bot{bot_credential}/sendMessage"
+    data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode("utf-8")
+    request = urllib.request.Request(url, data=data, method="POST")
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def read_offset(path: Path) -> Optional[int]:
+    if not path.exists():
+        return None
+    value = path.read_text(encoding="utf-8").strip()
+    return int(value) if value else None
+
+
+def write_offset(path: Path, offset: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(offset), encoding="utf-8")
+
+
+def telegram_fetch_updates(bot_credential: str, offset: Optional[int], timeout: int, limit: int) -> List[Dict[str, Any]]:
+    params = {"timeout": str(timeout), "limit": str(limit)}
+    if offset is not None:
+        params["offset"] = str(offset)
+    query = urllib.parse.urlencode(params)
+    url = f"https://api.telegram.org/bot{bot_credential}/getUpdates?{query}"
+    with urllib.request.urlopen(url, timeout=timeout + 5) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    return payload.get("result") or []
+
+
+def telegram_poll_once(offset: Optional[int], timeout: int, limit: int, send_replies: bool) -> Dict[str, Any]:
+    bot_credential = get_telegram_token()
+    updates = telegram_fetch_updates(bot_credential, offset, timeout, limit)
+    if not updates:
+        return {"ok": True, "status": "no_updates"}
+    results = []
+    next_offset = offset
+    for update in updates:
+        command = normalize_telegram(update)
+        result = handle_command(command)
+        if send_replies and result.get("ok"):
+            telegram_send_message(bot_credential, command.get("chat_id", ""), format_phone_reply(result))
+        results.append(result)
+        update_id = update.get("update_id")
+        if isinstance(update_id, int):
+            next_offset = update_id + 1
+    return {"ok": True, "status": "processed", "next_offset": next_offset, "results": results}
+
+
+def telegram_poll_loop(args: argparse.Namespace) -> Dict[str, Any]:
+    offset = args.offset
+    if offset is None:
+        offset = read_offset(TELEGRAM_OFFSET_STATE)
+    try:
+        while True:
+            result = telegram_poll_once(offset, args.timeout, args.limit, not args.no_reply)
+            if result.get("next_offset") is not None:
+                offset = int(result["next_offset"])
+                write_offset(TELEGRAM_OFFSET_STATE, offset)
+            if not args.loop:
+                return result
+            json_out(result)
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        return {"ok": True, "status": "stopped", "next_offset": offset}
+
+
+class WebhookHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self) -> None:  # noqa: N802 - stdlib hook name
+        length = int(self.headers.get("content-length", "0"))
+        payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        if self.path.startswith("/telegram"):
+            command = normalize_telegram(payload)
+        elif self.path.startswith("/feishu"):
+            command = normalize_feishu(payload)
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        result = handle_command(command)
+        if result.get("ok") and command.get("platform") == "telegram":
+            try:
+                token = get_telegram_token()
+            except RuntimeError:
+                token = None  # webhook still ACKs; reply just skipped + logged
+            if token:
+                telegram_send_message(token, command.get("chat_id", ""), format_phone_reply(result))
+            else:
+                sys.stderr.write("[webhook] telegram reply skipped: token unavailable\n")
+        body = json.dumps(result, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("content-type", "application/json; charset=utf-8")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, _format: str, *_args: Any) -> None:
+        return
+
+
+def serve_webhook(host: str, port: int) -> None:
+    server = http.server.ThreadingHTTPServer((host, port), WebhookHandler)
+    print(f"agent-memory-message-gateway listening on http://{host}:{port}", file=sys.stderr)
+    server.serve_forever()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Personal Agent Memory message gateway")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    local = subparsers.add_parser("local", help="Handle a local test message")
+    local.add_argument("--sender-id", default="local_test")
+    local.add_argument("--chat-type", default="private", choices=["private", "group"])
+    local.add_argument("--text", required=True)
+    local.add_argument("--phone-reply", action="store_true", help="Print the compact phone reply instead of raw gateway JSON")
+
+    telegram = subparsers.add_parser("telegram-update", help="Handle a Telegram update JSON file or stdin")
+    telegram.add_argument("--json", default="-")
+    telegram.add_argument("--phone-reply", action="store_true", help="Print the compact phone reply instead of raw gateway JSON")
+
+    feishu = subparsers.add_parser("feishu-event", help="Handle a Feishu event JSON file or stdin")
+    feishu.add_argument("--json", default="-")
+    feishu.add_argument("--phone-reply", action="store_true", help="Print the compact phone reply instead of raw gateway JSON")
+
+    telegram_poll = subparsers.add_parser("telegram-poll", help="Poll Telegram updates (token from Keychain)")
+    telegram_poll.add_argument("--loop", action="store_true", help="Keep polling until interrupted")
+    telegram_poll.add_argument("--interval", type=float, default=1.0, help="Seconds to wait between polling cycles")
+    telegram_poll.add_argument("--timeout", type=int, default=25, help="Telegram long-poll timeout in seconds")
+    telegram_poll.add_argument("--limit", type=int, default=10, help="Maximum updates to fetch per request")
+    telegram_poll.add_argument("--offset", type=int, help="Optional Telegram update offset")
+    telegram_poll.add_argument("--no-reply", action="store_true", help="Do not send replies back to Telegram")
+
+    webhook = subparsers.add_parser("serve-webhook", help="Serve local Telegram/Feishu webhook endpoints")
+    webhook.add_argument("--host", default="127.0.0.1")
+    webhook.add_argument("--port", type=int, default=8787)
+
+    args = parser.parse_args()
+    if args.command == "local":
+        result = handle_command(normalize_local(args))
+    elif args.command == "telegram-update":
+        result = handle_command(normalize_telegram(read_json_arg(args.json)))
+    elif args.command == "feishu-event":
+        result = handle_command(normalize_feishu(read_json_arg(args.json)))
+    elif args.command == "telegram-poll":
+        result = telegram_poll_loop(args)
+    elif args.command == "serve-webhook":
+        serve_webhook(args.host, args.port)
+        return 0
+    else:
+        raise ValueError(args.command)
+    if getattr(args, "phone_reply", False):
+        json_out({"reply": format_phone_reply(result)})
+        return 0
+    json_out(result)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

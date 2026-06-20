@@ -1,0 +1,167 @@
+version: 1
+updated_at: "2026-06-18"
+
+# Task-type-aware token budget templates for memory.context_pack.
+#
+# When an agent calls memory.context_pack(task=..., task_type=...),
+# the builder picks the matching template, then allocates the requested
+# budget_tokens across sections per the percentages below.
+#
+# All percentages MUST sum to 100.
+# Sections with no recall fall back into `reserve`.
+
+sections:
+  - id: hard_rules
+    description: "Inviolable rules: secrets, safety, compliance."
+  - id: project_context
+    description: "Current project overview, scope, file layout."
+  - id: relevant_decisions
+    description: "Past ADRs and accepted decisions touching this task."
+  - id: known_pitfalls
+    description: "Historical failures, gotchas, regressions for this area."
+  - id: source_refs
+    description: "Pointers to original sources, docs, papers, URLs."
+  - id: reserve
+    description: "Slack budget for builder to redistribute at runtime."
+
+# Default template when task_type is not specified or unknown.
+default_template: unknown
+
+templates:
+  unknown:
+    description: "Default mix when task type cannot be inferred."
+    budget:
+      hard_rules: 15
+      project_context: 20
+      relevant_decisions: 20
+      known_pitfalls: 15
+      source_refs: 10
+      reserve: 20
+
+  debug_production:
+    description: "Live incident or production bug — pitfalls dominate."
+    budget:
+      hard_rules: 10
+      project_context: 15
+      relevant_decisions: 15
+      known_pitfalls: 40
+      source_refs: 10
+      reserve: 10
+
+  design_new_feature:
+    description: "Greenfield design — past decisions and project context dominate."
+    budget:
+      hard_rules: 10
+      project_context: 25
+      relevant_decisions: 40
+      known_pitfalls: 10
+      source_refs: 10
+      reserve: 5
+
+  refactor:
+    description: "Reshape existing code — balanced decisions and pitfalls."
+    budget:
+      hard_rules: 10
+      project_context: 25
+      relevant_decisions: 25
+      known_pitfalls: 25
+      source_refs: 10
+      reserve: 5
+
+  write_doc:
+    description: "Documentation or article — project context and sources dominate."
+    budget:
+      hard_rules: 10
+      project_context: 35
+      relevant_decisions: 20
+      known_pitfalls: 10
+      source_refs: 15
+      reserve: 10
+
+  code_review:
+    description: "Reviewing someone else's change — equal weight on decisions and pitfalls."
+    budget:
+      hard_rules: 15
+      project_context: 20
+      relevant_decisions: 25
+      known_pitfalls: 25
+      source_refs: 10
+      reserve: 5
+
+  research:
+    description: "Exploratory question — source refs and notes dominate."
+    budget:
+      hard_rules: 10
+      project_context: 15
+      relevant_decisions: 15
+      known_pitfalls: 10
+      source_refs: 40
+      reserve: 10
+
+  security_review:
+    description: "Threat modeling, vuln review — hard rules and pitfalls dominate."
+    budget:
+      hard_rules: 25
+      project_context: 15
+      relevant_decisions: 20
+      known_pitfalls: 30
+      source_refs: 5
+      reserve: 5
+
+  writing_synthesis:
+    description: "Topic synthesis for blog / sprout report — sources dominate."
+    budget:
+      hard_rules: 5
+      project_context: 10
+      relevant_decisions: 15
+      known_pitfalls: 5
+      source_refs: 50
+      reserve: 15
+
+# Heuristics to auto-infer task_type when the agent doesn't provide one.
+#
+# Matching protocol:
+#   1. Normalize task description to lowercase.
+#   2. For each rule in order, count how many of its keywords appear.
+#   3. Pick the rule with the highest match count. On tie, the rule listed
+#      EARLIER wins (so the order below matters for ambiguous tasks).
+#   4. If no rule matches, fall back to default_template (unknown).
+#
+# Rationale for current ordering: incident response and security review are
+# higher-priority signals than design/refactor wording that might co-occur.
+inference_rules:
+  - if_any_keyword: ["bug", "incident", "broken", "regression", "outage", "排障", "故障"]
+    task_type: debug_production
+  - if_any_keyword: ["threat", "vuln", "security review", "owasp", "安全审计"]
+    task_type: security_review
+  - if_any_keyword: ["design", "architect", "propose", "rfc", "adr", "设计", "方案"]
+    task_type: design_new_feature
+  - if_any_keyword: ["refactor", "cleanup", "rename", "重构"]
+    task_type: refactor
+  - if_any_keyword: ["doc", "readme", "guide", "tutorial", "文档", "教程"]
+    task_type: write_doc
+  - if_any_keyword: ["code review", "audit", "lint", "代码审查"]
+    task_type: code_review
+  - if_any_keyword: ["research", "investigate", "compare", "调研", "研究"]
+    task_type: research
+  - if_any_keyword: ["synthesis", "blog", "article", "draft", "文章", "草稿"]
+    task_type: writing_synthesis
+
+# Runtime defaults applied unless overridden by the call.
+runtime:
+  default_budget_tokens: 6000
+  min_budget_tokens: 2000
+  max_budget_tokens: 12000
+  max_items_per_section: 12
+  return_snippets_not_full_text: true
+  # prefer_recent_days biases ranking toward memories updated within N days.
+  # Applied to ALL templates; debug_production benefits most but it's harmless
+  # for design/research too.
+  prefer_recent_days: 30
+  # stale_warning policy:
+  #   include_in_results:  stale memories still appear, but each item carries
+  #                        an inline "[stale: ...]" tag per staleness-thresholds.
+  #                        Agent decides whether to act on them.
+  #   exclude_from_results: stale memories are dropped entirely.
+  #   reference_only:      stale memories returned as id+title only, no body.
+  stale_policy: include_in_results

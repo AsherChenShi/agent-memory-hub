@@ -1,0 +1,49 @@
+.DS_Store
+
+# Runtime indexes are derived from Markdown and can be rebuilt.
+indexes/*.sqlite
+indexes/*.sqlite-*
+indexes/source-index.json
+indexes/vectors/*
+!indexes/vectors/.gitkeep
+
+# Audit logs may contain sensitive queries or returned memory IDs.
+logs/*
+!logs/.gitkeep
+
+# Phone/message gateway runtime artifacts may contain raw user messages.
+gateway/trusted-users.local.yaml
+captures/inbox/*
+!captures/inbox/.gitkeep
+reports/sprouts/*
+!reports/sprouts/.gitkeep
+writing/drafts/*
+!writing/drafts/.gitkeep
+
+# Local app caches
+.obsidian/workspace*.json
+.obsidian/cache/
+
+# Secret material — defense in depth. The system reads no secrets from
+# files inside the repo (see docs/secret-manager-recipes.md), but block
+# accidental dotenv-style additions in case a contributor forgets.
+.env
+.env.*
+*.env
+*.secret
+*.pem
+*.key
+secrets.yaml
+secrets.yml
+secrets.json
+
+# age-encrypted secret migration bundles must never be tracked. The
+# secret scanner also blocks these by path rule (encrypted files can't be
+# content-scanned). See design doc §12.1.
+*.age
+secrets/*.age
+
+# reports/sprouts/ path moved to reports/insights/ after rename; keep both
+# patterns for back-compat during transition.
+reports/insights/*
+!reports/insights/.gitkeep

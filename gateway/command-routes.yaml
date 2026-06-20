@@ -1,0 +1,33 @@
+version: 1
+updated_at: "2026-06-14"
+routes:
+  help:
+    action: gateway.help
+    write: false
+  ask:
+    action: memory.answer
+    write: false
+  search:
+    action: memory.search
+    write: false
+  context:
+    action: memory.context_pack
+    write: false
+  save:
+    action: capture.queue
+    write: true
+  status:
+    action: capture.status
+    write: false
+  report:
+    action: report.queued
+    write: true
+  write:
+    action: writing.queued
+    write: true
+
+defaults:
+  sensitivity: local-private
+  source_trust: user-provided
+  group_policy: slash_or_mention_only
+

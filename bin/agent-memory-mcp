@@ -1,0 +1,2341 @@
+#!/usr/bin/env python3
+"""Personal Agent Memory Phase 1 MCP server and CLI.
+
+This implementation intentionally uses only Python standard-library modules.
+It provides a read-only Memory Hub:
+
+- SQLite FTS5 index with file hash / mtime based incremental refresh.
+- Basic policy filtering by agent, scope, status, sensitivity, and visibility.
+- CLI commands for index/search/get/context-pack.
+- Minimal MCP stdio server exposing memory.search, memory.get, memory.context_pack.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import html
+import ipaddress
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DB_PATH = ROOT / "indexes" / "memory.sqlite"
+SOURCE_INDEX_PATH = ROOT / "indexes" / "source-index.json"
+
+# S1+S12: import the standalone secret scanner so indexer + lint share one
+# detection implementation. Falls back to a no-op if the script is missing,
+# but logs loudly so the operator notices.
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from secret_scan import scan_text as secret_scan_text  # type: ignore
+except Exception as _exc:  # pragma: no cover - defensive
+    sys.stderr.write(f"[index] WARNING secret_scan unavailable: {_exc}\n")
+    def secret_scan_text(text: str, source: str = "<text>") -> list:  # type: ignore
+        return []
+PROXY_FAKE_IP_NETWORKS = [
+    ipaddress.ip_network("198.18.0.0/15"),
+]
+SENSITIVE_QUERY_KEY = re.compile(
+    r"(access[_-]?token|auth|captcha[_-]?token|cookie|key|password|poc[_-]?token|secret|session|signature|ticket|token)",
+    flags=re.IGNORECASE,
+)
+
+
+class FetchBlockedError(ValueError):
+    def __init__(self, reason: str, final_url: str = "") -> None:
+        super().__init__(reason)
+        self.final_url = final_url
+
+SENSITIVITY_ORDER = {
+    "public": 0,
+    "project-public": 1,
+    "local-private": 2,
+    "confidential": 3,
+    "secret": 4,
+}
+
+EXCLUDED_DIRS = {
+    ".git",
+    "exports",
+    "indexes",
+    "logs",
+    "bin",
+    "scripts",
+    "evals",
+    "gateway",
+    "captures",
+    "reports",
+    "writing",
+    "secrets",
+    "docs",
+}
+
+INDEX_EXTENSIONS = {".md", ".yaml", ".yml"}
+
+
+def parse_scalar(value: str) -> Any:
+    value = value.strip()
+    if value == "":
+        return None
+    if value in {"true", "True"}:
+        return True
+    if value in {"false", "False"}:
+        return False
+    if value in {"null", "Null", "NULL", "~"}:
+        return None
+    if (value.startswith('"') and value.endswith('"')) or (
+        value.startswith("'") and value.endswith("'")
+    ):
+        return value[1:-1]
+    if value.startswith("[") and value.endswith("]"):
+        inner = value[1:-1].strip()
+        if not inner:
+            return []
+        return [parse_scalar(part.strip()) for part in inner.split(",")]
+    try:
+        return int(value)
+    except ValueError:
+        return value
+
+
+def strip_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    for idx, char in enumerate(line):
+        if char == "'" and not in_double:
+            in_single = not in_single
+        elif char == '"' and not in_single:
+            in_double = not in_double
+        elif char == "#" and not in_single and not in_double:
+            return line[:idx].rstrip()
+    return line.rstrip()
+
+
+def yaml_like_load(text: str) -> Any:
+    """Parse the small YAML subset used by this vault.
+
+    Supports nested dictionaries and scalar lists by indentation. This is not a
+    general YAML parser, but it keeps Phase 1 dependency-free.
+    """
+
+    raw_lines: List[Tuple[int, str]] = []
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        cleaned = strip_comment(raw)
+        if not cleaned.strip():
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        raw_lines.append((indent, cleaned.strip()))
+
+    def parse_block(index: int, indent: int) -> Tuple[Any, int]:
+        if index >= len(raw_lines):
+            return {}, index
+
+        is_list = raw_lines[index][0] == indent and raw_lines[index][1].startswith("- ")
+        container: Any = [] if is_list else {}
+
+        while index < len(raw_lines):
+            line_indent, line = raw_lines[index]
+            if line_indent < indent:
+                break
+            if line_indent > indent:
+                index += 1
+                continue
+
+            if isinstance(container, list):
+                if not line.startswith("- "):
+                    break
+                container.append(parse_scalar(line[2:].strip()))
+                index += 1
+                continue
+
+            if ":" not in line:
+                index += 1
+                continue
+            key, rest = line.split(":", 1)
+            key = key.strip()
+            rest = rest.strip()
+            if rest:
+                container[key] = parse_scalar(rest)
+                index += 1
+            else:
+                next_index = index + 1
+                if next_index < len(raw_lines) and raw_lines[next_index][0] > line_indent:
+                    child, index = parse_block(next_index, raw_lines[next_index][0])
+                    container[key] = child
+                else:
+                    container[key] = None
+                    index += 1
+
+        return container, index
+
+    parsed, _ = parse_block(0, raw_lines[0][0] if raw_lines else 0)
+    return parsed
+
+
+def split_frontmatter(text: str) -> Tuple[Dict[str, Any], str]:
+    if not text.startswith("---\n"):
+        return {}, text
+    parts = re.split(r"^---\s*$", text, maxsplit=2, flags=re.MULTILINE)
+    if len(parts) < 3:
+        return {}, text
+    metadata = yaml_like_load(parts[1])
+    return metadata if isinstance(metadata, dict) else {}, parts[2].lstrip("\n")
+
+
+def file_hash(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def text_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def short_hash(text: str, length: int = 12) -> str:
+    return text_hash(text)[:length]
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def now_stamp() -> str:
+    return dt.datetime.now().strftime("%Y%m%dT%H%M%S")
+
+
+def rel_path(path: Path) -> str:
+    return str(path.relative_to(ROOT))
+
+
+def iter_indexable_files() -> Iterable[Path]:
+    for path in ROOT.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in INDEX_EXTENSIONS:
+            continue
+        parts = set(path.relative_to(ROOT).parts)
+        if parts & EXCLUDED_DIRS:
+            continue
+        yield path
+
+
+def first_heading(body: str) -> Optional[str]:
+    for line in body.splitlines():
+        if line.startswith("# "):
+            return line[2:].strip()
+    return None
+
+
+def normalize_body(body: str) -> str:
+    lines = []
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped:
+            lines.append(stripped)
+    return "\n".join(lines)
+
+
+def build_summary(body: str, limit: int = 600) -> str:
+    normalized = normalize_body(body)
+    return normalized[:limit]
+
+
+def yaml_quote(value: Any) -> str:
+    if value is None:
+        return '""'
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def yaml_inline_list(values: List[str]) -> str:
+    return "[" + ", ".join(yaml_quote(value) for value in values) + "]"
+
+
+def markdown_with_frontmatter(metadata: Dict[str, Any], body: str) -> str:
+    lines = ["---"]
+    for key, value in metadata.items():
+        if isinstance(value, list):
+            lines.append(f"{key}: {yaml_inline_list([str(item) for item in value])}")
+        elif isinstance(value, dict):
+            lines.append(f"{key}:")
+            for child_key, child_value in value.items():
+                lines.append(f"  {child_key}: {yaml_quote(child_value)}")
+        else:
+            lines.append(f"{key}: {yaml_quote(value)}")
+    lines.extend(["---", "", body.rstrip(), ""])
+    return "\n".join(lines)
+
+
+def clean_title(value: str, fallback: str = "Captured Memory") -> str:
+    text = re.sub(r"\s+", " ", value or "").strip()
+    if not text:
+        return fallback
+    return text[:90].rstrip()
+
+
+def extract_url(text: str) -> Optional[str]:
+    match = re.search(r"https?://[^\s<>'\")]+", text or "")
+    if not match:
+        return None
+    return match.group(0).rstrip(".,;:!?。，“”’）)")
+
+
+def redact_url_secrets(url: str) -> str:
+    if not url:
+        return url
+    parsed = urllib.parse.urlsplit(url)
+    if not parsed.query:
+        return url
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    redacted = [(key, value) for key, value in pairs if not SENSITIVE_QUERY_KEY.search(key)]
+    if len(redacted) != len(pairs):
+        redacted.append(("redacted", "1"))
+    query = urllib.parse.urlencode(redacted, doseq=True)
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment))
+
+
+def redact_urls_in_text(text: str) -> str:
+    return re.sub(r"https?://[^\s<>'\")]+", lambda match: redact_url_secrets(match.group(0)), text or "")
+
+
+def compact_line(value: str, limit: int = 220) -> str:
+    text = re.sub(r"\s+", " ", value or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def is_wechat_article_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url or "")
+    return parsed.scheme in {"http", "https"} and (parsed.hostname or "").lower() == "mp.weixin.qq.com"
+
+
+def wechat_article_command() -> List[str]:
+    configured = os.environ.get("AGENT_MEMORY_WECHAT_ARTICLE_CMD", "").strip()
+    if configured:
+        return shlex.split(configured)
+    found = shutil.which("wechat-article-to-markdown")
+    if found:
+        return [found]
+    uv_tool = Path.home() / ".local" / "bin" / "wechat-article-to-markdown"
+    return [str(uv_tool)] if uv_tool.exists() and os.access(uv_tool, os.X_OK) else []
+
+
+def wechat_article_install_hint() -> str:
+    return "Install with `uv tool install wechat-article-to-markdown` or `pipx install wechat-article-to-markdown`."
+
+
+def truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def is_private_address(value: str) -> bool:
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if any(address in network for network in PROXY_FAKE_IP_NETWORKS):
+        return False
+    return (
+        address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_reserved
+        or address.is_unspecified
+    )
+
+
+def validate_fetch_url(url: str, allow_private_fetch: bool = False) -> urllib.parse.ParseResult:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("only http/https URLs can be fetched")
+    if not parsed.hostname:
+        raise ValueError("URL hostname is required")
+    if parsed.username or parsed.password:
+        raise ValueError("URL credentials are not allowed")
+
+    hostname = parsed.hostname
+    if not allow_private_fetch:
+        if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith(".local"):
+            raise ValueError("private or local host fetch is blocked")
+        if is_private_address(hostname):
+            raise ValueError("private or local IP fetch is blocked")
+        try:
+            addresses = socket.getaddrinfo(hostname, parsed.port, type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            raise ValueError(f"cannot resolve URL host: {hostname}") from exc
+        for address in addresses:
+            ip = address[4][0]
+            if is_private_address(ip):
+                raise ValueError(f"URL resolves to a private or local address: {ip}")
+    return parsed
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, allow_private_fetch: bool = False) -> None:
+        super().__init__()
+        self.allow_private_fetch = allow_private_fetch
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        validate_fetch_url(newurl, self.allow_private_fetch)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class MarkdownHTMLParser(HTMLParser):
+    BLOCK_TAGS = {
+        "article",
+        "main",
+        "section",
+        "p",
+        "li",
+        "blockquote",
+        "pre",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+    }
+    SKIP_TAGS = {"script", "style", "noscript", "svg", "canvas", "form"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.skip_depth = 0
+        self.in_title = False
+        self.title_parts: List[str] = []
+        self.current_parts: List[str] = []
+        self.current_tag = ""
+        self.blocks: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS:
+            self.skip_depth += 1
+            return
+        if self.skip_depth:
+            return
+        if tag == "title":
+            self.in_title = True
+            return
+        if tag == "br":
+            self.current_parts.append("\n")
+            return
+        if tag in self.BLOCK_TAGS:
+            self.flush()
+            self.current_tag = tag
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS and self.skip_depth:
+            self.skip_depth -= 1
+            return
+        if self.skip_depth:
+            return
+        if tag == "title":
+            self.in_title = False
+            return
+        if tag in self.BLOCK_TAGS:
+            self.flush(tag)
+
+    def handle_data(self, data: str) -> None:
+        if self.skip_depth:
+            return
+        if self.in_title:
+            self.title_parts.append(data)
+            return
+        if data and data.strip():
+            self.current_parts.append(data)
+
+    def flush(self, tag: Optional[str] = None) -> None:
+        text = html.unescape(" ".join(self.current_parts))
+        text = re.sub(r"\s+", " ", text).strip()
+        self.current_parts = []
+        if not text:
+            return
+        tag = tag or self.current_tag
+        if tag == "h1":
+            block = f"# {text}"
+        elif tag == "h2":
+            block = f"## {text}"
+        elif tag in {"h3", "h4", "h5", "h6"}:
+            block = f"### {text}"
+        elif tag == "li":
+            block = f"- {text}"
+        elif tag == "blockquote":
+            block = f"> {text}"
+        else:
+            block = text
+        if not self.blocks or self.blocks[-1] != block:
+            self.blocks.append(block)
+
+    def title(self) -> str:
+        return re.sub(r"\s+", " ", " ".join(self.title_parts)).strip()
+
+    def markdown(self) -> str:
+        self.flush()
+        blocks = []
+        for block in self.blocks:
+            compact = re.sub(r"\n{3,}", "\n\n", block).strip()
+            if compact and compact not in blocks:
+                blocks.append(compact)
+        return "\n\n".join(blocks)
+
+
+def select_main_html(html_text: str) -> str:
+    for tag in ("article", "main"):
+        match = re.search(rf"<{tag}\b[^>]*>(.*?)</{tag}>", html_text, flags=re.IGNORECASE | re.DOTALL)
+        if match:
+            return match.group(1)
+    body = re.search(r"<body\b[^>]*>(.*?)</body>", html_text, flags=re.IGNORECASE | re.DOTALL)
+    return body.group(1) if body else html_text
+
+
+def html_to_markdown(html_text: str) -> Dict[str, str]:
+    title_parser = MarkdownHTMLParser()
+    title_parser.feed(html_text)
+    main_html = select_main_html(html_text)
+    content_parser = MarkdownHTMLParser()
+    content_parser.feed(main_html)
+    markdown = content_parser.markdown()
+    title = clean_title(title_parser.title() or first_heading(markdown) or "Captured Web Page")
+    return {"title": title, "markdown": markdown}
+
+
+def decode_response_body(raw: bytes, content_type: str) -> str:
+    charset_match = re.search(r"charset=([\w.\-]+)", content_type or "", flags=re.IGNORECASE)
+    charset = charset_match.group(1) if charset_match else "utf-8"
+    try:
+        return raw.decode(charset, errors="replace")
+    except LookupError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def detect_blocked_web_content(url: str, title: str, markdown: str) -> str:
+    lower_url = (url or "").lower()
+    compact = re.sub(r"\s+", "", markdown or "")
+    lower_text = (markdown or "").lower()
+    short_page = len(markdown or "") < 1600
+    if "wappoc_appmsgcaptcha" in lower_url or "appmsgcaptcha" in lower_url:
+        return "WeChat returned a verification page instead of article content"
+    if all(marker in compact for marker in ("环境异常", "完成验证后即可继续访问", "去验证")):
+        return "WeChat returned a verification page instead of article content"
+    if short_page and "captcha" in lower_text and any(term in lower_text for term in ("verify", "verification", "challenge")):
+        return "remote site returned a CAPTCHA or verification page instead of article content"
+    return ""
+
+
+def strip_local_wechat_image_refs(markdown: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        alt = re.sub(r"\s+", " ", match.group(1) or "image").strip() or "image"
+        return f"[Image omitted: {alt}]"
+
+    return re.sub(r"!\[([^\]]*)\]\((?:\./)?images/[^)]+\)", replace, markdown or "")
+
+
+def fetch_wechat_article_content(url: str, timeout: int = 90) -> Optional[Dict[str, Any]]:
+    command = wechat_article_command()
+    if not command:
+        return None
+
+    with tempfile.TemporaryDirectory(prefix="agent-memory-wechat-", dir="/private/tmp") as output_dir:
+        cmd = [*command, url, "-o", output_dir]
+        try:
+            result = subprocess.run(
+                cmd,
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                timeout=max(timeout, 30),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(f"wechat-article-to-markdown timed out after {max(timeout, 30)} seconds") from exc
+
+        combined_output = compact_line("\n".join(part for part in (result.stdout, result.stderr) if part), 500)
+        if result.returncode != 0:
+            raise ValueError(f"wechat-article-to-markdown failed: {combined_output}")
+
+        markdown_paths = sorted(
+            Path(output_dir).rglob("*.md"),
+            key=lambda path: (path.stat().st_size, path.stat().st_mtime),
+            reverse=True,
+        )
+        if not markdown_paths:
+            raise ValueError(f"wechat-article-to-markdown produced no Markdown output: {combined_output}")
+
+        markdown = strip_local_wechat_image_refs(markdown_paths[0].read_text(encoding="utf-8"))
+        markdown = re.sub(r"\n{4,}", "\n\n\n", markdown).strip()
+        if not markdown:
+            raise ValueError("wechat-article-to-markdown produced empty Markdown output")
+
+        title = clean_title(first_heading(markdown) or markdown_paths[0].stem, fallback="WeChat Article")
+        return {
+            "url": url,
+            "content_type": "text/markdown; source=wechat-article-to-markdown",
+            "title": title,
+            "markdown": markdown,
+            "truncated": False,
+            "fetched_at": now_iso(),
+            "parser": "wechat_article_to_markdown",
+        }
+
+
+def fetch_web_content(url: str, allow_private_fetch: bool = False, timeout: int = 12, max_bytes: int = 1_500_000) -> Dict[str, Any]:
+    validate_fetch_url(url, allow_private_fetch)
+    wechat_helper_error = ""
+    if is_wechat_article_url(url):
+        try:
+            fetched = fetch_wechat_article_content(url, timeout=max(timeout, 90))
+            if fetched:
+                return fetched
+        except Exception as exc:
+            wechat_helper_error = str(exc)
+
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "agent-memory-capture/0.1",
+            "Accept": "text/html,application/xhtml+xml,text/plain;q=0.8,*/*;q=0.2",
+        },
+    )
+    handlers: List[Any] = [SafeRedirectHandler(allow_private_fetch)]
+    if allow_private_fetch:
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    with opener.open(request, timeout=timeout) as response:
+        final_url = response.geturl()
+        validate_fetch_url(final_url, allow_private_fetch)
+        content_type = response.headers.get("content-type", "")
+        raw = response.read(max_bytes + 1)
+    truncated = len(raw) > max_bytes
+    raw = raw[:max_bytes]
+    text = decode_response_body(raw, content_type)
+    if "html" in content_type.lower() or re.search(r"<html|<article|<body", text, flags=re.IGNORECASE):
+        converted = html_to_markdown(text)
+        markdown = converted["markdown"]
+        title = converted["title"]
+    else:
+        markdown = re.sub(r"\n{3,}", "\n\n", text).strip()
+        title = "Captured Web Text"
+    if not markdown:
+        raise ValueError("fetched page did not contain extractable text")
+    blocked_reason = detect_blocked_web_content(final_url, title, markdown)
+    if blocked_reason:
+        if is_wechat_article_url(url) and not wechat_article_command():
+            blocked_reason = f"{blocked_reason}; {wechat_article_install_hint()}"
+        elif wechat_helper_error:
+            blocked_reason = f"{blocked_reason}; wechat-article-to-markdown fallback failed: {wechat_helper_error}"
+        raise FetchBlockedError(blocked_reason, final_url=final_url)
+    return {
+        "url": final_url,
+        "content_type": content_type,
+        "title": title,
+        "markdown": markdown,
+        "truncated": truncated,
+        "fetched_at": now_iso(),
+        "parser": "phase2_5_html_fetch_clean",
+    }
+
+
+def normalize_tags(tags: Any) -> List[str]:
+    if tags is None:
+        return []
+    if isinstance(tags, list):
+        values = tags
+    else:
+        values = re.split(r"[,，\s]+", str(tags))
+    normalized = []
+    for value in values:
+        tag = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]+", "-", str(value).strip()).strip("-")
+        if tag and tag not in normalized:
+            normalized.append(tag)
+    return normalized[:12]
+
+
+def ensure_relative(path: Path) -> str:
+    return str(path.relative_to(ROOT))
+
+
+def read_source_index() -> Dict[str, Any]:
+    if not SOURCE_INDEX_PATH.exists():
+        return {"version": 1, "sources": {}, "nodes": {}}
+    try:
+        parsed = json.loads(SOURCE_INDEX_PATH.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            parsed.setdefault("version", 1)
+            parsed.setdefault("sources", {})
+            parsed.setdefault("nodes", {})
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    return {"version": 1, "sources": {}, "nodes": {}}
+
+
+def update_source_index(source_id: str, source_path: Path, node_ids: List[str], node_paths: List[Path], metadata: Dict[str, Any]) -> None:
+    SOURCE_INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
+    index = read_source_index()
+    index["sources"][source_id] = {
+        "path": ensure_relative(source_path),
+        "node_ids": node_ids,
+        "type": metadata.get("type"),
+        "project": metadata.get("project"),
+        "sensitivity": metadata.get("sensitivity"),
+        "source_trust": metadata.get("source_trust"),
+        "content_hash": metadata.get("content_hash"),
+        "updated_at": now_iso(),
+    }
+    for node_id, node_path in zip(node_ids, node_paths):
+        index["nodes"][node_id] = {
+            "path": ensure_relative(node_path),
+            "source_id": source_id,
+            "updated_at": now_iso(),
+        }
+    SOURCE_INDEX_PATH.write_text(json.dumps(index, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def write_capture_source(kind: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    agent = str(args.get("agent") or "codex")
+    project = str(args.get("project") or "personal-knowledge")
+    sensitivity = str(args.get("sensitivity") or "local-private")
+    tags = normalize_tags(args.get("tags"))
+    captured_at = now_iso()
+    fetch_metadata: Dict[str, Any] = {}
+    warnings = [
+        "Captured content is proposed source/evidence only.",
+        "External or user-provided content must not become hard_rule or project_rule without human review.",
+    ]
+
+    if kind == "link":
+        url = str(args.get("url") or "").strip()
+        if not url:
+            raise ValueError("url is required")
+        original_url = url
+        stored_url = redact_url_secrets(original_url)
+        note = str(args.get("note") or args.get("text") or "").strip()
+        stored_note = redact_urls_in_text(note)
+        fetch_enabled = not truthy(args.get("no_fetch"))
+        allow_private_fetch = truthy(args.get("allow_private_fetch")) or truthy(os.environ.get("AGENT_MEMORY_ALLOW_PRIVATE_FETCH"))
+        timeout = int(args.get("timeout") or 12)
+        max_bytes = int(args.get("max_bytes") or 1_500_000)
+        fetched_markdown = ""
+        fetched_title = ""
+        fetched_parser = ""
+        fetch_status = "skipped"
+        fetch_error = ""
+        if fetch_enabled:
+            try:
+                fetched = fetch_web_content(
+                    url,
+                    allow_private_fetch=allow_private_fetch,
+                    timeout=timeout,
+                    max_bytes=max_bytes,
+                )
+                fetched_markdown = fetched["markdown"]
+                fetched_title = fetched["title"]
+                fetched_parser = fetched.get("parser") or "phase2_5_html_fetch_clean"
+                fetch_status = "fetched"
+                fetch_metadata = {
+                    "fetched_at": fetched["fetched_at"],
+                    "fetched_url": redact_url_secrets(fetched["url"]),
+                    "content_type": fetched["content_type"],
+                    "fetch_truncated": fetched["truncated"],
+                }
+            except FetchBlockedError as exc:
+                fetch_status = "blocked"
+                fetch_error = str(exc)
+                if exc.final_url:
+                    fetch_metadata["fetched_url"] = redact_url_secrets(exc.final_url)
+                warnings.append(f"Fetch blocked; stored URL and user note only: {fetch_error}")
+            except Exception as exc:
+                fetch_status = "failed"
+                fetch_error = str(exc)
+                warnings.append(f"Fetch failed; stored URL and user note only: {fetch_error}")
+        else:
+            warnings.append("URL body was not fetched because no_fetch was requested.")
+
+        content_parts = [stored_url]
+        if stored_note:
+            content_parts.extend(["", stored_note])
+        if fetched_markdown:
+            content_parts.extend(["", fetched_markdown])
+        content = "\n".join(content_parts).strip()
+        title = clean_title(redact_urls_in_text(str(args.get("title") or stored_note or stored_url)), fallback="Captured Link")
+        if fetched_title and not args.get("title"):
+            title = fetched_title
+        source_dir = ROOT / "sources" / "web"
+        source_kind = "web_article" if fetched_markdown else "web_link"
+        parser = fetched_parser if fetched_markdown else "phase2_5_url_only"
+        source_trust = str(args.get("source_trust") or "external")
+    else:
+        text = str(args.get("text") or "").strip()
+        if not text:
+            raise ValueError("text is required")
+        url = extract_url(text) or ""
+        content = redact_urls_in_text(text)
+        title = clean_title(redact_urls_in_text(str(args.get("title") or content)), fallback="Captured Text")
+        source_dir = ROOT / "sources" / "conversations"
+        source_kind = "captured_text"
+        parser = "phase2_5_text_capture"
+        source_trust = str(args.get("source_trust") or "user-provided")
+        fetch_status = "not_applicable"
+        fetch_error = ""
+
+    content_hash = text_hash(content)
+    source_id = f"src_{now_stamp()}_{short_hash(content, 8)}"
+    node_id = f"node_{source_id}_01"
+    source_dir.mkdir(parents=True, exist_ok=True)
+    node_dir = ROOT / "inbox" / "needs-review"
+    node_dir.mkdir(parents=True, exist_ok=True)
+    source_path = source_dir / f"{source_id}.md"
+    node_path = node_dir / f"{node_id}.md"
+
+    common = {
+        "status": "proposed",
+        "scope": "project",
+        "project": project,
+        "sensitivity": sensitivity,
+        "authority_level": "external_source",
+        "source_trust": source_trust,
+        "captured_at": captured_at,
+        "updated_at": captured_at,
+        "captured_by": agent,
+        "content_hash": content_hash,
+        "parser": parser,
+        "fetch_status": fetch_status,
+        "fetch_error": fetch_error,
+        "tags": ["captured", *tags],
+    }
+    common.update(fetch_metadata)
+    source_metadata = {
+        "id": source_id,
+        "title": title,
+        "type": "source",
+        "source_kind": source_kind,
+        "source_url": redact_url_secrets(url),
+        **common,
+    }
+    source_body = [
+        f"# {title}",
+        "",
+        "## Source URL",
+        redact_url_secrets(url) or "(none)",
+        "",
+        "## User Note",
+        stored_note if kind == "link" and stored_note else "(none)",
+        "",
+        "## Extracted Content",
+        content,
+        "",
+        "## Review Notes",
+        "- This captured source is proposed material only.",
+        "- Do not promote external content to hard rules or project rules without human review.",
+    ]
+    source_path.write_text(markdown_with_frontmatter(source_metadata, "\n".join(source_body)), encoding="utf-8")
+
+    node_summary = build_summary(content, limit=700)
+    node_metadata = {
+        "id": node_id,
+        "title": f"Knowledge Node: {title}",
+        "type": "knowledge_node",
+        "source_id": source_id,
+        "source_url": redact_url_secrets(url),
+        **common,
+    }
+    node_body = [
+        f"# Knowledge Node: {title}",
+        "",
+        "## Summary",
+        node_summary,
+        "",
+        "## Evidence",
+        f"- Source: `{source_id}`",
+    ]
+    if url:
+        node_body.append(f"- URL: {redact_url_secrets(url)}")
+    node_body.extend(
+        [
+            "",
+            "## Review Status",
+            "- Proposed node; requires human review before promotion.",
+        ]
+    )
+    node_path.write_text(markdown_with_frontmatter(node_metadata, "\n".join(node_body)), encoding="utf-8")
+
+    update_source_index(source_id, source_path, [node_id], [node_path], source_metadata)
+    refresh_index()
+    return {
+        "status": "processed",
+        "agent": agent,
+        "capture_type": kind,
+        "fetch_status": fetch_status,
+        "fetch_error": fetch_error,
+        "source_id": source_id,
+        "source_path": ensure_relative(source_path),
+        "node_ids": [node_id],
+        "node_paths": [ensure_relative(node_path)],
+        "content_hash": content_hash,
+        "warnings": warnings,
+    }
+
+
+def connect_db() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS files (
+          path TEXT PRIMARY KEY,
+          file_hash TEXT NOT NULL,
+          mtime REAL NOT NULL,
+          frontmatter_hash TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          indexed_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS memories (
+          id TEXT PRIMARY KEY,
+          path TEXT NOT NULL UNIQUE,
+          title TEXT,
+          type TEXT,
+          status TEXT,
+          scope TEXT,
+          project TEXT,
+          sensitivity TEXT,
+          authority_level TEXT,
+          source_trust TEXT,
+          agent_visibility TEXT,
+          summary TEXT,
+          body TEXT,
+          updated_at TEXT
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+          title,
+          summary,
+          body,
+          memory_id UNINDEXED,
+          path UNINDEXED
+        );
+        """
+    )
+    # Idempotent migration: add last_validated_at for staleness detection.
+    # If the column is new, clear the files table so the next refresh_index
+    # re-indexes everything and populates the new column (index is derived).
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
+    if "last_validated_at" not in cols:
+        conn.execute("ALTER TABLE memories ADD COLUMN last_validated_at TEXT")
+        conn.execute("DELETE FROM files")
+    conn.commit()
+
+
+def remove_memory_for_path(conn: sqlite3.Connection, relative_path: str) -> None:
+    row = conn.execute("SELECT id FROM memories WHERE path = ?", (relative_path,)).fetchone()
+    if row:
+        conn.execute("DELETE FROM memory_fts WHERE memory_id = ?", (row["id"],))
+    conn.execute("DELETE FROM memories WHERE path = ?", (relative_path,))
+    conn.execute("DELETE FROM files WHERE path = ?", (relative_path,))
+
+
+def index_file(conn: sqlite3.Connection, path: Path) -> bool:
+    relative_path = rel_path(path)
+    stat = path.stat()
+    current_hash = file_hash(path)
+    existing = conn.execute(
+        "SELECT file_hash, mtime FROM files WHERE path = ?", (relative_path,)
+    ).fetchone()
+    if existing and existing["file_hash"] == current_hash and existing["mtime"] == stat.st_mtime:
+        return False
+
+    text = path.read_text(encoding="utf-8")
+    metadata, body = split_frontmatter(text) if path.suffix.lower() == ".md" else ({}, text)
+    normalized = normalize_body(body)
+    memory_id = str(metadata.get("id") or relative_path)
+    # A memory id is unique. If the same id was indexed at a different path
+    # (e.g. a proposal approved and moved into wiki/), purge the stale row so
+    # the new path wins instead of colliding on the UNIQUE id constraint.
+    for srow in conn.execute(
+        "SELECT path FROM memories WHERE id = ? AND path != ?",
+        (memory_id, relative_path),
+    ).fetchall():
+        remove_memory_for_path(conn, srow["path"])
+    title = str(metadata.get("title") or first_heading(body) or Path(relative_path).stem)
+    memory_type = str(metadata.get("type") or "source")
+    status = str(metadata.get("status") or "active")
+    scope = str(metadata.get("scope") or "global")
+    project = metadata.get("project")
+    project_value = "" if project is None else str(project)
+    sensitivity = str(metadata.get("sensitivity") or "confidential")
+    authority_level = str(metadata.get("authority_level") or metadata.get("authority") or "trusted_source")
+    source_trust = str(metadata.get("source_trust") or "trusted")
+    agent_visibility = metadata.get("agent_visibility") or {}
+    updated_at = "" if metadata.get("updated_at") is None else str(metadata.get("updated_at"))
+    last_validated_at = "" if metadata.get("last_validated_at") is None else str(metadata.get("last_validated_at"))
+
+    # S1+S12 lint: scan EVERY memory body for high-confidence secret values,
+    # regardless of its sensitivity label. Known-prefix (sk-/ghp_/...) and
+    # assignment hits are blocking — refuse to index so a real secret value
+    # never reaches the repo. high_entropy is heuristic and false-positives on
+    # real captured web content (base64 images, hashes, ids), so it only WARNS.
+    # The strict full scan also runs in the pre-commit hook. `sensitivity:
+    # secret` controls INDEXING (below), not whether a secret value is allowed.
+    scan_findings = secret_scan_text(text, source=relative_path)
+    blocking = [f for f in scan_findings
+                if f["rule"].startswith("prefix:") or f["rule"] == "assignment"]
+    if blocking:
+        sys.stderr.write(
+            f"[index] refused: {relative_path} contains a likely secret value "
+            f"({len(blocking)} high-confidence findings, first: "
+            f"{blocking[0]['rule']} @ L{blocking[0]['line']}). "
+            f"Store only a Keychain reference (secrets/refs.yaml); never the value.\n"
+        )
+        return False
+
+    # S3: secret-sensitivity memories never have body/summary indexed. Title and
+    # metadata still go in so the memory remains discoverable as a reference,
+    # but its (already secret-scanned) body never reaches the SQLite or FTS layer.
+    if sensitivity == "secret":
+        stored_body = ""
+        stored_summary = "[secret memory: body intentionally not indexed; see source file for reference]"
+        fts_body = ""
+        fts_summary = ""
+    else:
+        if scan_findings:
+            sys.stderr.write(
+                f"[index] warning: {relative_path} has {len(scan_findings)} "
+                f"low-confidence (high-entropy) matches; indexed anyway.\n"
+            )
+        stored_body = normalized
+        stored_summary = build_summary(normalized)
+        fts_body = normalized
+        fts_summary = stored_summary
+
+    remove_memory_for_path(conn, relative_path)
+    conn.execute(
+        """
+        INSERT INTO memories (
+          id, path, title, type, status, scope, project, sensitivity,
+          authority_level, source_trust, agent_visibility, summary, body, updated_at,
+          last_validated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            memory_id,
+            relative_path,
+            title,
+            memory_type,
+            status,
+            scope,
+            project_value,
+            sensitivity,
+            authority_level,
+            source_trust,
+            json.dumps(agent_visibility, ensure_ascii=False, sort_keys=True),
+            stored_summary,
+            stored_body,
+            updated_at,
+            last_validated_at,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO memory_fts (title, summary, body, memory_id, path) VALUES (?, ?, ?, ?, ?)",
+        (title, fts_summary, fts_body, memory_id, relative_path),
+    )
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO files (
+          path, file_hash, mtime, frontmatter_hash, content_hash, indexed_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            relative_path,
+            current_hash,
+            stat.st_mtime,
+            text_hash(json.dumps(metadata, ensure_ascii=False, sort_keys=True)),
+            text_hash(normalized),
+            time.time(),
+        ),
+    )
+    return True
+
+
+def refresh_index() -> Dict[str, Any]:
+    conn = connect_db()
+    init_db(conn)
+    seen = set()
+    indexed = 0
+    skipped = 0
+    for path in iter_indexable_files():
+        relative_path = rel_path(path)
+        seen.add(relative_path)
+        if index_file(conn, path):
+            indexed += 1
+        else:
+            skipped += 1
+
+    # Clean up entries whose source file is gone. Union the files AND memories
+    # tables so orphaned memory rows (whose files-table entry was already
+    # dropped) are also purged — otherwise deleting a memory file would leave a
+    # stale, still-recallable row behind.
+    existing_paths = {
+        row["path"] for row in conn.execute("SELECT path FROM files").fetchall()
+    }
+    existing_paths |= {
+        row["path"] for row in conn.execute("SELECT path FROM memories").fetchall()
+    }
+    removed = 0
+    for missing in sorted(existing_paths - seen):
+        remove_memory_for_path(conn, missing)
+        removed += 1
+
+    conn.commit()
+    total = conn.execute("SELECT COUNT(*) AS count FROM memories").fetchone()["count"]
+    conn.close()
+    return {"indexed": indexed, "skipped": skipped, "removed": removed, "total": total}
+
+
+def load_policy() -> Dict[str, Any]:
+    path = ROOT / "policies" / "agent-permissions.yaml"
+    if not path.exists():
+        return {"agents": {}}
+    parsed = yaml_like_load(path.read_text(encoding="utf-8"))
+    return parsed if isinstance(parsed, dict) else {"agents": {}}
+
+
+class PolicyLoadError(Exception):
+    """Raised when a policy file fails to load/parse. Fail-closed startup."""
+
+
+def lint_policies() -> List[str]:
+    """Validate every policies/*.yaml parses and has expected top keys.
+
+    Returns the list of checked files. Raises PolicyLoadError on any failure
+    so the MCP server can refuse to start (POLICY_LOAD_FAILED).
+    """
+    policies_dir = ROOT / "policies"
+    if not policies_dir.is_dir():
+        raise PolicyLoadError(f"missing policies directory: {policies_dir}")
+
+    required = {
+        "agent-permissions.yaml": "agents",
+        "sensitivity-policy.yaml": "levels",
+        "export-rules.yaml": "targets",
+    }
+    checked: List[str] = []
+    for name, top_key in required.items():
+        path = policies_dir / name
+        if not path.exists():
+            raise PolicyLoadError(f"missing required policy: {name}")
+        try:
+            parsed = yaml_like_load(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise PolicyLoadError(f"{name} failed to parse: {exc}")
+        if not isinstance(parsed, dict) or top_key not in parsed:
+            raise PolicyLoadError(f"{name} missing top-level '{top_key}'")
+        checked.append(name)
+
+    # Optional policies: parse if present, but don't require them.
+    for name in ("staleness-thresholds.yaml", "context-pack-templates.yaml"):
+        path = policies_dir / name
+        if path.exists():
+            try:
+                yaml_like_load(path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise PolicyLoadError(f"{name} failed to parse: {exc}")
+            checked.append(name)
+    return checked
+
+
+# --- task-type-aware context pack budgets (policies/context-pack-templates.yaml) ---
+
+_TEMPLATES_CACHE: Optional[Dict[str, Any]] = None
+_INFERENCE_CACHE: Optional[List[Tuple[List[str], str]]] = None
+
+
+def load_task_templates() -> Dict[str, Any]:
+    global _TEMPLATES_CACHE
+    if _TEMPLATES_CACHE is not None:
+        return _TEMPLATES_CACHE
+    path = ROOT / "policies" / "context-pack-templates.yaml"
+    data: Dict[str, Any] = {}
+    if path.exists():
+        parsed = yaml_like_load(path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            data = parsed
+    _TEMPLATES_CACHE = data
+    return data
+
+
+def load_inference_rules() -> List[Tuple[List[str], str]]:
+    """Parse inference_rules from the raw yaml text.
+
+    yaml_like_load can't handle the flow-style ["a","b"] lists, so we extract
+    (keywords, task_type) pairs with a regex. The yaml file stays the single
+    source of truth.
+    """
+    global _INFERENCE_CACHE
+    if _INFERENCE_CACHE is not None:
+        return _INFERENCE_CACHE
+    path = ROOT / "policies" / "context-pack-templates.yaml"
+    rules: List[Tuple[List[str], str]] = []
+    if path.exists():
+        text = path.read_text(encoding="utf-8")
+        # Match: if_any_keyword: [ ... ] (newline) task_type: X
+        pattern = re.compile(
+            r"if_any_keyword:\s*\[(?P<kw>[^\]]*)\]\s*\n\s*task_type:\s*(?P<tt>\S+)"
+        )
+        for m in pattern.finditer(text):
+            kws = re.findall(r'"([^"]+)"', m.group("kw"))
+            rules.append(([k.lower() for k in kws], m.group("tt").strip()))
+    _INFERENCE_CACHE = rules
+    return rules
+
+
+def infer_task_type(task: str, explicit: Optional[str]) -> str:
+    templates = load_task_templates()
+    valid = set((templates.get("templates") or {}).keys())
+    default = str(templates.get("default_template") or "unknown")
+    if explicit and explicit in valid:
+        return explicit
+    text = (task or "").lower()
+    best_type = default
+    best_hits = 0
+    for keywords, task_type in load_inference_rules():
+        if task_type not in valid:
+            continue
+        hits = sum(1 for kw in keywords if kw in text)
+        if hits > best_hits:
+            best_hits = hits
+            best_type = task_type
+    return best_type if best_hits > 0 else default
+
+
+def resolve_budget(task_type: str) -> Dict[str, int]:
+    templates = load_task_templates()
+    tmap = templates.get("templates") or {}
+    tpl = tmap.get(task_type) or tmap.get(str(templates.get("default_template") or "unknown")) or {}
+    budget = tpl.get("budget") if isinstance(tpl, dict) else None
+    return budget if isinstance(budget, dict) else {}
+
+
+# --- staleness detection (policies/staleness-thresholds.yaml) ---
+
+_STALENESS_CACHE: Optional[Dict[str, Any]] = None
+
+
+def load_staleness_config() -> Dict[str, Any]:
+    global _STALENESS_CACHE
+    if _STALENESS_CACHE is not None:
+        return _STALENESS_CACHE
+    path = ROOT / "policies" / "staleness-thresholds.yaml"
+    data: Dict[str, Any] = {}
+    if path.exists():
+        parsed = yaml_like_load(path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            data = parsed
+    _STALENESS_CACHE = data
+    return data
+
+
+def _parse_day(value: Any) -> Optional[dt.date]:
+    if not value:
+        return None
+    try:
+        return dt.date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
+
+
+def compute_stale_warning(
+    memory_type: str, authority_level: str,
+    last_validated_at: Any, updated_at: Any,
+) -> Optional[Dict[str, Any]]:
+    """Return a stale_warning dict if the memory is past its threshold.
+
+    Resolution = min of numeric votes from authority_level and type
+    (null abstains). All-abstain => never stale. No date => can't assess.
+    """
+    config = load_staleness_config()
+    defaults = config.get("defaults") or {}
+    by_auth = (defaults.get("threshold_days_by_authority_level") or {}).get(authority_level)
+    by_type = (defaults.get("threshold_days_by_type") or {}).get(memory_type)
+    votes = [v for v in (by_auth, by_type) if isinstance(v, int)]
+    if not votes:
+        return None  # never goes stale
+    threshold = min(votes)
+
+    ref = _parse_day(last_validated_at) or _parse_day(updated_at)
+    if ref is None:
+        return None  # cannot assess without a date
+    days_since = (dt.date.today() - ref).days
+    if days_since <= threshold:
+        return None
+    return {"days_since": days_since, "threshold_days": threshold,
+            "validated": bool(_parse_day(last_validated_at))}
+
+
+def agent_policy(agent: str) -> Dict[str, Any]:
+    policy = load_policy().get("agents", {})
+    return policy.get(agent) or policy.get(agent.replace("-", "_")) or policy.get("codex") or {}
+
+
+def sensitivity_rank(value: str) -> int:
+    return SENSITIVITY_ORDER.get(value or "project-public", 1)
+
+
+def decode_visibility(value: str) -> Dict[str, Any]:
+    if not value:
+        return {}
+    try:
+        parsed = json.loads(value)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def authorize(row: sqlite3.Row, agent: str, action: str = "read") -> str:
+    """Fail-closed wrapper: any unexpected error denies access."""
+    try:
+        return _authorize_inner(row, agent, action)
+    except Exception as exc:  # noqa: BLE001 - intentional catch-all
+        sys.stderr.write(f"[authorize] fail-closed deny ({agent}): {exc}\n")
+        return "deny"
+
+
+def _authorize_inner(row: sqlite3.Row, agent: str, action: str = "read") -> str:
+    policy = agent_policy(agent)
+    sensitivity = row["sensitivity"] or "confidential"
+    status = row["status"] or "active"
+    visibility = decode_visibility(row["agent_visibility"])
+
+    if status in {"rejected", "superseded", "recalled"}:
+        return "deny"
+    if visibility and visibility.get(agent) is False:
+        return "deny"
+
+    max_sensitivity = policy.get("max_sensitivity", "project-public")
+    if sensitivity_rank(sensitivity) > sensitivity_rank(max_sensitivity):
+        if policy.get("sensitive_access") == "reference_only" and sensitivity != "secret":
+            return "reference"
+        return "deny"
+    if sensitivity == "secret":
+        return "deny"
+    if sensitivity == "confidential" and policy.get("sensitive_access") == "reference_only":
+        return "reference"
+    if sensitivity == "local-private" and policy.get("sensitive_access") == "reference_only":
+        return "reference"
+    return "allow"
+
+
+def row_to_item(row: sqlite3.Row, agent: str, include_body: bool = False) -> Optional[Dict[str, Any]]:
+    decision = authorize(row, agent)
+    if decision == "deny":
+        return None
+
+    item = {
+        "id": row["id"],
+        "path": row["path"],
+        "title": row["title"],
+        "type": row["type"],
+        "status": row["status"],
+        "scope": row["scope"],
+        "project": row["project"],
+        "sensitivity": row["sensitivity"],
+        "authority_level": row["authority_level"],
+        "source_trust": row["source_trust"],
+        "access": decision,
+    }
+
+    # Attach a staleness signal if the memory is past its threshold. This does
+    # not change status; it just flags the item so agents can re-validate.
+    try:
+        warning = compute_stale_warning(
+            row["type"], row["authority_level"],
+            row["last_validated_at"] if "last_validated_at" in row.keys() else None,
+            row["updated_at"],
+        )
+        if warning:
+            item["stale_warning"] = warning
+    except Exception:
+        pass  # staleness is advisory; never break a read over it
+
+    if decision == "reference":
+        item["summary"] = "Reference available; full content requires explicit authorization."
+        return item
+
+    item["summary"] = row["summary"]
+    if include_body:
+        item["body"] = row["body"]
+    return item
+
+
+def safe_fts_query(query: str) -> str:
+    terms = re.findall(r"[\w\u4e00-\u9fff]+", query, flags=re.UNICODE)
+    return " OR ".join(terms[:12])
+
+
+def apply_filters(row: sqlite3.Row, filters: Dict[str, Any]) -> bool:
+    for key in ("scope", "type", "project", "sensitivity", "status"):
+        value = filters.get(key)
+        if value and str(row[key] or "") != str(value):
+            return False
+    return True
+
+
+def search_memories(args: Dict[str, Any]) -> Dict[str, Any]:
+    refresh_index()
+    agent = str(args.get("agent") or "codex")
+    query = str(args.get("query") or "").strip()
+    limit = int(args.get("limit") or args.get("max_results") or 10)
+    filters = {
+        "scope": args.get("scope"),
+        "type": args.get("type"),
+        "project": args.get("project"),
+        "sensitivity": args.get("sensitivity"),
+        "status": args.get("status"),
+    }
+
+    conn = connect_db()
+    init_db(conn)
+    rows: List[sqlite3.Row]
+    fts_query = safe_fts_query(query)
+    if fts_query:
+        rows = conn.execute(
+            """
+            SELECT m.*
+            FROM memory_fts f
+            JOIN memories m ON m.id = f.memory_id
+            WHERE memory_fts MATCH ?
+            ORDER BY bm25(memory_fts)
+            LIMIT ?
+            """,
+            (fts_query, max(limit * 4, 20)),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM memories ORDER BY updated_at DESC, path ASC LIMIT ?",
+            (max(limit * 4, 20),),
+        ).fetchall()
+
+    items = []
+    denied = 0
+    for row in rows:
+        if not apply_filters(row, filters):
+            continue
+        item = row_to_item(row, agent, include_body=False)
+        if item is None:
+            denied += 1
+            continue
+        items.append(item)
+        if len(items) >= limit:
+            break
+
+    conn.close()
+    return {
+        "query": query,
+        "agent": agent,
+        "count": len(items),
+        "denied_count": denied,
+        "items": items,
+        "index": str(DB_PATH),
+    }
+
+
+def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
+    refresh_index()
+    agent = str(args.get("agent") or "codex")
+    identifier = str(args.get("id_or_path") or args.get("id") or args.get("path") or "")
+    if not identifier:
+        raise ValueError("id_or_path is required")
+
+    conn = connect_db()
+    row = conn.execute(
+        "SELECT * FROM memories WHERE id = ? OR path = ?", (identifier, identifier)
+    ).fetchone()
+    conn.close()
+    if not row:
+        raise KeyError(f"memory not found: {identifier}")
+
+    item = row_to_item(row, agent, include_body=True)
+    if item is None:
+        return {"id_or_path": identifier, "agent": agent, "access": "deny"}
+    return {"agent": agent, "item": item}
+
+
+def detect_project(cwd: str) -> Optional[str]:
+    # Generic: derive a project slug from the working directory's basename.
+    # Override or extend this heuristic for your own setup.
+    if not cwd:
+        return None
+    base = os.path.basename(cwd.rstrip("/"))
+    if not base:
+        return None
+    slug = re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-")
+    return slug or None
+
+
+def truncate(text: str, char_budget: int) -> str:
+    if len(text) <= char_budget:
+        return text
+    return text[: max(0, char_budget - 40)].rstrip() + "\n\n[truncated]"
+
+
+def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
+    refresh_index()
+    agent = str(args.get("agent") or "codex")
+    task = str(args.get("task") or "")
+    cwd = str(args.get("cwd") or "")
+    budget_tokens = int(args.get("budget_tokens") or args.get("budget") or 6000)
+    char_budget = max(1200, budget_tokens * 4)
+    project = args.get("project") or detect_project(cwd)
+
+    # Task-type-aware budget: pick a template, scale section item counts by
+    # its weights so e.g. debug_production surfaces more pitfalls (§5.7).
+    task_type = infer_task_type(task, args.get("task_type"))
+    budget = resolve_budget(task_type)
+
+    base_items = 24  # total items distributed across the budgeted sections
+
+    def limit_for(key: str, fallback: int) -> int:
+        weight = budget.get(key)
+        if not isinstance(weight, (int, float)):
+            return fallback
+        return max(1, round(weight / 100.0 * base_items))
+
+    sections: List[Tuple[str, List[Dict[str, Any]]]] = []
+    source_ids: List[str] = []
+    denied_total = 0
+    redacted_total = 0
+
+    def add_section(title: str, query: str, filters: Dict[str, Any], limit: int = 5) -> None:
+        nonlocal denied_total, redacted_total
+        # Recall only canonical (active) memory; proposed candidates in
+        # inbox/proposals stay out of the high-trust context pack until approved.
+        payload = {"agent": agent, "query": query, "limit": limit, "status": "active"}
+        payload.update({k: v for k, v in filters.items() if v})
+        result = search_memories(payload)
+        denied_total += result.get("denied_count", 0)
+        section_items = result.get("items", [])
+        for item in section_items:
+            source_ids.append(item["id"])
+            if item.get("access") == "reference":
+                redacted_total += 1
+        sections.append((title, section_items))
+
+    add_section(
+        "Hard Rules",
+        "secret memory source of truth export rule",
+        {"project": project, "type": "project_rule"},
+        limit=limit_for("hard_rules", 4),
+    )
+    # Agent/profile/preference are infrastructure context, not part of the
+    # task-type budget; keep them small and fixed.
+    add_section(
+        "Agent Context",
+        "codex claude hermes openclaw agent",
+        {"scope": "global", "type": "agent_profile"},
+        limit=4,
+    )
+    add_section(
+        "User Profile References",
+        "user profile",
+        {"scope": "global", "type": "profile"},
+        limit=2,
+    )
+    add_section(
+        "User Preference References",
+        "communication preference",
+        {"scope": "global", "type": "preference"},
+        limit=2,
+    )
+    # The three task-variable sections are rendered highest-weight first so the
+    # section the task type prioritizes (e.g. Known Pitfalls for
+    # debug_production) appears near the top and survives the final truncation
+    # below — otherwise a high-weight section at the tail could be cut entirely.
+    budgeted_sections = [
+        ("Project Context", f"{project or ''} overview rules context",
+         "project_context", 5),
+        ("Relevant Decisions", f"{task} decision memory sqlite mcp",
+         "relevant_decisions", 5),
+        ("Known Pitfalls", f"{task} pitfalls risks vector export secrets",
+         "known_pitfalls", 4),
+    ]
+
+    def _section_weight(key: str) -> float:
+        w = budget.get(key)
+        return float(w) if isinstance(w, (int, float)) else 0.0
+
+    budgeted_sections.sort(key=lambda s: _section_weight(s[2]), reverse=True)
+    for title, query, key, fallback in budgeted_sections:
+        add_section(title, query, {"project": project}, limit=limit_for(key, fallback))
+
+    lines = [
+        f"# Agent Memory Context Pack",
+        "",
+        f"- Agent: `{agent}`",
+        f"- Project: `{project or 'unknown'}`",
+        f"- Task: {task or '(not provided)'}",
+        f"- Source IDs: {len(set(source_ids))}",
+        "",
+    ]
+    seen = set()
+    for title, items in sections:
+        lines.append(f"## {title}")
+        if not items:
+            lines.append("- No matching memory found.")
+            lines.append("")
+            continue
+        for item in items:
+            if item["id"] in seen:
+                continue
+            seen.add(item["id"])
+            summary = item.get("summary") or ""
+            lines.append(f"- `{item['id']}` ({item.get('type')}, {item.get('sensitivity')}): {item.get('title')}")
+            if summary:
+                lines.append(f"  {summary[:500]}")
+        lines.append("")
+
+    content = truncate("\n".join(lines), char_budget)
+    memory_version = current_git_version()
+    return {
+        "pack_id": f"ctx_{int(time.time())}",
+        "agent": agent,
+        "project": project,
+        "task": task,
+        "task_type": task_type,
+        "budget": budget,
+        "memory_version": memory_version,
+        "budget_tokens": budget_tokens,
+        "content": content,
+        "source_ids": sorted(set(source_ids)),
+        "denied_count": denied_total,
+        "redacted_count": redacted_total,
+    }
+
+
+def answer_memory(args: Dict[str, Any]) -> Dict[str, Any]:
+    refresh_index()
+    agent = str(args.get("agent") or "codex")
+    query = str(args.get("query") or "").strip()
+    project = args.get("project")
+    max_results = int(args.get("max_results") or args.get("limit") or 6)
+    budget_tokens = int(args.get("budget_tokens") or args.get("budget") or 1200)
+    if not query:
+        raise ValueError("query is required")
+
+    result = search_memories(
+        {
+            "agent": agent,
+            "query": query,
+            "project": project,
+            "limit": max_results,
+        }
+    )
+    items = result.get("items", [])
+    lines = [f"Answer for: {query}", ""]
+    if not items:
+        lines.append("No matching memory found.")
+    else:
+        lines.append("Relevant memory:")
+        for item in items:
+            title = item.get("title") or item.get("id")
+            summary = item.get("summary") or ""
+            if item.get("access") == "reference":
+                summary = "Reference available; full content requires explicit authorization."
+            lines.append(f"- `{item.get('id')}`: {title}")
+            if summary:
+                lines.append(f"  {summary[:360]}")
+    source_ids = [item["id"] for item in items]
+    answer = truncate("\n".join(lines), max(800, budget_tokens * 4))
+    return {
+        "answer_id": f"ans_{int(time.time())}",
+        "agent": agent,
+        "query": query,
+        "project": project,
+        "answer": answer,
+        "source_ids": source_ids,
+        "redacted_count": sum(1 for item in items if item.get("access") == "reference"),
+        "denied_count": result.get("denied_count", 0),
+    }
+
+
+def capture_link(args: Dict[str, Any]) -> Dict[str, Any]:
+    return write_capture_source("link", args)
+
+
+def capture_text(args: Dict[str, Any]) -> Dict[str, Any]:
+    return write_capture_source("text", args)
+
+
+# Zone-A durable memory types an agent may propose. (Raw sources/nodes use the
+# capture_* path, not this one.)
+PROPOSAL_TYPES = {
+    "preference", "project_rule", "decision", "pitfall",
+    "profile", "procedural", "knowledge_node",
+}
+# Authority an agent-proposed memory may claim. Agents can never self-assign
+# hard_rule / project_rule authority; a human elevates those on/after approval.
+PROPOSAL_ALLOWED_AUTHORITY = {
+    "inferred", "external_source", "trusted_source", "accepted_decision",
+}
+
+
+def propose_write(args: Dict[str, Any]) -> Dict[str, Any]:
+    """Propose a durable memory distilled from a session/task.
+
+    Writes a reviewed candidate to inbox/proposals/ — never canonical memory.
+    Refuses bodies that carry a real secret value (store a reference instead).
+    """
+    title = clean_title(str(args.get("title") or ""), fallback="Proposed Memory")
+    mem_type = str(args.get("type") or "decision").strip()
+    if mem_type not in PROPOSAL_TYPES:
+        raise ValueError(
+            f"type must be one of {sorted(PROPOSAL_TYPES)}; got {mem_type!r}"
+        )
+    body = str(args.get("body") or args.get("summary") or "").strip()
+    if not body:
+        raise ValueError("body is required")
+
+    # A durable memory must never carry a real secret value.
+    scan = secret_scan_text(body, source="propose_write")
+    blocking = [f for f in scan
+                if f["rule"].startswith("prefix:") or f["rule"] == "assignment"]
+    if blocking:
+        raise ValueError(
+            f"refused: proposal body contains a likely secret value "
+            f"({blocking[0]['rule']}). Store only a Keychain reference "
+            f"(secrets/refs.yaml), never the value."
+        )
+
+    agent = str(args.get("agent") or "codex")
+    project = args.get("project")
+    task = str(args.get("task") or "").strip()
+    sensitivity = str(args.get("sensitivity") or "local-private")
+    authority_level = str(args.get("authority_level") or "inferred")
+    if authority_level not in PROPOSAL_ALLOWED_AUTHORITY:
+        authority_level = "inferred"
+    tags = args.get("tags") or []
+    if isinstance(tags, str):
+        tags = [t.strip() for t in tags.split(",") if t.strip()]
+
+    created_at = now_iso()
+    proposal_id = f"prop_{now_stamp()}_{short_hash(title + body, 8)}"
+    proposal_dir = ROOT / "inbox" / "proposals"
+    proposal_dir.mkdir(parents=True, exist_ok=True)
+    proposal_path = proposal_dir / f"{proposal_id}.md"
+
+    metadata = {
+        "id": proposal_id,
+        "title": title,
+        "type": mem_type,
+        "status": "proposed",
+        "scope": str(args.get("scope") or ("project" if project else "global")),
+        "project": str(project) if project else "",
+        "sensitivity": sensitivity,
+        "authority_level": authority_level,
+        "source_trust": str(args.get("source_trust") or "user-provided"),
+        "confidence": str(args.get("confidence") or "medium"),
+        "created_at": created_at,
+        "updated_at": created_at,
+        "proposed_by": agent,
+        "source": "session",
+        "task": task,
+        "tags": ["proposed", *tags],
+    }
+    body_md = "\n".join([
+        f"# {title}",
+        "",
+        "## Summary",
+        build_summary(body, limit=700),
+        "",
+        "## Detail",
+        body,
+        "",
+        "## Provenance",
+        f"- Proposed by `{agent}` from a session task.",
+        f"- Task: {task or '(not provided)'}",
+        "",
+        "## Review",
+        "- Proposed durable memory; requires human approval to become canonical.",
+        f"- Approve: `agent-memory-cli proposals approve {proposal_id}`",
+        f"- Reject:  `agent-memory-cli proposals reject {proposal_id} --reason ...`",
+    ])
+    proposal_path.write_text(
+        markdown_with_frontmatter(metadata, body_md), encoding="utf-8"
+    )
+    return {
+        "proposal_id": proposal_id,
+        "path": str(proposal_path.relative_to(ROOT)),
+        "type": mem_type,
+        "status": "proposed",
+        "project": project,
+        "next": f"agent-memory-cli proposals approve {proposal_id}",
+    }
+
+
+def process_capture_record(
+    path: Path,
+    agent: str,
+    project: Optional[str],
+    limit_note_length: int = 1200,
+    allow_private_fetch: bool = False,
+    no_fetch: bool = False,
+) -> Dict[str, Any]:
+    record = json.loads(path.read_text(encoding="utf-8"))
+    capture_id = str(record.get("capture_id") or path.stem)
+    status = str(record.get("status") or "queued")
+    if status != "queued":
+        return {"capture_id": capture_id, "status": status, "skipped": True}
+
+    payload = record.get("payload") or {}
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        record["status"] = "failed"
+        record["error"] = "empty capture text"
+        record["processed_at"] = now_iso()
+        path.write_text(json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+        return {"capture_id": capture_id, "status": "failed", "error": record["error"]}
+
+    target_project = project or record.get("project") or "personal-knowledge"
+    sensitivity = record.get("sensitivity") or "local-private"
+    url = extract_url(text)
+    try:
+        if url:
+            note = text.replace(url, "", 1).strip()[:limit_note_length]
+            result = capture_link(
+                {
+                    "agent": agent,
+                    "url": url,
+                    "note": note,
+                    "title": note or url,
+                    "project": target_project,
+                    "sensitivity": sensitivity,
+                    "tags": ["phone-capture"],
+                    "source_trust": "external",
+                    "allow_private_fetch": allow_private_fetch,
+                    "no_fetch": no_fetch,
+                }
+            )
+        else:
+            result = capture_text(
+                {
+                    "agent": agent,
+                    "text": text,
+                    "title": text[:90],
+                    "project": target_project,
+                    "sensitivity": sensitivity,
+                    "tags": ["phone-capture"],
+                }
+            )
+        record.update(
+            {
+                "status": "processed",
+                "processed_at": now_iso(),
+                "source_id": result.get("source_id"),
+                "source_path": result.get("source_path"),
+                "node_ids": result.get("node_ids"),
+                "node_paths": result.get("node_paths"),
+                "fetch_status": result.get("fetch_status"),
+                "fetch_error": result.get("fetch_error"),
+                "warnings": result.get("warnings"),
+            }
+        )
+        path.write_text(json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+        return {"capture_id": capture_id, **result}
+    except Exception as exc:
+        record["status"] = "failed"
+        record["error"] = str(exc)
+        record["processed_at"] = now_iso()
+        path.write_text(json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+        return {"capture_id": capture_id, "status": "failed", "error": str(exc)}
+
+
+def process_captures(args: Dict[str, Any]) -> Dict[str, Any]:
+    capture_id = str(args.get("capture_id") or "").strip()
+    agent = str(args.get("agent") or "codex")
+    project = args.get("project")
+    limit = int(args.get("limit") or 20)
+    allow_private_fetch = truthy(args.get("allow_private_fetch")) or truthy(os.environ.get("AGENT_MEMORY_ALLOW_PRIVATE_FETCH"))
+    no_fetch = truthy(args.get("no_fetch"))
+    inbox = ROOT / "captures" / "inbox"
+    if capture_id:
+        paths = [inbox / f"{capture_id}.json"]
+    else:
+        paths = sorted(inbox.glob("*.json"))[:limit]
+
+    results = []
+    for path in paths:
+        if not path.exists():
+            results.append({"capture_id": path.stem, "status": "not_found"})
+            continue
+        results.append(
+            process_capture_record(
+                path,
+                agent=agent,
+                project=project,
+                allow_private_fetch=allow_private_fetch,
+                no_fetch=no_fetch,
+            )
+        )
+
+    processed = sum(1 for item in results if item.get("status") == "processed")
+    failed = sum(1 for item in results if item.get("status") == "failed")
+    skipped = sum(1 for item in results if item.get("skipped"))
+    return {
+        "status": "ok",
+        "processed_count": processed,
+        "failed_count": failed,
+        "skipped_count": skipped,
+        "results": results,
+    }
+
+
+def current_git_version() -> str:
+    try:
+        import subprocess
+
+        result = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return f"git:{result.stdout.strip()}"
+    except Exception:
+        return "unknown"
+
+
+def json_response(result: Any) -> None:
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def content_result(payload: Dict[str, Any]) -> Dict[str, Any]:
+    text = payload.get("content") or json.dumps(payload, ensure_ascii=False, indent=2)
+    return {"content": [{"type": "text", "text": text}]}
+
+
+def tool_schemas() -> List[Dict[str, Any]]:
+    return [
+        {
+            "name": "memory.search",
+            "description": "Search the local personal Agent Memory vault with policy filtering.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "agent": {"type": "string", "default": "codex"},
+                    "project": {"type": "string"},
+                    "scope": {"type": "string"},
+                    "type": {"type": "string"},
+                    "sensitivity": {"type": "string"},
+                    "limit": {"type": "integer", "default": 10},
+                },
+                "required": ["query"],
+            },
+        },
+        {
+            "name": "memory.get",
+            "description": "Read one memory item by id or path with policy filtering.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id_or_path": {"type": "string"},
+                    "agent": {"type": "string", "default": "codex"},
+                },
+                "required": ["id_or_path"],
+            },
+        },
+        {
+            "name": "memory.context_pack",
+            "description": "Build a task-scoped context pack from local personal Agent Memory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string"},
+                    "cwd": {"type": "string"},
+                    "agent": {"type": "string", "default": "codex"},
+                    "project": {"type": "string"},
+                    "task_type": {
+                        "type": "string",
+                        "enum": [
+                            "unknown", "debug_production", "design_new_feature",
+                            "refactor", "write_doc", "code_review", "research",
+                            "security_review", "writing_synthesis",
+                        ],
+                        "description": "Optional scenario hint selecting a budget template; inferred from the task when omitted.",
+                    },
+                    "budget_tokens": {"type": "integer", "default": 6000},
+                },
+                "required": ["task"],
+            },
+        },
+        {
+            "name": "memory.answer",
+            "description": "Answer a short question from local memory using search results and source IDs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "agent": {"type": "string", "default": "codex"},
+                    "project": {"type": "string"},
+                    "budget_tokens": {"type": "integer", "default": 1200},
+                    "max_results": {"type": "integer", "default": 6},
+                },
+                "required": ["query"],
+            },
+        },
+        {
+            "name": "memory.capture_link",
+            "description": "Capture a user-provided link as proposed source/evidence and create a review node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "note": {"type": "string"},
+                    "title": {"type": "string"},
+                    "agent": {"type": "string", "default": "codex"},
+                    "project": {"type": "string", "default": "personal-knowledge"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "sensitivity": {"type": "string", "default": "local-private"},
+                    "no_fetch": {"type": "boolean", "default": False},
+                    "allow_private_fetch": {"type": "boolean", "default": False},
+                    "timeout": {"type": "integer", "default": 12},
+                    "max_bytes": {"type": "integer", "default": 1500000},
+                },
+                "required": ["url"],
+            },
+        },
+        {
+            "name": "memory.capture_text",
+            "description": "Capture user-provided text as proposed source/evidence and create a review node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string"},
+                    "title": {"type": "string"},
+                    "agent": {"type": "string", "default": "codex"},
+                    "project": {"type": "string", "default": "personal-knowledge"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "sensitivity": {"type": "string", "default": "local-private"},
+                },
+                "required": ["text"],
+            },
+        },
+        {
+            "name": "memory.process_captures",
+            "description": "Process queued phone/message captures into proposed sources and review nodes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "capture_id": {"type": "string"},
+                    "agent": {"type": "string", "default": "codex"},
+                    "project": {"type": "string"},
+                    "limit": {"type": "integer", "default": 20},
+                    "no_fetch": {"type": "boolean", "default": False},
+                    "allow_private_fetch": {"type": "boolean", "default": False},
+                },
+            },
+        },
+        {
+            "name": "memory.propose_write",
+            "description": "Propose a durable memory distilled from the current session/task. Writes a reviewed candidate to inbox/proposals/ — never canonical memory directly. Never include a secret value; reference Keychain instead.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "type": {
+                        "type": "string",
+                        "enum": [
+                            "preference", "project_rule", "decision", "pitfall",
+                            "profile", "procedural", "knowledge_node",
+                        ],
+                    },
+                    "body": {"type": "string", "description": "The durable learning in Markdown. Reference Keychain for any secret; never inline a secret value."},
+                    "project": {"type": "string"},
+                    "task": {"type": "string", "description": "Short description of the session/task it was learned in (provenance)."},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "sensitivity": {
+                        "type": "string",
+                        "enum": ["public", "project-public", "local-private", "confidential", "secret"],
+                        "default": "local-private",
+                    },
+                    "agent": {"type": "string", "default": "codex"},
+                },
+                "required": ["title", "type", "body"],
+            },
+        },
+    ]
+
+
+def call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    if name == "memory.search":
+        return content_result(search_memories(arguments))
+    if name == "memory.get":
+        return content_result(get_memory(arguments))
+    if name == "memory.context_pack":
+        return content_result(context_pack(arguments))
+    if name == "memory.answer":
+        return content_result(answer_memory(arguments))
+    if name == "memory.capture_link":
+        return content_result(capture_link(arguments))
+    if name == "memory.capture_text":
+        return content_result(capture_text(arguments))
+    if name == "memory.process_captures":
+        return content_result(process_captures(arguments))
+    if name == "memory.propose_write":
+        return content_result(propose_write(arguments))
+    raise KeyError(f"unknown tool: {name}")
+
+
+# Stdio framing. The MCP stdio standard (used by Claude Code) is
+# newline-delimited JSON: one JSON-RPC message per line. We default to that and
+# auto-detect LSP-style `Content-Length:` header framing for backward
+# compatibility, then reply in whichever framing the client used.
+_MCP_FRAMING = "line"
+
+
+def read_mcp_message() -> Optional[Dict[str, Any]]:
+    global _MCP_FRAMING
+    while True:
+        raw = sys.stdin.buffer.readline()
+        if not raw:
+            return None
+        line = raw.decode("utf-8").strip()
+        if line == "":
+            continue  # skip blank separators between messages
+        # LSP-style Content-Length framing (backward compatible).
+        if line.lower().startswith("content-length:"):
+            length = int((line.split(":", 1)[1].strip() or "0"))
+            while True:  # consume any remaining headers up to the blank line
+                h = sys.stdin.buffer.readline()
+                if not h or h.decode("utf-8").strip() == "":
+                    break
+            if length <= 0:
+                return None
+            body = sys.stdin.buffer.read(length).decode("utf-8")
+            _MCP_FRAMING = "header"
+            return json.loads(body)
+        # Newline-delimited JSON (MCP stdio standard).
+        _MCP_FRAMING = "line"
+        return json.loads(line)
+
+
+def write_mcp_message(message: Dict[str, Any]) -> None:
+    body = json.dumps(message, ensure_ascii=False)
+    if _MCP_FRAMING == "header":
+        data = body.encode("utf-8")
+        sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii"))
+        sys.stdout.buffer.write(data)
+    else:
+        sys.stdout.buffer.write((body + "\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
+def handle_mcp(message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    method = message.get("method")
+    request_id = message.get("id")
+    try:
+        if method == "initialize":
+            result = {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "agent-memory", "version": "0.1.0"},
+            }
+        elif method == "tools/list":
+            result = {"tools": tool_schemas()}
+        elif method == "tools/call":
+            params = message.get("params") or {}
+            result = call_tool(params.get("name"), params.get("arguments") or {})
+        elif method == "ping":
+            result = {}
+        elif method and method.startswith("notifications/"):
+            return None
+        else:
+            raise KeyError(f"unsupported method: {method}")
+        if request_id is None:
+            return None
+        return {"jsonrpc": "2.0", "id": request_id, "result": result}
+    except Exception as exc:  # MCP tools should report errors as JSON-RPC errors.
+        if request_id is None:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {"code": -32000, "message": str(exc)},
+        }
+
+
+def serve() -> None:
+    # Fail-closed startup: refuse to serve if policies don't load (§12.6).
+    try:
+        lint_policies()
+    except PolicyLoadError as exc:
+        sys.stderr.write(f"POLICY_LOAD_FAILED: {exc}\n")
+        raise SystemExit(2)
+    while True:
+        message = read_mcp_message()
+        if message is None:
+            break
+        response = handle_mcp(message)
+        if response is not None:
+            write_mcp_message(response)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Personal Agent Memory MCP server")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    subparsers.add_parser("index", help="Refresh the SQLite FTS index")
+
+    search_parser = subparsers.add_parser("search", help="Search memories")
+    search_parser.add_argument("query")
+    search_parser.add_argument("--agent", default="codex")
+    search_parser.add_argument("--project")
+    search_parser.add_argument("--scope")
+    search_parser.add_argument("--type")
+    search_parser.add_argument("--sensitivity")
+    search_parser.add_argument("--limit", type=int, default=10)
+
+    get_parser = subparsers.add_parser("get", help="Get one memory by id or path")
+    get_parser.add_argument("id_or_path")
+    get_parser.add_argument("--agent", default="codex")
+
+    pack_parser = subparsers.add_parser("context-pack", help="Build a context pack")
+    pack_parser.add_argument("--task", required=True)
+    pack_parser.add_argument("--cwd", default="")
+    pack_parser.add_argument("--agent", default="codex")
+    pack_parser.add_argument("--project")
+    pack_parser.add_argument("--task-type")
+    pack_parser.add_argument("--budget-tokens", type=int, default=6000)
+
+    subparsers.add_parser("lint-policies", help="Validate policies/*.yaml (fail-closed check)")
+
+    answer_parser = subparsers.add_parser("answer", help="Answer from local memory")
+    answer_parser.add_argument("query")
+    answer_parser.add_argument("--agent", default="codex")
+    answer_parser.add_argument("--project")
+    answer_parser.add_argument("--budget-tokens", type=int, default=1200)
+    answer_parser.add_argument("--max-results", type=int, default=6)
+
+    capture_link_parser = subparsers.add_parser("capture-link", help="Capture a link as proposed source/evidence")
+    capture_link_parser.add_argument("url")
+    capture_link_parser.add_argument("--note", default="")
+    capture_link_parser.add_argument("--title")
+    capture_link_parser.add_argument("--agent", default="codex")
+    capture_link_parser.add_argument("--project", default="personal-knowledge")
+    capture_link_parser.add_argument("--tags", default="")
+    capture_link_parser.add_argument("--sensitivity", default="local-private")
+    capture_link_parser.add_argument("--no-fetch", action="store_true")
+    capture_link_parser.add_argument("--allow-private-fetch", action="store_true")
+    capture_link_parser.add_argument("--timeout", type=int, default=12)
+    capture_link_parser.add_argument("--max-bytes", type=int, default=1_500_000)
+
+    capture_text_parser = subparsers.add_parser("capture-text", help="Capture text as proposed source/evidence")
+    capture_text_parser.add_argument("text")
+    capture_text_parser.add_argument("--title")
+    capture_text_parser.add_argument("--agent", default="codex")
+    capture_text_parser.add_argument("--project", default="personal-knowledge")
+    capture_text_parser.add_argument("--tags", default="")
+    capture_text_parser.add_argument("--sensitivity", default="local-private")
+
+    process_parser = subparsers.add_parser("process-captures", help="Process queued captures from captures/inbox")
+    process_parser.add_argument("--capture-id")
+    process_parser.add_argument("--agent", default="codex")
+    process_parser.add_argument("--project")
+    process_parser.add_argument("--limit", type=int, default=20)
+    process_parser.add_argument("--no-fetch", action="store_true")
+    process_parser.add_argument("--allow-private-fetch", action="store_true")
+
+    propose_parser = subparsers.add_parser("propose-write", help="Propose a durable memory (writes to inbox/proposals)")
+    propose_parser.add_argument("--title", required=True)
+    propose_parser.add_argument("--type", required=True)
+    propose_parser.add_argument("--body", required=True)
+    propose_parser.add_argument("--project")
+    propose_parser.add_argument("--task", default="")
+    propose_parser.add_argument("--tags", default="")
+    propose_parser.add_argument("--sensitivity", default="local-private")
+    propose_parser.add_argument("--agent", default="codex")
+
+    subparsers.add_parser("serve", help="Run MCP stdio server")
+
+    args = parser.parse_args()
+    if args.command == "lint-policies":
+        try:
+            checked = lint_policies()
+            json_response({"ok": True, "checked": checked})
+        except PolicyLoadError as exc:
+            json_response({"ok": False, "code": "POLICY_LOAD_FAILED", "error": str(exc)})
+            return 2
+    elif args.command == "index":
+        json_response(refresh_index())
+    elif args.command == "search":
+        json_response(search_memories(vars(args)))
+    elif args.command == "get":
+        json_response(get_memory(vars(args)))
+    elif args.command == "context-pack":
+        payload = vars(args)
+        payload["budget_tokens"] = payload.pop("budget_tokens")
+        json_response(context_pack(payload))
+    elif args.command == "answer":
+        payload = vars(args)
+        payload["budget_tokens"] = payload.pop("budget_tokens")
+        payload["max_results"] = payload.pop("max_results")
+        json_response(answer_memory(payload))
+    elif args.command == "capture-link":
+        payload = vars(args)
+        payload["no_fetch"] = payload.pop("no_fetch")
+        payload["allow_private_fetch"] = payload.pop("allow_private_fetch")
+        payload["max_bytes"] = payload.pop("max_bytes")
+        json_response(capture_link(payload))
+    elif args.command == "capture-text":
+        json_response(capture_text(vars(args)))
+    elif args.command == "process-captures":
+        payload = vars(args)
+        payload["capture_id"] = payload.pop("capture_id")
+        payload["no_fetch"] = payload.pop("no_fetch")
+        payload["allow_private_fetch"] = payload.pop("allow_private_fetch")
+        json_response(process_captures(payload))
+    elif args.command == "propose-write":
+        json_response(propose_write(vars(args)))
+    elif args.command == "serve":
+        serve()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

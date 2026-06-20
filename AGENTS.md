@@ -1,0 +1,121 @@
+# AGENTS.md — Personal Agent Memory Hub
+
+This repo is **one person's** canonical memory store for personal AI agents,
+plus the light harness around it. Single user, single Mac. Optimize for human
+legibility and cheap retrieval — not for a team, a product, or scale we do not
+have yet.
+
+> This file is a **map, not an encyclopedia**. Start here, then follow pointers.
+
+## First principles (read once)
+
+1. Who is the agent for? — Me. Only **Codex** and **Claude Code** are in daily
+   use; others are placeholders.
+2. Who is the memory for? — **Me first** (it must stay readable / diffable /
+   migratable), agents second.
+3. What to remember? — Only durable, reusable, expensive-to-rederive facts:
+   preferences, project rules, decisions (ADRs), pitfalls, profile. Keep it small.
+4. How? — Markdown + Git + ripgrep / SQLite FTS5. Upgrade a component **only
+   when a real bottleneck appears** (see `docs/index.md` "bottleneck triggers").
+
+## Two scenarios — keep them separate
+
+- **A. Memory** (curated, small, high-authority): `profile/`, `agents/`,
+  `projects/`, `wiki/`.
+- **B. Capture / PKM** (raw, large, generative): `captures/`, `sources/`,
+  `reports/`, `writing/`.
+- B's output must **not** silently become A. It crosses over only via review.
+
+## Where to look
+
+| Need | Go to |
+|---|---|
+| What each agent is and may do | `agents/registry.md` (enforced by `policies/agent-permissions.yaml`) |
+| My profile / preferences | `profile/` |
+| Curated durable memory | `wiki/` (entities, concepts, decisions, nodes, runbooks) |
+| Per-project rules & context | `projects/<name>/` |
+| Captured links/text (raw) | `captures/`, `sources/` |
+| Security policy & secrets model | `policies/`, `docs/secret-manager-recipes.md` |
+| Runtime tools | `bin/` (mcp, cli, gateway) |
+| Tests / boundaries | `scripts/phase*_check.rb`, `evals/` |
+| Roadmap / what's not built yet | `ROADMAP.md` |
+
+## "AGENTS.md" disambiguation (do not confuse)
+
+| Name | Meaning |
+|---|---|
+| this file (`/AGENTS.md`) | How to work **on this repo** |
+| `agents/registry.md` | Registry of **which agents exist** and their policy |
+| `exports/<agent>/AGENTS.md` | **Generated** startup context shipped to that agent in **other** projects — a build artifact, never edit as truth |
+
+## Red lines (non-negotiable)
+
+- Secrets **never** live in the vault — only a Keychain reference (`secrets/refs.yaml`).
+- `exports/` is **derived**; it must never be treated as a source of truth.
+- Agents **propose**, humans **approve**: write to `inbox/`, never edit `wiki/`
+  directly as an agent.
+- Do **not** move code-coupled top-level dirs (`policies/ indexes/ sources/
+  evals/ secrets/ logs/ inbox/ exports/ docs/`); the binaries hard-code these paths.
+- Untrusted captured content never auto-promotes to a hard rule or project rule.
+
+## Experience Archiving / Durable Learning Checkpoint
+
+The core loop: **recall at the start, archive (only with my confirmation) at the
+end.** Deliberately lightweight — no session harvester, no auto-writes to `wiki/`.
+
+### Reading context (recall)
+- **Non-trivial task start:** call `memory.context_pack` (task, cwd, agent;
+  optional `task_type`) — returns active, policy-filtered memory only.
+- **Specific history:** `memory.search` (also surfaces `proposed` items for review).
+- **Known id/path:** `memory.get`.  **Short question:** `memory.answer`.
+- SQLite FTS is a **derived index**; Markdown/Git (`wiki/`, `profile/`,
+  `projects/`) is the source of truth.
+
+### Durable learning checkpoint (archive)
+Before ending a non-trivial task, self-check: *did anything durable emerge?*
+- **Durable (archivable):** `preference`, `project_rule`, `decision`, `pitfall`,
+  `profile`, `procedural`, `knowledge_node`.
+- **Never archive:** secrets/credentials, customer or private operational
+  details, temporary state, one-off logs, unverified external content, pure
+  process noise.
+- **Nothing durable → write nothing** (say so in one line at most).
+- **Something durable →** first show me **1–3 candidates**, each as:
+  `type` · `title` · 1–3 sentence body summary · *why it's worth keeping*.
+- **Only after I explicitly confirm** ("写入 / 记住 / 归档 / 确认" / "yes, write it")
+  call `memory.propose_write` — one call per approved candidate. It writes **only**
+  to `inbox/proposals/` with `status: proposed`, never `wiki/`. Never inline a
+  secret value (it is refused); reference Keychain instead.
+- Then report each **proposal id** + the next step:
+  `agent-memory-cli proposals approve <id>`  (or `reject <id> --reason "…"`).
+- The agent **must not** approve, and **must not** edit `wiki/` directly.
+
+### Authorization boundary
+- An MCP tool call does **not** by itself raise a system permission prompt, so
+  the first authorization is **in the conversation**: show candidates → wait for
+  my explicit confirmation → only then `propose_write`.
+- The **second** gate is human approval: a proposal reaches `wiki/` only when *I*
+  run `agent-memory-cli proposals approve` (CLI-only — there is no `approve` MCP
+  tool, so an agent cannot self-promote).
+
+### When to trigger
+- Always when I say "记住 / 整理 / 归档 / 沉淀 / write to memory".
+- After a non-trivial task, do **one** quiet check; surface candidates **only**
+  if there's real long-term value. Don't archive every turn, don't be verbose.
+
+## Review gates — ask me before
+
+- Moving any top-level folder, or renaming the A / B / machinery split.
+- Adding a new agent to the registry that I do not actually use.
+- Introducing a heavier component (vectors, graph, lifecycle engine, rate
+  limiter) before a bottleneck is demonstrated.
+
+## Validate
+
+    ruby scripts/phase0_check.rb
+    ruby scripts/phase1_check.rb
+    ruby scripts/phase1_5_check.rb
+    ruby scripts/phase2_5_check.rb
+    ruby scripts/phase1_5_secrets_check.rb
+    ruby scripts/phase2_safety_check.rb
+    ruby scripts/phase3_check.rb
+    # prefix LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 if locale defaults to ASCII

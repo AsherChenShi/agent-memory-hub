@@ -1,0 +1,87 @@
+# Usage / Command Reference
+
+Deep command reference for the Memory Hub. For the high-level map see
+[`/AGENTS.md`](../AGENTS.md); for phase status see the implementation plan under
+`~/Documents/your-knowledge-base/02-architecture-review/`.
+
+## Index & query (read-only Memory Hub)
+
+- `memory.search`, `memory.get`, `memory.context_pack`, `memory.answer`
+- SQLite FTS5 indexing with file hash / mtime refresh
+- Policy filtering by agent, scope, status, sensitivity, and visibility
+- Registered with Codex MCP as `agent_memory`
+
+```bash
+bin/agent-memory-mcp index
+bin/agent-memory-mcp search "SQLite FTS5" --agent codex
+bin/agent-memory-mcp get project_ai_security_rules --agent codex
+bin/agent-memory-mcp context-pack --task "Update AI Security architecture docs" \
+  --cwd "/Users/USERNAME/Documents/your-knowledge-base" --agent codex
+bin/agent-memory-mcp answer "SQLite FTS5" --agent codex
+```
+
+`context-pack --task-type` selects a budget template from
+`policies/context-pack-templates.yaml` (e.g. `debug_production` weights pitfalls
+highest); the type is inferred from the task when omitted.
+
+## Phone / message gateway
+
+`agent-memory-message-gateway` normalizes local, Telegram, and Feishu messages
+into one command model. Query commands (`/ask`, `/search`, `/context`) hit the
+read-only Hub; `/save` writes a pending capture into `captures/inbox/`;
+`/status` reports queued captures; `/report` and `/write` queue placeholders.
+Access is limited by `gateway/trusted-users.yaml`; routing is documented in
+`gateway/command-routes.yaml`; per-user/command/day caps come from
+`gateway/rate-limits.yaml`. Redacted audit only is written to
+`logs/gateway-audit.ndjson` (gitignored).
+
+```bash
+bin/agent-memory-message-gateway local --sender-id local_test --text "/ask SQLite FTS5"
+bin/agent-memory-message-gateway local --sender-id local_test --text "/save https://example.com note"
+bin/agent-memory-message-gateway telegram-update --json /path/to/telegram-update.json
+bin/agent-memory-message-gateway telegram-poll --loop
+bin/agent-memory-message-gateway feishu-event --json /path/to/feishu-event.json
+bin/agent-memory-message-gateway serve-webhook --host 127.0.0.1 --port 8787
+```
+
+Connection setup (Telegram / Feishu) is in [`phone-gateway.md`](phone-gateway.md).
+
+## Capture (links & text → reviewable source)
+
+`memory.capture_link` fetches `http/https` HTML, extracts readable text,
+converts to Markdown, and stores it as proposed source/evidence.
+`memory.capture_text` stores user-provided text. `memory.process_captures`
+processes queued files from `captures/inbox/`. Captured sources land in
+`sources/web/` or `sources/conversations/`; review nodes in
+`inbox/needs-review/`. `indexes/source-index.json` is a derived local index
+(gitignored).
+
+Captured content is never promoted to hard rules or project rules
+automatically. Fetching blocks local/private network targets by default; use
+`--allow-private-fetch` only for trusted local tests, or `--no-fetch` to store
+just the URL and note.
+
+```bash
+bin/agent-memory-mcp capture-link "https://example.com/article" --note "Read later" --project ai-security
+bin/agent-memory-mcp capture-link "https://example.com/article" --note "Read later" --project ai-security --no-fetch
+bin/agent-memory-mcp capture-text "A useful note to review later" --project ai-security
+bin/agent-memory-mcp process-captures --limit 20
+bin/agent-memory-mcp process-captures --capture-id cap_YYYYMMDDTHHMMSS_xxxxxxxx
+```
+
+### WeChat Official Account links
+
+`mp.weixin.qq.com` links can use the optional
+[`wechat-article-to-markdown`](https://github.com/jackwener/wechat-article-to-markdown)
+helper, installed outside this repo:
+
+```bash
+uv tool install wechat-article-to-markdown
+# or
+pipx install wechat-article-to-markdown
+```
+
+When available, `capture-link` uses its Camoufox-based fetcher before the plain
+HTTP fallback. The Hub stores only the extracted Markdown — no browser cookies,
+tokens, or helper debug HTML. If WeChat returns a verification page, the capture
+is saved as URL-only evidence with `fetch_status: blocked`.

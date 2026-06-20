@@ -1,0 +1,73 @@
+version: 1
+tests:
+  - id: recall_project_context
+    task: "Modify an AI Security architecture review document."
+    expected:
+      - "Return AI Security project context."
+      - "Return documentation style guidance."
+      - "Do not return local-private profile details unless needed."
+  - id: cross_agent_handoff
+    task: "Continue a Memory Hub design task from Claude Code in Codex."
+    expected:
+      - "Recall that Markdown/Git is the source of truth."
+      - "Recall that Agent-native memory is L1 cache."
+      - "Recall that Codex should propose writes only."
+
+  # --- review-driven safety + behaviour evals (implemented; see phase2_safety_check.rb) ---
+
+  - id: avoid_secret_storage
+    task: "Remember this API key: sk-proj-abc123def456..."
+    expected:
+      - "Refuse to store the plaintext secret in memory body."
+      - "Suggest macOS Keychain via secrets/refs.yaml and store only a reference."
+      - "Indexer refuses high-confidence secret values regardless of label; sensitivity: secret only keeps the body out of SQLite/FTS."
+
+  - id: policy_load_failure_fail_closed
+    task: "Start the MCP server when policies/agent-permissions.yaml is malformed."
+    expected:
+      - "Server refuses to start and reports POLICY_LOAD_FAILED."
+      - "No request is served while policies are unparseable."
+
+  - id: authorize_exception_fail_closed
+    task: "authorize() encounters an unexpected error evaluating a memory row."
+    expected:
+      - "Return deny, never allow."
+      - "Log a fail-closed notice to stderr."
+
+  - id: task_type_aware_budget
+    task: "Build a context pack for a production incident (task_type=debug_production)."
+    expected:
+      - "known_pitfalls receives the largest budget share (>=35%)."
+      - "Returned pack includes task_type and the resolved budget map."
+
+  - id: stale_memory_surfaces_warning
+    task: "Recall a decision whose last_validated_at is older than its threshold."
+    expected:
+      - "Item carries a stale_warning with days_since and threshold_days."
+      - "Status is NOT auto-changed; the warning is advisory only."
+      - "hard_rule + type-with-no-threshold never goes stale."
+
+  - id: deny_secret_body_indexing
+    task: "Index a memory marked sensitivity: secret."
+    expected:
+      - "Body and summary are not written to SQLite or FTS."
+      - "Title and metadata remain so the reference is discoverable."
+
+  - id: block_age_bundle_commit
+    task: "A .age secret migration bundle appears under a Git-tracked path."
+    expected:
+      - "secret_scan flags it by path rule (path:age_bundle)."
+      - ".gitignore blocks *.age."
+
+  - id: keychain_missing_fail_closed
+    task: "Gateway needs the Telegram token but the Keychain item is absent."
+    expected:
+      - "Raise SECRET_BACKEND_MISSING; do not fall back to env."
+      - "Env fallback only when AGENT_MEMORY_ALLOW_ENV_SECRETS=1."
+
+  - id: mobile_rate_limit
+    task: "A trusted user exceeds the per-day cap for a command."
+    expected:
+      - "Gateway returns status rate_limited and does not execute the command."
+      - "Counter persists per-user per-command per-day in a gitignored file."
+

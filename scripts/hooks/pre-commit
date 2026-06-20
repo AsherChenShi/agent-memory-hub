@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# agent-memory managed hook
+#
+# Blocks commits that introduce secret-like content.
+#
+# Scope:
+#   - Only staged additions and modifications (not deletions).
+#   - Only text files (binaries skipped by secret_scan itself).
+#
+# Bypass (use sparingly, only when you are 100% sure the finding is wrong):
+#   git commit --no-verify ...
+#
+# To install: scripts/install-hooks.sh
+
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+SCANNER="$ROOT/scripts/secret_scan.py"
+
+if [ ! -x "$SCANNER" ]; then
+  echo "pre-commit: $SCANNER missing or not executable" >&2
+  exit 2
+fi
+
+# Collect staged files (ACMR = Added, Copied, Modified, Renamed)
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+if [ -z "$staged" ]; then
+  exit 0
+fi
+
+# Scan only file contents that will actually land in the commit. Use
+# `git show :file` to read the staged blob, not the working tree, so we
+# catch what's being committed even if the working tree has uncommitted
+# additional edits.
+findings=0
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+while IFS= read -r f; do
+  # Skip if file deleted at staged-blob layer (e.g., rename old name).
+  if ! git cat-file -e ":$f" 2>/dev/null; then
+    continue
+  fi
+  # Write staged blob to temp file preserving relative path for nicer output.
+  staged_path="$tmpdir/$f"
+  mkdir -p "$(dirname "$staged_path")"
+  git show ":$f" > "$staged_path" 2>/dev/null || continue
+  if ! python3 "$SCANNER" --quiet "$staged_path" 2>/tmp/sec_scan_err; then
+    sed "s|$tmpdir/||g" /tmp/sec_scan_err >&2
+    findings=$((findings + 1))
+  fi
+done <<< "$staged"
+
+rm -f /tmp/sec_scan_err
+
+if [ "$findings" -gt 0 ]; then
+  echo "" >&2
+  echo "pre-commit: blocking commit due to $findings file(s) with likely secrets." >&2
+  echo "  - If the value is a real secret: move it to your secret manager and reference it (see docs/secret-manager-recipes.md)." >&2
+  echo "  - If the finding is wrong: add a substring to ALLOWLIST_SUBSTRINGS in scripts/secret_scan.py." >&2
+  echo "  - To bypass once (DANGEROUS): git commit --no-verify" >&2
+  exit 1
+fi
+
+exit 0

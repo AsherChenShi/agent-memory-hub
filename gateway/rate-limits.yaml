@@ -1,0 +1,121 @@
+version: 1
+updated_at: "2026-06-18"
+
+# Per-user, per-chat, and fetch rate limits for agent-memory-message-gateway.
+#
+# Identity resolution order:
+#   1. user name match in trusted-users.yaml -> apply users.<name> override
+#   2. platform + sender_id match -> apply users.<name> override
+#   3. fall back to defaults
+#
+# Unknown senders are silently rejected by the gateway; rate limits never apply
+# to them because they never reach the route handler.
+
+defaults:
+  per_user:
+    ask_per_day: 500
+    search_per_day: 1000
+    context_per_day: 2000     # context_pack is cheap/read-only; allow heavy dev use
+    save_per_day: 200
+    status_per_day: 1000
+    report_per_day: 5
+    write_per_day: 20
+  per_chat:
+    burst_per_minute: 10
+    burst_per_hour: 120
+  per_command:
+    ask_concurrent: 2          # parallel LLM-bound requests per user
+    save_concurrent: 4
+    write_concurrent: 1
+
+fetch:
+  timeout_seconds: 30
+  connect_timeout_seconds: 10
+  max_html_size_mb: 5
+  max_pdf_size_mb: 15
+  max_redirects: 5
+  user_agent: "agent-memory-gateway/1.0 (+local; respects robots)"
+  blocked_schemes:
+    - file
+    - ftp
+    - gopher
+    - data
+  honor_robots_txt: true
+  respect_paywall: true        # do not bypass login walls or 402 responses
+
+queue:
+  inbox_soft_limit: 500        # /save returns queued, defers fetch+split to nightly batch
+  inbox_hard_limit: 2000       # /save rejected
+  failed_retention_days: 30
+  retry:
+    max_attempts: 3
+    backoff_seconds: [60, 300, 1800]
+
+# Per-user overrides. Keyed by `name` in trusted-users.yaml or
+# trusted-users.local.yaml. Names that don't resolve are ignored at load time
+# with a warning (not an error) so this file can ship example overrides.
+users:
+  my-telegram:                 # real Telegram operator from trusted-users.local.yaml
+    per_user:
+      ask_per_day: 2000
+      save_per_day: 1000
+      write_per_day: 100
+    per_chat:
+      burst_per_minute: 30
+  local-test:
+    per_user:
+      ask_per_day: 10000       # local CLI shouldn't be throttled during dev
+      save_per_day: 10000
+      write_per_day: 10000
+    per_chat:
+      burst_per_minute: 600
+
+# Per-platform overrides applied on top of user overrides.
+platforms:
+  telegram:
+    fetch:
+      timeout_seconds: 25      # Telegram webhook tolerates shorter
+  feishu:
+    fetch:
+      timeout_seconds: 30
+  local:
+    queue:
+      inbox_soft_limit: 5000   # local CLI may bulk-import
+
+# Degradation responses returned to the user.
+degradation:
+  rate_limited:
+    template: "限流：{command} 已达每日上限 {limit}。下次可用：{reset_at}"
+    audit: true
+  burst_blocked:
+    template: "请稍后重试：本分钟内已发送 {count} 条命令。"
+    audit: true
+  queue_soft_full:
+    behavior: queue_only
+    template: "{capture_id} 已入队，今晚批量处理。"
+    audit: true
+  queue_hard_full:
+    behavior: reject
+    template: "Inbox 队列已满，请先 review 现有 captures。"
+    audit: true
+  fetch_timeout:
+    behavior: move_to_failed
+    template: "抓取超时，已移到 captures/failed/。"
+    audit: true
+  # unknown_sender is rejected upstream by trust check before reaching the rate
+  # limiter, so no degradation rule applies. Keep the field intentionally empty
+  # as a reminder, do not re-add silent_drop here.
+
+# Audit log scope. Rate-limit decisions append to the same gateway audit log
+# that Phase 1.5 check already validates as redacted + gitignored.
+audit:
+  log_path: "gateway/message-audit.ndjson"
+  redact_text: true            # never write raw save/ask payload, only metadata
+  fields:
+    - timestamp
+    - platform
+    - user_name
+    - command
+    - decision                 # allow | rate_limited | burst_blocked | queue_soft_full | etc
+    - reason
+    - latency_ms
