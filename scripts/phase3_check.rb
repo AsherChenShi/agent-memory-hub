@@ -71,9 +71,11 @@ check("propose-write refuses a real secret value in the body") do
   assert(!status.success?, "a secret-bearing proposal must be refused")
 end
 
-check("proposals list shows the pending proposal") do
+check("proposals list shows the pending proposal with a dedup hint") do
   res = run_json("python3", CLI, "proposals", "list", "--project", "ai-security")
-  assert(res.fetch("proposals").any? { |p| p["id"] == probe_id }, "list should include #{probe_id}")
+  probe = res.fetch("proposals").find { |p| p["id"] == probe_id }
+  assert(probe, "list should include #{probe_id}")
+  assert(probe["similar"].is_a?(Array), "each proposal should carry a similar[] dedup hint")
 end
 
 check("proposed memory stays OUT of the active context pack") do
@@ -90,6 +92,7 @@ check("approve promotes the proposal to the wiki and makes it searchable") do
   CLEANUP << File.join(ROOT, to)
   assert(to.start_with?("wiki/"), "approved memory should land under wiki/, got #{to}")
   assert(res.fetch("status") == "active", "approved status should be active")
+  assert(res.fetch("similar").is_a?(Array), "approve result should include a similar[] dedup hint")
   assert(!File.file?(File.join(ROOT, "inbox", "proposals", "#{probe_id}.md")),
          "proposal should be removed from inbox/proposals")
   search = run_json("python3", MCP, "search", marker, "--agent", "codex",
@@ -126,6 +129,30 @@ check("reject moves a proposal to inbox/rejected with a reason") do
   CLEANUP << to
   assert(File.file?(to), "rejected proposal should exist under inbox/rejected")
   assert(rej.fetch("reason") == "not durable", "rejection reason should be recorded")
+end
+
+check("hygiene stale returns a structured, advisory report") do
+  res = run_json("python3", CLI, "hygiene", "stale", "--status", "all", "--json")
+  assert(res.key?("stale_count") && res.key?("scanned"), "report missing stale_count/scanned")
+  assert(res.fetch("items").is_a?(Array), "report items should be an array")
+  assert(res.fetch("scanned") >= 1, "expected at least one indexed memory to scan")
+  res.fetch("items").each do |m|
+    assert(m.key?("days_since") && m.key?("threshold_days"),
+           "each stale item should carry days_since and threshold_days")
+  end
+end
+
+check("session checkpoint persists and resume recalls it") do
+  ck = run_json("python3", CLI, "session", "checkpoint",
+                "--scope", "#{marker} phase3 self-test",
+                "--thread", "open thread #{marker}",
+                "--next", "next step #{marker}")
+  path = File.join(ROOT, ck.fetch("path"))
+  CLEANUP << path
+  assert(File.file?(path), "checkpoint file should exist under reports/sessions")
+  res = run_json("python3", CLI, "session", "resume", "--json")
+  assert(res.fetch("id") == ck.fetch("id"), "resume should return the latest checkpoint id")
+  assert(res.fetch("body").include?(marker), "resumed body should carry the open thread")
 end
 
 # --- cleanup: remove all test artifacts and reindex to a clean state ---

@@ -20,6 +20,11 @@ reports/sprouts/*
 writing/drafts/*
 !writing/drafts/.gitkeep
 
+# Session checkpoints are local operational state (scope + open threads),
+# persisted on disk for next-session recall but never committed.
+reports/sessions/*
+!reports/sessions/.gitkeep
+
 # Local app caches
 .obsidian/workspace*.json
 .obsidian/cache/

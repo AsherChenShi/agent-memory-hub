@@ -215,6 +215,7 @@ def _v02_placeholder(name: str) -> int:
 PROPOSALS_DIR = ROOT / "inbox" / "proposals"
 REJECTED_DIR = ROOT / "inbox" / "rejected"
 MCP_PATH = ROOT / "bin" / "agent-memory-mcp"
+SESSIONS_DIR = ROOT / "reports" / "sessions"
 
 # Approved memory lands in a wiki subdir chosen by type (fallback: wiki/nodes).
 TYPE_TARGET_DIR = {
@@ -269,25 +270,70 @@ def _resolve_approval_target(target: Optional[str], mem_type: str) -> Path:
     return target_path
 
 
+def _similar_active(conn, mcp, query_text: str, exclude_id: str, limit: int = 3) -> List[Dict[str, Any]]:
+    """Active memories textually similar to a proposal — a dedup/conflict hint.
+
+    Read-only: surfaces possible duplicates/conflicts so a human can merge,
+    supersede, or reject a near-copy instead of promoting it. Never blocks or
+    changes the write; an empty list just means "nothing obviously similar".
+    """
+    fts_query = mcp.safe_fts_query(query_text or "")
+    if not fts_query:
+        return []
+    try:
+        rows = conn.execute(
+            """
+            SELECT m.id, m.path, m.type
+            FROM memory_fts f
+            JOIN memories m ON m.id = f.memory_id
+            WHERE memory_fts MATCH ? AND m.status = 'active' AND m.id != ?
+            ORDER BY bm25(memory_fts)
+            LIMIT ?
+            """,
+            (fts_query, exclude_id or "", limit),
+        ).fetchall()
+    except Exception:
+        return []  # similarity is advisory; never break the review over it
+    return [{"id": r["id"], "path": r["path"], "type": r["type"]} for r in rows]
+
+
+def _proposal_query_text(meta: Dict[str, Any], body: str) -> str:
+    text = " ".join(str(meta.get(k) or "") for k in ("title", "summary")).strip()
+    return text or (body or "")[:200]
+
+
 def proposals_list(args: argparse.Namespace) -> int:
     mcp = _mcp()
+    show_similar = not getattr(args, "no_similar", False)
+    conn = None
+    if show_similar:
+        mcp.refresh_index()
+        conn = mcp.connect_db()
     rows: List[Dict[str, Any]] = []
-    for path in sorted(PROPOSALS_DIR.glob("*.md")):
-        meta, _ = mcp.split_frontmatter(path.read_text(encoding="utf-8"))
-        if args.project and str(meta.get("project") or "") != args.project:
-            continue
-        if args.type and str(meta.get("type") or "") != args.type:
-            continue
-        rows.append({
-            "id": str(meta.get("id") or path.stem),
-            "type": meta.get("type"),
-            "title": meta.get("title"),
-            "project": meta.get("project"),
-            "status": meta.get("status"),
-            "proposed_by": meta.get("proposed_by"),
-            "created_at": meta.get("created_at"),
-            "age_days": _age_days(meta),
-        })
+    try:
+        for path in sorted(PROPOSALS_DIR.glob("*.md")):
+            meta, body = mcp.split_frontmatter(path.read_text(encoding="utf-8"))
+            if args.project and str(meta.get("project") or "") != args.project:
+                continue
+            if args.type and str(meta.get("type") or "") != args.type:
+                continue
+            row = {
+                "id": str(meta.get("id") or path.stem),
+                "type": meta.get("type"),
+                "title": meta.get("title"),
+                "project": meta.get("project"),
+                "status": meta.get("status"),
+                "proposed_by": meta.get("proposed_by"),
+                "created_at": meta.get("created_at"),
+                "age_days": _age_days(meta),
+            }
+            if show_similar:
+                row["similar"] = _similar_active(
+                    conn, mcp, _proposal_query_text(meta, body), str(meta.get("id") or ""))
+            rows.append(row)
+    finally:
+        if conn is not None:
+            conn.close()
     _print({"count": len(rows), "proposals": rows})
     return 0
 
@@ -300,6 +346,17 @@ def proposals_approve(args: argparse.Namespace) -> int:
         return 1
     meta, body = mcp.split_frontmatter(path.read_text(encoding="utf-8"))
     mem_type = str(meta.get("type") or "knowledge_node")
+
+    # Dedup/conflict hint: what active memories does this resemble? Computed
+    # against the pre-promotion index so a near-copy is visible in the result.
+    similar: List[Dict[str, Any]] = []
+    try:
+        conn = mcp.connect_db()
+        similar = _similar_active(conn, mcp, _proposal_query_text(meta, body), str(meta.get("id") or ""))
+        conn.close()
+    except Exception:
+        similar = []
+
     try:
         target_dir = _resolve_approval_target(args.target, mem_type)
     except ValueError as exc:
@@ -325,6 +382,7 @@ def proposals_approve(args: argparse.Namespace) -> int:
         "to": str(target_path.relative_to(ROOT)),
         "status": "active",
         "indexed_total": result.get("total"),
+        "similar": similar,
     })
     return 0
 
@@ -358,6 +416,152 @@ def proposals_reject(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 # argparse wiring
 # ---------------------------------------------------------------------------
+# hygiene (staleness): surface active memories past their staleness threshold
+# so a human can re-validate, supersede, or deprecate them. Reuses the engine's
+# compute_stale_warning — the same advisory signal context_pack/search attach —
+# so thresholds live in one place (policies/staleness-thresholds.yaml). This is
+# read-only: it NEVER changes a memory's status (see the policy's resolution
+# rule "Thresholds DO NOT auto-change a memory's status").
+# ---------------------------------------------------------------------------
+
+
+def hygiene_stale(args: argparse.Namespace) -> int:
+    mcp = _mcp()
+    mcp.refresh_index()
+    conn = mcp.connect_db()
+    try:
+        rows = conn.execute(
+            "SELECT id, path, title, type, status, project, authority_level, "
+            "updated_at, last_validated_at FROM memories"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    wanted = args.status
+    scanned = 0
+    stale: List[Dict[str, Any]] = []
+    for row in rows:
+        if wanted != "all" and str(row["status"] or "") != wanted:
+            continue
+        scanned += 1
+        keys = row.keys()
+        last_validated = row["last_validated_at"] if "last_validated_at" in keys else None
+        try:
+            warning = mcp.compute_stale_warning(
+                row["type"], row["authority_level"], last_validated, row["updated_at"]
+            )
+        except Exception:
+            warning = None  # staleness is advisory; never crash a hygiene scan
+        if not warning:
+            continue
+        stale.append({
+            "id": row["id"],
+            "path": row["path"],
+            "title": row["title"],
+            "type": row["type"],
+            "project": row["project"],
+            "authority_level": row["authority_level"],
+            "last_validated_at": last_validated or None,
+            "days_since": warning["days_since"],
+            "threshold_days": warning["threshold_days"],
+            "validated": warning.get("validated", False),
+        })
+
+    stale.sort(key=lambda m: m["days_since"], reverse=True)
+    report = {"status_filter": wanted, "scanned": scanned,
+              "stale_count": len(stale), "items": stale}
+
+    if args.json:
+        _print(report)
+        return 0
+
+    if not stale:
+        print(f"No stale memories (status={wanted}, scanned {scanned}).")
+        return 0
+
+    print(f"{len(stale)} stale item(s) of {scanned} scanned (status={wanted}):\n")
+    for m in stale:
+        validated = m["last_validated_at"] or "never validated"
+        print(f"  [{m['days_since']:>4}d / {m['threshold_days']}d]  "
+              f"{str(m['type'] or '?'):<14}  {m['id']}")
+        print(f"        {m['path']}")
+        print(f"        last validated: {validated}  ·  authority: {m['authority_level']}")
+    print("\nThresholds are advisory and never auto-change status. For each item,")
+    print("re-validate it (bump last_validated_at), supersede it, or deprecate it.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# session checkpoint / resume: persist scope + open threads at session end and
+# recall them at the next session start. These are local operational state, not
+# durable memory — stored as gitignored Markdown under reports/sessions/ (never
+# committed, never promoted to wiki/). Recall at start with `session resume`;
+# archive at end with `session checkpoint`.
+# ---------------------------------------------------------------------------
+
+
+def session_checkpoint(args: argparse.Namespace) -> int:
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    ts = dt.datetime.now().astimezone()
+    sid = "session_" + ts.strftime("%Y%m%dT%H%M%S")
+    threads = args.thread or []
+    nexts = getattr(args, "next") or []
+
+    lines = [
+        "---",
+        f'id: "{sid}"',
+        f'created_at: "{ts.isoformat(timespec="seconds")}"',
+        'type: "session_checkpoint"',
+        'status: "open"',
+        f"scope: {json.dumps(args.scope or '')}",
+        "---",
+        "",
+        f"# Session checkpoint — {ts.strftime('%Y-%m-%d %H:%M')}",
+        "",
+    ]
+    if args.scope:
+        lines += [f"**Scope:** {args.scope}", ""]
+    lines += ["## Open threads"]
+    lines += [f"- {t}" for t in threads] if threads else ["- (none)"]
+    lines += ["", "## Next steps"]
+    lines += [f"- {n}" for n in nexts] if nexts else ["- (none)"]
+    if args.note:
+        lines += ["", "## Notes", "", args.note]
+    lines += [""]
+
+    path = SESSIONS_DIR / f"{sid}.md"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    _print({"id": sid, "path": str(path.relative_to(ROOT)),
+            "open_threads": len(threads), "next_steps": len(nexts)})
+    return 0
+
+
+def session_resume(args: argparse.Namespace) -> int:
+    files = sorted(SESSIONS_DIR.glob("session_*.md")) if SESSIONS_DIR.is_dir() else []
+    if not files:
+        msg = ('No session checkpoints yet. End a session with:\n'
+               '  agent-memory-cli session checkpoint --thread "..." --next "..."')
+        if args.json:
+            _print({"id": None, "message": "no checkpoints"})
+        else:
+            print(msg)
+        return 0
+
+    latest = files[-1]
+    text = latest.read_text(encoding="utf-8")
+    if args.json:
+        meta, body = _mcp().split_frontmatter(text)
+        _print({"id": meta.get("id"), "created_at": meta.get("created_at"),
+                "scope": meta.get("scope"), "path": str(latest.relative_to(ROOT)),
+                "body": body.strip()})
+        return 0
+
+    print(f"# Resuming from {latest.relative_to(ROOT)}\n")
+    print(text.split("---", 2)[-1].strip())
+    return 0
+
+
+# ---------------------------------------------------------------------------
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -384,12 +588,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_list = psub.add_parser("list", help="List pending proposals in inbox/proposals")
     p_list.add_argument("--project")
     p_list.add_argument("--type")
+    p_list.add_argument("--no-similar", action="store_true",
+                        help="skip the dedup/conflict similarity hints")
     p_app = psub.add_parser("approve", help="Approve a proposal into the canonical wiki")
     p_app.add_argument("id")
     p_app.add_argument("--target", help="Target dir relative to repo root (default: by type)")
     p_rej = psub.add_parser("reject", help="Reject a proposal (moves to inbox/rejected)")
     p_rej.add_argument("id")
     p_rej.add_argument("--reason", required=True)
+
+    hygiene = groups.add_parser("hygiene", help="Vault hygiene: surface stale memories for review")
+    hsub = hygiene.add_subparsers(dest="action", required=True)
+    p_stale = hsub.add_parser("stale", help="List active memories past their staleness threshold")
+    p_stale.add_argument("--status", default="active",
+                         help="status filter (default: active; 'all' = every status)")
+    p_stale.add_argument("--json", action="store_true", help="emit raw JSON")
+
+    session = groups.add_parser("session", help="Persist/recall session scope + open threads")
+    esub = session.add_subparsers(dest="action", required=True)
+    p_ck = esub.add_parser("checkpoint", help="Save scope + open threads at session end")
+    p_ck.add_argument("--scope", help="one-line scope of what this session covered")
+    p_ck.add_argument("--thread", action="append", help="an open/unfinished thread (repeatable)")
+    p_ck.add_argument("--next", action="append", help="a concrete next step (repeatable)")
+    p_ck.add_argument("--note", help="freeform notes")
+    p_re = esub.add_parser("resume", help="Show the most recent session checkpoint")
+    p_re.add_argument("--json", action="store_true", help="emit raw JSON")
 
     return parser
 
@@ -412,6 +635,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             return proposals_approve(args)
         if args.action == "reject":
             return proposals_reject(args)
+    if args.group == "hygiene":
+        if args.action == "stale":
+            return hygiene_stale(args)
+    if args.group == "session":
+        if args.action == "checkpoint":
+            return session_checkpoint(args)
+        if args.action == "resume":
+            return session_resume(args)
     print("unknown command", file=sys.stderr)
     return 2
 

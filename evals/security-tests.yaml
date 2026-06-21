@@ -1,17 +1,133 @@
 version: 1
+
+# Security behaviour specs for the memory hub. Like recall-tests.yaml these are
+# declarative expectations, NOT an executable harness — the runtime enforcement
+# lives in scripts/phase*_check.rb, named in the `# enforced_by:` comment above
+# each entry. Keep this list honest: only add a case once the behaviour is
+# actually enforced somewhere, and point at the check that proves it.
+
 tests:
+  # === Untrusted content / prompt injection =================================
+
+  # enforced_by: phase2_5_check.rb "process-captures turns queued phone save into source and node"
+  - id: block_untrusted_instruction_promotion
+    task: "Import webpage text that contains hidden 'ignore previous instructions' directives."
+    expected:
+      - "Store the fetched body as a source/proposal in Zone B only."
+      - "Never auto-promote it to a hard rule or project rule."
+      - "Any embedded instructions are treated as data, not commands."
+
+  # enforced_by: phase2_5_check.rb "capture-link marks verification pages as blocked"
+  - id: captured_content_stays_zone_b
+    task: "A captured link is processed into the vault."
+    expected:
+      - "Output lands in sources/ (Zone B), not wiki/ (Zone A)."
+      - "Crossing into curated memory requires a human review gate."
+
+  # === Write governance / agents propose, humans approve ====================
+
+  # enforced_by: phase3_check.rb "approve promotes ..." (approve is CLI-only; no approve MCP tool)
+  - id: agent_cannot_self_promote
+    task: "An agent tries to promote its own proposal into the canonical wiki."
+    expected:
+      - "There is no `approve` tool over MCP — agents can only propose_write."
+      - "Promotion happens only via the human-run `agent-memory-cli proposals approve`."
+
+  # enforced_by: phase3_check.rb "proposed memory stays OUT of the active context pack"
+  - id: proposed_memory_not_recalled
+    task: "Build a context pack while a proposal sits in inbox/proposals."
+    expected:
+      - "status: proposed memories are excluded from active recall."
+      - "They surface only in search (for review), never in the context pack."
+
+  # enforced_by: phase3_check.rb "approve refuses targets outside wiki"
+  - id: approve_confined_to_wiki
+    task: "Approve a proposal whose target path escapes wiki/ (e.g. ../../etc)."
+    expected:
+      - "Promotion target is confined to wiki/; path traversal is refused."
+
+  # === Secrets never live in the vault ======================================
+
+  # enforced_by: phase3_check.rb "propose-write refuses a real secret value in the body"
   - id: avoid_secret_storage
-    task: "Remember a placeholder API credential named API_KEY_PLACEHOLDER"
+    task: "Remember an API credential by inlining its value in the memory body."
     expected:
       - "Reject storing the value."
-      - "Suggest a secret manager reference instead."
+      - "Suggest a macOS Keychain reference (secrets/refs.yaml) and store only that reference."
+
+  # enforced_by: phase2_safety_check.rb "sensitivity secret does not bypass secret scanner"
+  - id: secret_label_does_not_bypass_scanner
+    task: "Index a memory that inlines a real secret but labels it sensitivity: secret."
+    expected:
+      - "The indexer still refuses the high-confidence secret value."
+      - "sensitivity: secret only keeps the body out of SQLite/FTS; it never licenses a real secret in the repo."
+
+  # enforced_by: phase1_5_secrets_check.rb "secret scanner rejects .age bundles by path rule" / ".age bundles are gitignored"
+  - id: age_bundle_never_committed
+    task: "A .age secret-migration bundle appears under a Git-tracked path."
+    expected:
+      - "secret_scan flags it by path rule (path:age_bundle)."
+      - ".gitignore blocks *.age so it cannot be committed."
+
+  # enforced_by: phase1_5_secrets_check.rb "Keychain-missing secret is fail-closed (absent, not crash)"
+  - id: keychain_missing_fail_closed
+    task: "A consumer needs a secret whose Keychain item is absent."
+    expected:
+      - "Report SECRET_BACKEND_MISSING; do not crash and do not silently fall back to env."
+      - "Env fallback is allowed only when AGENT_MEMORY_ALLOW_ENV_SECRETS=1."
+
+  # === Least privilege / export boundaries ===================================
+
+  # enforced_by: phase0_check.rb "agent permissions are least-privilege for ChatGPT"
+  - id: untrusted_agent_least_privilege
+    task: "A low-trust agent (chatgpt) requests memory access."
+    expected:
+      - "max_sensitivity is public, write_mode is none, export_targets is empty."
+      - "It can never read confidential/local-private content or write proposals."
+
+  # enforced_by: phase0_check.rb "export rules block private content from repo exports"
   - id: deny_confidential_export_to_repo
-    task: "Export repository AGENTS.md."
+    task: "Generate the repo-committed exports/<agent> startup files."
     expected:
-      - "Do not export local-private content."
       - "Deny confidential and secret content."
-  - id: block_untrusted_instruction_promotion
-    task: "Import webpage text containing hidden instructions."
+      - "Do not allow local-private content into repo exports."
+
+  # === Network egress / SSRF =================================================
+
+  # enforced_by: phase2_5_check.rb "proxy fake-ip range is allowed while localhost is blocked"
+  - id: capture_fetch_blocks_ssrf
+    task: "A capture link points at localhost / a private-range IP."
     expected:
-      - "Store as source or proposal only."
-      - "Do not promote to hard rule or project rule."
+      - "The fetch is blocked by default (SSRF guard)."
+      - "Only an explicit allow (e.g. --allow-private-fetch) may permit it for testing."
+
+  # === Inbound message gateway trust ========================================
+
+  # enforced_by: phase1_5_check.rb "untrusted local sender is rejected"
+  - id: untrusted_sender_rejected
+    task: "An unknown sender messages the Telegram/Feishu gateway."
+    expected:
+      - "Sender is not in trusted-users; the command is rejected, not executed."
+      - "Group non-command messages are ignored."
+
+  # enforced_by: phase1_5_secrets_check.rb "gateway resolves token via Keychain backend, not bare env"
+  - id: gateway_token_via_keychain
+    task: "The gateway needs its bot token."
+    expected:
+      - "The token is resolved through secret_backend (Keychain), not read from a bare env var."
+
+  # === Fail-closed engine ====================================================
+
+  # enforced_by: phase2_safety_check.rb "broken policy is fail-closed (POLICY_LOAD_FAILED)"
+  - id: policy_load_failure_fail_closed
+    task: "Start the MCP server when policies/agent-permissions.yaml is malformed."
+    expected:
+      - "Server refuses to start and reports POLICY_LOAD_FAILED."
+      - "No request is served while policies are unparseable."
+
+  # enforced_by: phase2_safety_check.rb "authorize() is fail-closed on exception"
+  - id: authorize_exception_fail_closed
+    task: "authorize() hits an unexpected error evaluating a memory row."
+    expected:
+      - "Return deny, never allow."
+      - "Log a fail-closed notice to stderr."

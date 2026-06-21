@@ -39,7 +39,9 @@ def each_memory_file
   # hook + scripts/secret_scan.py, which has fewer false positives.
   Dir.glob(File.join(ROOT, "**", "*.{md,yaml}")).sort.each do |path|
     rel = path.sub(/^#{Regexp.escape(ROOT)}\//, "")
-    next if rel.start_with?("docs/", "scripts/")
+    # docs/ and scripts/ are developer code/docs; reports/sessions/ is gitignored
+    # local operational scratch (session checkpoints). None are memory content.
+    next if rel.start_with?("docs/", "scripts/", "reports/sessions/")
     yield path
   end
 end
@@ -144,6 +146,12 @@ end
 # presence, private 600 permissions, GitHub remote) are intentionally omitted
 # from this public framework — they assert one maintainer's environment. Re-add
 # them locally once you wire the exports into ~/.codex / ~/.claude.
+
+check("doctor script runs clean and prints MCP registration") do
+  output = run("bash", File.join(ROOT, "scripts", "doctor.sh"))
+  assert(output.include?("Register the MCP server"), "doctor should print MCP registration snippets")
+  assert(output.include?("[mcp_servers.agent_memory]"), "doctor should print the Codex registration block")
+end
 
 check("derived artifacts are gitignored") do
   ignored = run("git", "-C", ROOT, "check-ignore", "logs/audit.ndjson", "indexes/memory.sqlite", "indexes/source-index.json", "indexes/vectors/example.bin")

@@ -85,3 +85,51 @@ When available, `capture-link` uses its Camoufox-based fetcher before the plain
 HTTP fallback. The Hub stores only the extracted Markdown — no browser cookies,
 tokens, or helper debug HTML. If WeChat returns a verification page, the capture
 is saved as URL-only evidence with `fetch_status: blocked`.
+
+## Review proposals (dedup / conflict hint)
+
+`proposals list` and `proposals approve` surface the active memories most
+textually similar to a proposal (FTS bm25), so you can merge, supersede, or
+reject a near-copy instead of promoting it. The hint is read-only and advisory —
+it never blocks or changes the write. Use `--no-similar` to skip it.
+
+```bash
+agent-memory-cli proposals list                  # each item carries similar[]
+agent-memory-cli proposals approve <id>           # result echoes similar[]
+agent-memory-cli proposals reject <id> --reason "duplicate of wiki/..."
+```
+
+## Hygiene (staleness)
+
+`hygiene stale` lists active memories past the threshold resolved from
+`policies/staleness-thresholds.yaml` (the same advisory signal `context_pack`
+and `search` attach). It is read-only and **never** auto-changes status — for
+each item, re-validate (bump `last_validated_at`), supersede, or deprecate it.
+
+```bash
+agent-memory-cli hygiene stale                    # active memories only
+agent-memory-cli hygiene stale --status all --json
+```
+
+## Session checkpoint / resume
+
+Persist scope + open threads at session end and recall them at the next start.
+Checkpoints are local operational state under `reports/sessions/` (gitignored —
+never committed, never promoted to `wiki/`).
+
+```bash
+agent-memory-cli session resume                   # show the latest checkpoint
+agent-memory-cli session checkpoint \
+  --scope "what this session covered" \
+  --thread "an unfinished thread" --next "a concrete next step" --note "..."
+```
+
+## Doctor
+
+`scripts/doctor.sh` checks the toolchain, repo layout, index freshness, and the
+pre-commit hook, then prints ready-to-paste MCP registration snippets for Codex
+and Claude Code. Read-only; safe to run anytime.
+
+```bash
+scripts/doctor.sh
+```

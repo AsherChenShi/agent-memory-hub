@@ -13,19 +13,33 @@ items below are **designed but not built** — pull requests welcome.
   Keychain secret backend.
 - Durable Learning Checkpoint workflow (recall at start, archive on confirmation).
 - Message gateway (Telegram / Feishu) for lightweight capture.
+- **CI** — GitHub Actions runs the full `phase0–phase3` suite + a tracked-file
+  secret scan on every push/PR (`.github/workflows/ci.yml`, macOS).
+- **Security evals** — `evals/security-tests.yaml` specs (injection, write
+  governance, secret leak, SSRF, gateway trust, fail-closed), each mapped to the
+  `phase*_check.rb` that enforces it.
+- **Dedup / conflict hint** — `proposals list`/`approve` surface the active
+  memories most similar to a proposal (FTS bm25) so a human can merge/supersede
+  a near-copy. Read-only; never blocks the write.
+- **Staleness hygiene** — `agent-memory-cli hygiene stale` lists active memories
+  past their `staleness-thresholds.yaml` threshold (advisory; never auto-changes
+  status).
+- **Session checkpoint** — `agent-memory-cli session checkpoint|resume` persists
+  scope + open threads at session end and replays them at the next start
+  (gitignored local state under `reports/sessions/`).
+- **Doctor** — `scripts/doctor.sh` checks the toolchain/layout/index and prints
+  MCP registration snippets.
 
 ## Not built yet (bottleneck-triggered)
-- **Automatic classification / organization** — today an agent proposes a `type`
-  and a human approves; no auto-categorize, dedup, or entity-level conflict
-  detection.
+- **Automatic classification / organization** — the dedup hint flags likely
+  duplicates at review time, but there is still no auto-categorize or
+  entity-level conflict resolution; type + promotion stay human-decided.
 - **Hybrid / vector retrieval** — FTS5 only; `indexes/vectors/` is a placeholder.
 - **Daily insight / theme synthesis** — capture-to-article generation.
 - **Agent adapters** beyond Codex/Claude (Hermes, OpenClaw exports are scaffolds).
 - **Reliability**: audit-log archival, MCP error-code fallback, emergency switch,
   disaster-recovery drills.
 - **Multi-device migration** (age-encrypted bundles).
-- **Session context checkpoint** — persist scope decisions + open threads at
-  session end and recall them at the next session start.
 
 Design principle: add a heavier component only when a real bottleneck appears,
 not upfront.

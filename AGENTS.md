@@ -68,6 +68,8 @@ end.** Deliberately lightweight — no session harvester, no auto-writes to `wik
   optional `task_type`) — returns active, policy-filtered memory only.
 - **Specific history:** `memory.search` (also surfaces `proposed` items for review).
 - **Known id/path:** `memory.get`.  **Short question:** `memory.answer`.
+- **Continuing a prior session:** `agent-memory-cli session resume` replays the
+  last checkpoint (scope + open threads) — operational state, not durable memory.
 - SQLite FTS is a **derived index**; Markdown/Git (`wiki/`, `profile/`,
   `projects/`) is the source of truth.
 
@@ -87,7 +89,12 @@ Before ending a non-trivial task, self-check: *did anything durable emerge?*
   secret value (it is refused); reference Keychain instead.
 - Then report each **proposal id** + the next step:
   `agent-memory-cli proposals approve <id>`  (or `reject <id> --reason "…"`).
+  (`proposals list`/`approve` surface a `similar[]` dedup hint — flag likely
+  duplicates so I can merge/supersede instead of promoting a near-copy.)
 - The agent **must not** approve, and **must not** edit `wiki/` directly.
+- **Open threads, not durable learnings** → `agent-memory-cli session
+  checkpoint --scope … --thread … --next …`. This is local-only session state
+  (`reports/sessions/`, gitignored); it is **never** promoted to `wiki/`.
 
 ### Authorization boundary
 - An MCP tool call does **not** by itself raise a system permission prompt, so
@@ -119,3 +126,8 @@ Before ending a non-trivial task, self-check: *did anything durable emerge?*
     ruby scripts/phase2_safety_check.rb
     ruby scripts/phase3_check.rb
     # prefix LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 if locale defaults to ASCII
+
+CI runs the full suite on every push/PR (`.github/workflows/ci.yml`, macOS).
+Environment check + MCP registration snippets: `scripts/doctor.sh`.
+Periodic hygiene: `agent-memory-cli hygiene stale` (advisory; never auto-changes
+status). Full command reference: [`docs/usage.md`](docs/usage.md).

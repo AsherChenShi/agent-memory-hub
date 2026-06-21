@@ -13,10 +13,11 @@ MCP                  = cross-agent access interface
 SQLite FTS5          = derived search index (rebuildable)
 ```
 
-> **Status: v0.1 MVP.** The recall + governed-write loop works end to end. Several
-> designed capabilities (auto-classification, hybrid/vector retrieval, daily
-> insight, multi-device migration, …) are on the [ROADMAP](ROADMAP.md), not built
-> yet. This repo is honest about that line.
+> **Status: v0.1 MVP.** The recall + governed-write loop works end to end, with
+> CI, a dedup/conflict hint at review, staleness hygiene, and session
+> checkpoints. Heavier designed capabilities (full auto-classification,
+> hybrid/vector retrieval, daily insight, multi-device migration, …) are on the
+> [ROADMAP](ROADMAP.md), not built yet. This repo is honest about that line.
 
 ## Why
 
