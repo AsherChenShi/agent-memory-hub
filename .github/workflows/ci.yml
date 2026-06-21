@@ -1,0 +1,54 @@
+name: CI
+
+# Validate the recall + governed-write loop on every push and PR.
+# Runs on macOS because the project is macOS-native (Keychain secret backend):
+# scripts/phase1_5_secrets_check.rb exercises the `security` CLI directly.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: validate (macOS)
+    runs-on: macos-latest
+    env:
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tool versions
+        run: ruby --version && python3 --version
+
+      - name: Phase 0 — structure, policies, secret hygiene
+        run: ruby scripts/phase0_check.rb
+
+      - name: Phase 1 — MCP recall loop
+        run: ruby scripts/phase1_check.rb
+
+      - name: Phase 1.5 — capture / source pipeline
+        run: ruby scripts/phase1_5_check.rb
+
+      - name: Phase 1.5 — secret backend (fail-closed)
+        run: ruby scripts/phase1_5_secrets_check.rb
+
+      - name: Phase 2.5 — capture-to-node + SSRF guard
+        run: ruby scripts/phase2_5_check.rb
+
+      - name: Phase 2 — safety boundaries
+        run: ruby scripts/phase2_safety_check.rb
+
+      - name: Phase 3 — propose / approve / recall write loop
+        run: ruby scripts/phase3_check.rb
+
+      - name: Secret scan (tracked files)
+        run: git ls-files -z | xargs -0 python3 scripts/secret_scan.py --quiet

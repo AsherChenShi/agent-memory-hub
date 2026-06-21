@@ -1,5 +1,7 @@
 # Agent Memory Hub
 
+[![CI](https://github.com/AsherChenShi/agent-memory-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/AsherChenShi/agent-memory-hub/actions/workflows/ci.yml)
+
 A **local-first, human-auditable memory system for personal AI agents** (Codex,
 Claude Code, and any MCP client). One canonical memory you own, queried by every
 agent through MCP — instead of each tool keeping its own siloed, opaque memory.
