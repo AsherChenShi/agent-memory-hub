@@ -13,11 +13,16 @@ MCP                  = cross-agent access interface
 SQLite FTS5          = derived search index (rebuildable)
 ```
 
-> **Status: v0.1 MVP.** The recall + governed-write loop works end to end, with
-> CI, a dedup/conflict hint at review, staleness hygiene, and session
-> checkpoints. Heavier designed capabilities (full auto-classification,
-> hybrid/vector retrieval, daily insight, multi-device migration, …) are on the
-> [ROADMAP](ROADMAP.md), not built yet. This repo is honest about that line.
+> **Status: evidence and Dreaming upgrade.** Includes 14 MCP tools, explicit
+> session evidence, project-scoped recall, incremental review drafts, and
+> recoverable reviewed corrections. The default inference backend uses a
+> native Codex task; a local model is optional. Program tests do not establish
+> real-task memory quality. See the [upgrade guide](docs/local-memory-upgrade.md).
+
+This is the community distribution: user profiles and projects are templates.
+It imports no private-vault conversations, memories, captured articles,
+local account IDs, machine paths, or private-repository history. See
+[public distribution checks](docs/public-distribution.md).
 
 ## Why
 
@@ -90,8 +95,8 @@ docs/                   usage, security-hardening, phone-gateway, secret-manager
 ## Validate
 
 ```bash
-ruby scripts/phase0_check.rb     # repo structure, policies, secret hygiene
-ruby scripts/phase3_check.rb     # the propose → approve → recall write loop
+python3 scripts/validate_upgrade.py --portable  # all seven suites + regressions
+python3 scripts/check_public_release.py         # public-data boundary
 # prefix LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 if your locale defaults to ASCII
 ```
 

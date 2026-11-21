@@ -19,5 +19,9 @@ updated_at: 2026-01-01
 ## Summary
 What this project is, in 2-3 sentences.
 
+This synthetic project demonstrates shared agent memory. Markdown/Git is the
+source of truth; SQLite FTS5 is a rebuildable search index, never canonical
+storage. Keep project evidence scoped and approve durable changes explicitly.
+
 ## Source
 - <link to the repo or docs this project tracks>

@@ -6,10 +6,18 @@ require "open3"
 
 ROOT = File.expand_path("..", __dir__)
 BIN = File.join(ROOT, "bin", "agent-memory-mcp")
+CODEX_CONFIG = File.join(Dir.home, ".codex", "config.toml")
 
 CHECKS = []
+# See phase0_check.rb: CI runners can't satisfy machine-specific assertions
+# (installed Codex CLI, ~/.codex/config.toml), so those skip under CI.
+CI = ENV["CI"] == "true" || ENV["GITHUB_ACTIONS"] == "true"
 
-def check(name)
+def check(name, skip_in_ci: false)
+  if skip_in_ci && CI
+    CHECKS << [name, :skip, "machine-specific; skipped under CI"]
+    return
+  end
   yield
   CHECKS << [name, true, nil]
 rescue StandardError => e
@@ -78,7 +86,7 @@ check("get command reads project rules") do
   result = run_json(BIN, "get", "project_example_rules", "--agent", "codex")
   item = result.fetch("item")
   assert(item.fetch("access") == "allow", "project rules should be readable")
-  assert(item.fetch("body").include?("Project Rules"), "project rules body missing expected heading")
+  assert(item.fetch("body").include?("Do not store secrets"), "project rules body missing expected safety rule")
 end
 
 check("context-pack command is scoped and redacts private profile") do
@@ -86,7 +94,7 @@ check("context-pack command is scoped and redacts private profile") do
     BIN,
     "context-pack",
     "--task",
-    "Update AI Security architecture docs",
+    "Update Example Project architecture docs",
     "--cwd",
     "/work/example-project",
     "--agent",
@@ -122,7 +130,7 @@ check("MCP stdio lists memory tools and calls read-only tools") do
         "name" => "memory.context_pack",
         "arguments" => {
           "agent" => "codex",
-          "task" => "Update AI Security architecture docs",
+          "task" => "Update Example Project architecture docs",
           "cwd" => "/work/example-project",
           "budget_tokens" => 1000
         }
@@ -153,20 +161,33 @@ check("MCP stdio lists memory tools and calls read-only tools") do
   end
 end
 
-# NOTE: Codex/Claude registration checks (config.toml, `codex mcp list`) are
-# omitted from this public framework — they assert one maintainer's setup.
+check("Codex config includes agent_memory MCP server", skip_in_ci: true) do
+  config = File.read(CODEX_CONFIG)
+  assert(config.include?("[mcp_servers.agent_memory]"), "Codex config missing agent_memory MCP server")
+  assert(config.include?(BIN), "Codex config missing agent-memory-mcp command")
+  assert(config.include?('args = ["serve"]'), "Codex config missing serve arg")
+end
 
-failures = CHECKS.reject { |(_, ok, _)| ok }
+check("Codex CLI lists agent_memory MCP server", skip_in_ci: true) do
+  output = run("codex", "mcp", "list")
+  assert(output.include?("agent_memory"), "codex mcp list missing agent_memory")
+  assert(output.include?(BIN), "codex mcp list missing agent-memory-mcp command")
+  assert(output.include?("enabled"), "codex mcp list does not show enabled status")
+end
+
+failures = CHECKS.select { |(_, ok, _)| ok == false }
+skipped = CHECKS.count { |(_, ok, _)| ok == :skip }
 CHECKS.each do |name, ok, message|
-  if ok
-    puts "PASS #{name}"
-  else
-    puts "FAIL #{name}: #{message}"
+  case ok
+  when :skip then puts "SKIP #{name} (#{message})"
+  when true  then puts "PASS #{name}"
+  else            puts "FAIL #{name}: #{message}"
   end
 end
 
 if failures.empty?
-  puts "\nPhase 1 validation passed (#{CHECKS.size} checks)."
+  suffix = skipped.zero? ? "" : ", #{skipped} skipped"
+  puts "\nPhase 1 validation passed (#{CHECKS.size - skipped} checks#{suffix})."
 else
   warn "\nPhase 1 validation failed (#{failures.size} failures)."
   exit 1

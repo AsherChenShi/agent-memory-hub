@@ -38,3 +38,14 @@ bin/agent-memory-cli secrets rotate telegram_bot_token   # writes + signals cons
   missing/locked item. No env fallback unless `AGENT_MEMORY_ALLOW_ENV_SECRETS=1`.
 - `age_migration_identity` is `migration_policy: deny` and never leaves the device.
 - Cross-device `secrets device/export/import` are v0.2 placeholders.
+
+## Inference egress
+
+Dreaming defaults to native Codex scheduled-task inference (policies/inference.yaml).
+Agent read access and cloud_processing authorization are both required; only
+public/project-public data can enter the paginated native-task bridge. Private and
+unknown classes remain local. The bridge saves drafts only; it never proposes or
+approves canonical memory. Input hashes, permissions and source versions are checked
+again on submission. The scheduled agent treats transcript content as untrusted data.
+Optional API inference uses Keychain SecretRefs, HTTPS origin allowlists, no redirects,
+no tools, and JSON Schema. Provider errors do not switch channels automatically.

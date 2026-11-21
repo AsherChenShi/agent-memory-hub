@@ -1,8 +1,10 @@
 name: CI
 
 # Validate the recall + governed-write loop on every push and PR.
-# Runs on macOS because the project is macOS-native (Keychain secret backend):
-# scripts/phase1_5_secrets_check.rb exercises the `security` CLI directly.
+# Runs on macOS because the project is macOS-native (Keychain secret backend);
+# GitHub Actions exports CI=true, so phase0/phase1 skip the machine-specific
+# checks (installed Codex CLI, ~/.codex & ~/.claude startup files, file perms,
+# SSH remote) that can't hold on a fresh runner.
 
 on:
   push:
@@ -29,6 +31,9 @@ jobs:
       - name: Tool versions
         run: ruby --version && python3 --version
 
+      - name: Public distribution boundary
+        run: python3 scripts/check_public_release.py
+
       - name: Phase 0 — structure, policies, secret hygiene
         run: ruby scripts/phase0_check.rb
 
@@ -52,3 +57,6 @@ jobs:
 
       - name: Secret scan (tracked files)
         run: git ls-files -z | xargs -0 python3 scripts/secret_scan.py --quiet
+
+      - name: Memory upgrade regressions
+        run: python3 -m unittest discover -s tests -v

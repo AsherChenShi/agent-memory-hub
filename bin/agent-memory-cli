@@ -339,6 +339,14 @@ def proposals_list(args: argparse.Namespace) -> int:
 
 
 def proposals_approve(args: argparse.Namespace) -> int:
+    from memory_episodes import vault_lock
+    from memory_changes import recover
+    with vault_lock(ROOT):
+        recover(ROOT)
+        return _proposals_approve(args)
+
+
+def _proposals_approve(args: argparse.Namespace) -> int:
     mcp = _mcp()
     path = _find_proposal(args.id)
     if not path:
@@ -364,26 +372,10 @@ def proposals_approve(args: argparse.Namespace) -> int:
         return 2
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    today = dt.date.today().isoformat()
-    meta["status"] = "active"
-    meta["approved_by"] = "user"
-    meta["approved_at"] = today
-    meta["last_validated_at"] = today
-    meta["updated_at"] = today
-
-    src_rel = str(path.relative_to(ROOT))
-    target_path = target_dir / path.name
-    target_path.write_text(mcp.markdown_with_frontmatter(meta, body), encoding="utf-8")
-    path.unlink()
-    result = mcp.refresh_index()
-    _print({
-        "approved": str(meta.get("id")),
-        "from": src_rel,
-        "to": str(target_path.relative_to(ROOT)),
-        "status": "active",
-        "indexed_total": result.get("total"),
-        "similar": similar,
-    })
+    from memory_changes import approve
+    result = approve(ROOT, mcp, path, meta, body, target_dir, getattr(args, "by", None) or "user")
+    result["similar"] = similar
+    _print(result)
     return 0
 
 
@@ -432,7 +424,7 @@ def hygiene_stale(args: argparse.Namespace) -> int:
     try:
         rows = conn.execute(
             "SELECT id, path, title, type, status, project, authority_level, "
-            "updated_at, last_validated_at FROM memories"
+            "updated_at, last_validated_at, evidence_meta FROM memories"
         ).fetchall()
     finally:
         conn.close()
@@ -448,7 +440,9 @@ def hygiene_stale(args: argparse.Namespace) -> int:
         last_validated = row["last_validated_at"] if "last_validated_at" in keys else None
         try:
             warning = mcp.compute_stale_warning(
-                row["type"], row["authority_level"], last_validated, row["updated_at"]
+                row["type"], row["authority_level"], last_validated,
+                json.loads(row["evidence_meta"] or "{}").get("observed_at")
+                or json.loads(row["evidence_meta"] or "{}").get("created_at") or row["updated_at"]
             )
         except Exception:
             warning = None  # staleness is advisory; never crash a hygiene scan
@@ -593,6 +587,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_app = psub.add_parser("approve", help="Approve a proposal into the canonical wiki")
     p_app.add_argument("id")
     p_app.add_argument("--target", help="Target dir relative to repo root (default: by type)")
+    p_app.add_argument("--by", default="user",
+                       help="Approver identity for audit (default: user). "
+                            "Agents auto-approving under Constrained Auto-Approve "
+                            "MUST pass e.g. 'claude_code:auto' or 'codex:auto'.")
     p_rej = psub.add_parser("reject", help="Reject a proposal (moves to inbox/rejected)")
     p_rej.add_argument("id")
     p_rej.add_argument("--reason", required=True)
@@ -614,11 +612,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_re = esub.add_parser("resume", help="Show the most recent session checkpoint")
     p_re.add_argument("--json", action="store_true", help="emit raw JSON")
 
+    import memory_episodes
+    memory_episodes.add_parser(groups)
+    import memory_dream
+    memory_dream.add_parser(groups)
+    import memory_views
+    memory_views.add_parser(groups)
+    import memory_startup
+    memory_startup.add_parser(groups)
     return parser
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.group == "startup":
+        import memory_startup
+        result = memory_startup.dispatch(args, ROOT)
+        _print(result)
+        return 0 if result["ok"] else 1
+    if args.group == "views":
+        import memory_views
+        _print(memory_views.dispatch(args, ROOT, _mcp()))
+        return 0
+    if args.group == "dream":
+        import memory_dream
+        _print(memory_dream.dispatch(args, ROOT, _mcp()))
+        return 0
+    if args.group == "episodes":
+        import memory_episodes
+        _print(memory_episodes.dispatch(args, ROOT, _mcp()))
+        return 0
     if args.group == "secrets":
         if args.action == "check":
             return secrets_check(args)

@@ -4,12 +4,18 @@
 require "json"
 require "open3"
 require "tempfile"
+require "fileutils"
 
 ROOT = File.expand_path("..", __dir__)
 GATEWAY = File.join(ROOT, "bin", "agent-memory-message-gateway")
 MCP = File.join(ROOT, "bin", "agent-memory-mcp")
 
 CHECKS = []
+CLEANUP_PATHS = []
+
+at_exit do
+  CLEANUP_PATHS.each { |path| FileUtils.rm_f(path) }
+end
 
 def check(name)
   yield
@@ -61,7 +67,7 @@ check("local trusted-user override is gitignored") do
 end
 
 check("memory.answer CLI returns source IDs") do
-  result = run_json(MCP, "answer", "SQLite FTS5", "--agent", "local", "--project", "ai-security", "--max-results", "3")
+  result = run_json(MCP, "answer", "SQLite FTS5", "--agent", "local", "--project", "example-project", "--max-results", "3")
   assert(result.fetch("answer").include?("SQLite"), "answer missing query context")
   assert(result.fetch("source_ids").any?, "answer missing source IDs")
 end
@@ -80,7 +86,7 @@ check("local /search routes to memory.search") do
 end
 
 check("local /context routes to memory.context_pack") do
-  result = run_json(GATEWAY, "local", "--sender-id", "local_test", "--text", "/context Update AI Security docs")
+  result = run_json(GATEWAY, "local", "--sender-id", "local_test", "--text", "/context Update Example Project docs")
   assert(result.fetch("route") == "memory.context_pack", "local /context wrong route")
   assert(result.dig("result", "content").include?("Agent Memory Context Pack"), "context pack missing content")
 end
@@ -94,7 +100,7 @@ check("phone /ask reply is compact") do
 end
 
 check("phone /context reply is summarized") do
-  result = run_json(GATEWAY, "local", "--sender-id", "local_test", "--text", "/context Update AI Security docs", "--phone-reply")
+  result = run_json(GATEWAY, "local", "--sender-id", "local_test", "--text", "/context Update Example Project docs", "--phone-reply")
   reply = result.fetch("reply")
   assert(reply.include?("已生成上下文包"), "phone /context missing compact status")
   assert(!reply.include?("## Hard Rules"), "phone /context should not include full context pack")
@@ -107,6 +113,7 @@ check("local /save queues capture and /status can read it") do
   assert(capture_id, "/save missing capture_id")
   capture_path = result.dig("result", "path")
   assert(File.exist?(capture_path), "capture file missing")
+  CLEANUP_PATHS << capture_path
   ignored = run("git", "-C", ROOT, "check-ignore", capture_path)
   assert(ignored.include?(capture_id), "capture inbox file should be gitignored")
 
@@ -115,6 +122,25 @@ check("local /save queues capture and /status can read it") do
 
   status_with_punctuation = run_json(GATEWAY, "local", "--sender-id", "local_test", "--text", "/status #{capture_id}.")
   assert(status_with_punctuation.dig("result", "status") == "queued", "/status should ignore trailing punctuation")
+end
+
+check("local /retry reports not_found for unknown capture") do
+  result = run_json(GATEWAY, "local", "--sender-id", "local_test", "--text", "/retry cap_00000000T000000_deadbeefdeadbeef")
+  assert(result.fetch("ok") == true, "local /retry was not ok")
+  assert(result.fetch("route") == "capture.retry", "local /retry wrong route")
+  assert(result.dig("result", "status") == "not_found", "/retry unknown id should be not_found")
+end
+
+check("local /report summarizes today's captures without queuing") do
+  result = run_json(GATEWAY, "local", "--sender-id", "local_test", "--text", "/report today")
+  assert(result.fetch("route") == "report.daily_summary", "local /report wrong route")
+  payload = result.fetch("result")
+  assert(payload.fetch("date") == Time.now.strftime("%Y-%m-%d"), "/report today should target today")
+  assert(payload.key?("total") && payload.key?("by_status"), "/report missing summary fields")
+
+  reply = run_json(GATEWAY, "local", "--sender-id", "local_test", "--text", "/report not-a-date")
+  assert(reply.fetch("ok") == false, "/report invalid date should return ok=false")
+  assert(reply.fetch("status") == "error", "/report invalid date should surface an error status")
 end
 
 check("untrusted local sender is rejected") do

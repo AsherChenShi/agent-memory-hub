@@ -265,7 +265,7 @@ def parse_command(text: str, chat_type: str = "private") -> Dict[str, Any]:
         payload_text = stripped
         auto_process = False
 
-    if command in {"ask", "search", "context", "save", "status", "report", "write"}:
+    if command in {"ask", "search", "context", "save", "status", "retry", "report", "write"}:
         return {"command": command, "payload": {"text": payload_text, "auto_process": auto_process}}
     if command in {"help", "start"}:
         return {"command": "help", "payload": {}}
@@ -426,9 +426,93 @@ def normalize_capture_id(value: str) -> str:
     return (value or "").strip().strip("`'\" \t\r\n.。,，;；:：!！?？")
 
 
+def retry_capture(text: str, agent: str) -> Dict[str, Any]:
+    """Re-queue an existing capture and process it again.
+
+    Lets a blocked/failed fetch (e.g. WeChat verification page) be retried
+    later without re-sending the URL. The capture keeps its identity; only
+    status and fetch fields are reset, with retry provenance recorded.
+    """
+    capture_id = normalize_capture_id(text)
+    if not capture_id:
+        raise ValueError("/retry requires a capture_id")
+    path = CAPTURE_INBOX / f"{capture_id}.json"
+    if not path.exists():
+        return {"capture_id": capture_id, "status": "not_found", "message": f"{capture_id}: not_found"}
+    record = json.loads(path.read_text(encoding="utf-8"))
+    for key in ("error", "fetch_status", "fetch_error"):
+        record.pop(key, None)
+    record["status"] = "queued"
+    record["retry_count"] = int(record.get("retry_count") or 0) + 1
+    record["retried_at"] = now_iso()
+    path.write_text(json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+
+    project = record.get("project") or "personal-knowledge"
+    process_result = process_capture(capture_id, agent, project)
+    processed = (process_result.get("results") or [{}])[0]
+    result: Dict[str, Any] = {
+        "capture_id": capture_id,
+        "status": processed.get("status") or "queued",
+        "retry_count": record["retry_count"],
+        "message": f"Retried {capture_id} (attempt {record['retry_count'] + 1}).",
+    }
+    for key in ("source_id", "source_path", "node_ids", "node_paths", "warnings", "fetch_status", "fetch_error", "error"):
+        if key in processed:
+            result[key] = processed[key]
+    return result
+
+
+def report_summary(text: str) -> Dict[str, Any]:
+    """Deterministic daily capture report: counts + entries for one day.
+
+    v1 deliberately avoids LLM generation (plan §4.1); it summarizes what is
+    already recorded in captures/inbox/.
+    """
+    token = (text or "").strip().lower()
+    if token in {"", "today"}:
+        target = dt.date.today().isoformat()
+    else:
+        try:
+            target = dt.date.fromisoformat(token).isoformat()
+        except ValueError as exc:
+            raise ValueError("/report expects no argument, 'today', or YYYY-MM-DD") from exc
+
+    by_status: Dict[str, int] = {}
+    by_fetch: Dict[str, int] = {}
+    items: List[Dict[str, Any]] = []
+    for path in sorted(CAPTURE_INBOX.glob("cap_*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        received = str(record.get("received_at") or "")
+        if not received.startswith(target):
+            continue
+        status = str(record.get("status") or "queued")
+        by_status[status] = by_status.get(status, 0) + 1
+        fetch_status = record.get("fetch_status")
+        if fetch_status:
+            by_fetch[str(fetch_status)] = by_fetch.get(str(fetch_status), 0) + 1
+        items.append(
+            {
+                "capture_id": record.get("capture_id") or path.stem,
+                "status": status,
+                "fetch_status": fetch_status,
+                "text": compact_line(str((record.get("payload") or {}).get("text") or ""), 80),
+            }
+        )
+    return {
+        "date": target,
+        "total": len(items),
+        "by_status": by_status,
+        "by_fetch": by_fetch,
+        "items": items,
+    }
+
+
 def help_response() -> Dict[str, Any]:
     return {
-        "message": "Commands: /ask <question>, /search <query>, /context <task>, /save <url or text>, /status <capture_id>, /report [date], /write <topic>, /help"
+        "message": "Commands: /ask <question>, /search <query>, /context <task>, /save <url or text>, /status <capture_id>, /retry <capture_id>, /report [today|YYYY-MM-DD], /write <topic>, /help"
     }
 
 
@@ -496,10 +580,37 @@ def handle_command(command: Dict[str, Any]) -> Dict[str, Any]:
             audit(command, "rate_limited")
             return {"ok": False, "status": "rate_limited", "reply": denial}
 
-    route = route_for(command_name)
+    try:
+        route = route_for(command_name)
+    except ValueError as exc:
+        audit(command, "error")
+        return {"ok": False, "status": "error", "reply": str(exc)}
     text = command.get("payload", {}).get("text", "")
     project = user.get("default_project") or "personal-knowledge"
 
+    try:
+        result = dispatch_command(command, command_name, text, project, user)
+    except ValueError as exc:
+        # Bad user input (e.g. malformed date) becomes a polite reply, not a
+        # crash — critical for the resident poll loop where an uncaught error
+        # would block offset advancement and re-poll the same message forever.
+        audit(command, "error")
+        return {"ok": False, "status": "error", "reply": str(exc)}
+
+    capture_id = result.get("capture_id") if isinstance(result, dict) else None
+    audit(command, "ok", capture_id=capture_id)
+    return {
+        "ok": True,
+        "status": "ok",
+        "platform": command.get("platform"),
+        "command": command_name,
+        "route": route.get("action"),
+        "trusted_user": user.get("name"),
+        "result": result,
+    }
+
+
+def dispatch_command(command: Dict[str, Any], command_name: str, text: str, project: str, user: Dict[str, Any]) -> Dict[str, Any]:
     if command_name == "help":
         result = help_response()
     elif command_name == "ask":
@@ -521,24 +632,15 @@ def handle_command(command: Dict[str, Any]) -> Dict[str, Any]:
                     result[key] = processed[key]
     elif command_name == "status":
         result = capture_status(text)
+    elif command_name == "retry":
+        result = retry_capture(text, command["platform"])
     elif command_name == "report":
-        result = {"status": "queued", "message": "Report generation is reserved for Phase 2.5.", "project": project}
+        result = report_summary(text)
     elif command_name == "write":
         result = {"status": "queued", "message": "Writing workflow is reserved for Phase 2.5.", "project": project, "topic": text}
     else:
         result = {"status": "unknown", "message": f"Unknown command: {command_name}"}
-
-    capture_id = result.get("capture_id") if isinstance(result, dict) else None
-    audit(command, "ok", capture_id=capture_id)
-    return {
-        "ok": True,
-        "status": "ok",
-        "platform": command.get("platform"),
-        "command": command_name,
-        "route": route.get("action"),
-        "trusted_user": user.get("name"),
-        "result": result,
-    }
+    return result
 
 
 def compact_line(value: str, limit: int = 180) -> str:
@@ -637,7 +739,7 @@ def format_phone_reply(result: Dict[str, Any]) -> str:
         text = "\n".join(lines) if items else "No matching memory found."
     elif command == "context":
         text = compact_context(payload)
-    elif command == "save":
+    elif command in {"save", "retry"}:
         text = payload.get("message") or f"Saved: {payload.get('capture_id')}"
         if payload.get("status") == "processed":
             if payload.get("fetch_status") in {"blocked", "failed"}:
@@ -680,7 +782,23 @@ def format_phone_reply(result: Dict[str, Any]) -> str:
             text += f"\nReason: {warning}"
         if payload.get("error"):
             text += f"\nError: {payload.get('error')}"
-    elif command in {"report", "write"}:
+    elif command == "report":
+        if payload.get("date"):
+            status_parts = [f"{key} {value}" for key, value in sorted((payload.get("by_status") or {}).items())]
+            fetch_parts = [f"{key} {value}" for key, value in sorted((payload.get("by_fetch") or {}).items())]
+            summary = f"Captures {payload.get('date')}: {payload.get('total', 0)} total"
+            if status_parts:
+                summary += " (" + ", ".join(status_parts) + ")"
+            if fetch_parts:
+                summary += "\nFetch: " + ", ".join(fetch_parts)
+            lines = [summary]
+            for item in (payload.get("items") or [])[:10]:
+                fetch_note = f" [{item.get('fetch_status')}]" if item.get("fetch_status") else ""
+                lines.append(f"- {item.get('capture_id')}{fetch_note}: {item.get('text')}")
+            text = "\n".join(lines)
+        else:
+            text = payload.get("message") or "Queued."
+    elif command == "write":
         text = payload.get("message") or "Queued."
     else:
         text = payload.get("message") or result.get("reply") or "OK"
@@ -729,9 +847,18 @@ def telegram_poll_once(offset: Optional[int], timeout: int, limit: int, send_rep
     next_offset = offset
     for update in updates:
         command = normalize_telegram(update)
-        result = handle_command(command)
-        if send_replies and result.get("ok"):
-            telegram_send_message(bot_credential, command.get("chat_id", ""), format_phone_reply(result))
+        try:
+            result = handle_command(command)
+        except Exception as exc:
+            # A poison message must never block offset advancement.
+            sys.stderr.write(f"[telegram-poll] {now_iso()} handle_command failed: {exc}\n")
+            result = {"ok": False, "status": "error", "reply": "Command failed; see gateway log."}
+        # Reply to trusted users even on errors; stay silent to strangers.
+        if send_replies and (result.get("ok") or result.get("status") in {"error", "rate_limited", "forbidden"}):
+            try:
+                telegram_send_message(bot_credential, command.get("chat_id", ""), format_phone_reply(result))
+            except Exception as exc:
+                sys.stderr.write(f"[telegram-poll] {now_iso()} reply failed: {exc}\n")
         results.append(result)
         update_id = update.get("update_id")
         if isinstance(update_id, int):
@@ -745,13 +872,26 @@ def telegram_poll_loop(args: argparse.Namespace) -> Dict[str, Any]:
         offset = read_offset(TELEGRAM_OFFSET_STATE)
     try:
         while True:
-            result = telegram_poll_once(offset, args.timeout, args.limit, not args.no_reply)
+            try:
+                result = telegram_poll_once(offset, args.timeout, args.limit, not args.no_reply)
+            except RuntimeError:
+                # Secret backend errors are fail-closed and not retryable here
+                # (Keychain locked/missing); exit and let launchd throttle-restart.
+                raise
+            except Exception as exc:
+                # Network hiccups must not kill a resident gateway.
+                if not args.loop:
+                    raise
+                sys.stderr.write(f"[telegram-poll] {now_iso()} transient error: {exc}\n")
+                time.sleep(max(args.interval, 5.0))
+                continue
             if result.get("next_offset") is not None:
                 offset = int(result["next_offset"])
                 write_offset(TELEGRAM_OFFSET_STATE, offset)
             if not args.loop:
                 return result
-            json_out(result)
+            if result.get("status") != "no_updates":
+                json_out(result)
             time.sleep(args.interval)
     except KeyboardInterrupt:
         return {"ok": True, "status": "stopped", "next_offset": offset}
@@ -796,6 +936,105 @@ def serve_webhook(host: str, port: int) -> None:
     server.serve_forever()
 
 
+def get_feishu_secret(name: str) -> str:
+    """Read a Feishu credential from Keychain via secrets/refs.yaml, fail-closed."""
+    try:
+        return _sb.get_secret(name)
+    except _sb.SecretBackendError as exc:
+        raise RuntimeError(
+            f"{exc.code}: {name} unavailable. Set it with "
+            f"`agent-memory-cli secrets set {name}`."
+        ) from exc
+
+
+def feishu_ws_loop(args: argparse.Namespace) -> None:
+    """Resident Feishu entry over the open-platform WebSocket long connection.
+
+    No public HTTPS callback needed (design §9.4 chose webhook before the
+    long-connection mode existed). Events are normalized through the same
+    normalize_feishu -> handle_command path as feishu-event, so trusted-users,
+    permissions, and rate limits all apply unchanged.
+    """
+    try:
+        import lark_oapi as lark
+    except ImportError as exc:
+        raise RuntimeError(
+            "lark-oapi is required for feishu-ws. Install with "
+            "`python3 -m pip install --user lark-oapi` (or add it to your venv)."
+        ) from exc
+
+    app_id = get_feishu_secret("feishu_app_id")
+    app_secret = get_feishu_secret("feishu_app_secret")
+    api_client = lark.Client.builder().app_id(app_id).app_secret(app_secret).build()
+
+    def send_feishu_reply(message_id: str, text: str) -> None:
+        from lark_oapi.api.im.v1 import (
+            ReplyMessageRequest,
+            ReplyMessageRequestBody,
+        )
+
+        request = (
+            ReplyMessageRequest.builder()
+            .message_id(message_id)
+            .request_body(
+                ReplyMessageRequestBody.builder()
+                .content(json.dumps({"text": text}, ensure_ascii=False))
+                .msg_type("text")
+                .build()
+            )
+            .build()
+        )
+        response = api_client.im.v1.message.reply(request)
+        if not response.success():
+            sys.stderr.write(
+                f"[feishu-ws] {now_iso()} reply failed: {response.code} {response.msg}\n"
+            )
+
+    def on_message(data: Any) -> None:
+        try:
+            message = data.event.message
+            sender = data.event.sender
+            raw_event = {
+                "event": {
+                    "message_id": message.message_id,
+                    "sender": {"sender_id": {"open_id": sender.sender_id.open_id}},
+                    "message": {
+                        "chat_type": message.chat_type,
+                        "content": message.content,
+                    },
+                }
+            }
+            command = normalize_feishu(raw_event)
+            try:
+                result = handle_command(command)
+            except Exception as exc:  # poison message must not kill the socket
+                sys.stderr.write(f"[feishu-ws] {now_iso()} handle_command failed: {exc}\n")
+                result = {"ok": False, "status": "error", "reply": "Command failed; see gateway log."}
+            if args.no_reply:
+                return
+            if result.get("status") == "ignored":
+                return
+            # Reply to trusted users even on errors; stay silent to strangers.
+            if result.get("ok") or result.get("status") in {"error", "rate_limited", "forbidden"}:
+                send_feishu_reply(message.message_id, format_phone_reply(result))
+        except Exception as exc:
+            sys.stderr.write(f"[feishu-ws] {now_iso()} event dropped: {exc}\n")
+
+    handler = (
+        lark.EventDispatcherHandler.builder("", "")
+        .register_p2_im_message_receive_v1(on_message)
+        .build()
+    )
+    ws_client = lark.ws.Client(
+        app_id,
+        app_secret,
+        event_handler=handler,
+        log_level=lark.LogLevel.INFO,
+    )
+    print("agent-memory-message-gateway feishu-ws connecting…", file=sys.stderr)
+    ws_client.start()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Personal Agent Memory message gateway")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -826,6 +1065,9 @@ def main() -> int:
     webhook.add_argument("--host", default="127.0.0.1")
     webhook.add_argument("--port", type=int, default=8787)
 
+    feishu_ws = subparsers.add_parser("feishu-ws", help="Resident Feishu WebSocket long connection (credentials from Keychain)")
+    feishu_ws.add_argument("--no-reply", action="store_true", help="Do not send replies back to Feishu")
+
     args = parser.parse_args()
     if args.command == "local":
         result = handle_command(normalize_local(args))
@@ -837,6 +1079,9 @@ def main() -> int:
         result = telegram_poll_loop(args)
     elif args.command == "serve-webhook":
         serve_webhook(args.host, args.port)
+        return 0
+    elif args.command == "feishu-ws":
+        feishu_ws_loop(args)
         return 0
     else:
         raise ValueError(args.command)

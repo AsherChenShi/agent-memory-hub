@@ -1,7 +1,18 @@
 # Roadmap
 
 Honest status. v0.1 is a working MVP of the recall + governed-write loop. The
-items below are **designed but not built** — pull requests welcome.
+remaining items below are **designed but not built** — pull requests welcome.
+
+## Built: evidence and Dreaming upgrade
+
+- Fourteen MCP tools including project evidence search/read, navigation, and
+  native task next/read/submit.
+- Explicit immutable session evidence with source IDs, hashes and privacy filters.
+- Incremental Dreaming, reviewed correction/retraction/merge, and recovery.
+- Default native Codex task inference; optional API/local transports.
+- Managed startup sections, independent public-data checks and regression tests.
+- Scheduling is opt-in; raw histories are not automatically harvested. Generated
+  plans remain drafts until user review and CLI approval.
 
 ## Built (v0.1)
 - Markdown/Git canonical store + SQLite FTS5 index (rebuildable).

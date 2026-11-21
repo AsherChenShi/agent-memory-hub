@@ -2,7 +2,7 @@
 
 Deep command reference for the Memory Hub. For the high-level map see
 [`/AGENTS.md`](../AGENTS.md); for phase status see the implementation plan under
-`~/Documents/your-knowledge-base/02-architecture-review/`.
+`docs/`.
 
 ## Index & query (read-only Memory Hub)
 
@@ -14,9 +14,9 @@ Deep command reference for the Memory Hub. For the high-level map see
 ```bash
 bin/agent-memory-mcp index
 bin/agent-memory-mcp search "SQLite FTS5" --agent codex
-bin/agent-memory-mcp get project_ai_security_rules --agent codex
-bin/agent-memory-mcp context-pack --task "Update AI Security architecture docs" \
-  --cwd "/Users/USERNAME/Documents/your-knowledge-base" --agent codex
+bin/agent-memory-mcp get project_example_rules --agent codex
+bin/agent-memory-mcp context-pack --task "Update Example Project architecture docs" \
+  --cwd "/work/example-project" --agent codex
 bin/agent-memory-mcp answer "SQLite FTS5" --agent codex
 ```
 
@@ -29,7 +29,9 @@ highest); the type is inferred from the task when omitted.
 `agent-memory-message-gateway` normalizes local, Telegram, and Feishu messages
 into one command model. Query commands (`/ask`, `/search`, `/context`) hit the
 read-only Hub; `/save` writes a pending capture into `captures/inbox/`;
-`/status` reports queued captures; `/report` and `/write` queue placeholders.
+`/status` reports queued captures; `/retry <capture_id>` re-queues a
+blocked/failed capture and processes it again; `/report [today|YYYY-MM-DD]`
+returns a deterministic daily capture summary; `/write` queues a placeholder.
 Access is limited by `gateway/trusted-users.yaml`; routing is documented in
 `gateway/command-routes.yaml`; per-user/command/day caps come from
 `gateway/rate-limits.yaml`. Redacted audit only is written to
@@ -41,8 +43,12 @@ bin/agent-memory-message-gateway local --sender-id local_test --text "/save http
 bin/agent-memory-message-gateway telegram-update --json /path/to/telegram-update.json
 bin/agent-memory-message-gateway telegram-poll --loop
 bin/agent-memory-message-gateway feishu-event --json /path/to/feishu-event.json
+bin/agent-memory-message-gateway feishu-ws
 bin/agent-memory-message-gateway serve-webhook --host 127.0.0.1 --port 8787
 ```
+
+Resident service install (launchd) and the Feishu long-connection setup are in
+[`phone-gateway.md`](phone-gateway.md).
 
 Connection setup (Telegram / Feishu) is in [`phone-gateway.md`](phone-gateway.md).
 
@@ -62,9 +68,9 @@ automatically. Fetching blocks local/private network targets by default; use
 just the URL and note.
 
 ```bash
-bin/agent-memory-mcp capture-link "https://example.com/article" --note "Read later" --project ai-security
-bin/agent-memory-mcp capture-link "https://example.com/article" --note "Read later" --project ai-security --no-fetch
-bin/agent-memory-mcp capture-text "A useful note to review later" --project ai-security
+bin/agent-memory-mcp capture-link "https://example.com/article" --note "Read later" --project example-project
+bin/agent-memory-mcp capture-link "https://example.com/article" --note "Read later" --project example-project --no-fetch
+bin/agent-memory-mcp capture-text "A useful note to review later" --project example-project
 bin/agent-memory-mcp process-captures --limit 20
 bin/agent-memory-mcp process-captures --capture-id cap_YYYYMMDDTHHMMSS_xxxxxxxx
 ```
@@ -95,9 +101,14 @@ it never blocks or changes the write. Use `--no-similar` to skip it.
 
 ```bash
 agent-memory-cli proposals list                  # each item carries similar[]
-agent-memory-cli proposals approve <id>           # result echoes similar[]
+agent-memory-cli proposals approve <id>           # human approve; stamps approved_by=user
+agent-memory-cli proposals approve <id> --by codex:auto   # agent self-approve (Constrained Auto-Approve)
 agent-memory-cli proposals reject <id> --reason "duplicate of wiki/..."
 ```
+
+`--by` records the approver identity in `approved_by` (default `user`). An agent
+that auto-approves under **Constrained Auto-Approve** (see `AGENTS.md`) MUST pass
+`<agent>:auto` so the audit trail does not falsely read as a human approval.
 
 ## Hygiene (staleness)
 

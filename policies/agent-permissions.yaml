@@ -11,7 +11,7 @@ agents:
     write_mode: proposal_only
     export_targets:
       - user_agents_md
-    cloud_processing: false
+    cloud_processing: true
   claude_code:
     allowed_scopes:
       - global

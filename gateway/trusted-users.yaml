@@ -4,37 +4,40 @@ users:
   - platform: local
     sender_id: local_test
     name: local-test
-    default_project: ai-security
+    default_project: example-project
     permissions:
       - ask
       - search
       - context
       - save
       - status
+      - retry
       - report
       - write
   - platform: telegram
     sender_id: telegram_test_user
     name: telegram-test
-    default_project: ai-security
+    default_project: example-project
     permissions:
       - ask
       - search
       - context
       - save
       - status
+      - retry
       - report
       - write
   - platform: feishu
     sender_id: feishu_test_user
     name: feishu-test
-    default_project: ai-security
+    default_project: example-project
     permissions:
       - ask
       - search
       - context
       - save
       - status
+      - retry
       - report
       - write
 

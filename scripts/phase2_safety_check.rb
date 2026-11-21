@@ -81,7 +81,7 @@ end
 check("context_pack debug_production weights pitfalls highest") do
   out, _err, _status = run_soft("python3", MCP, "context-pack",
                                 "--task", "fix production auth bug incident",
-                                "--project", "ai-security")
+                                "--project", "example-project")
   data = JSON.parse(out)
   assert(data["task_type"] == "debug_production", "task_type=#{data['task_type']}")
   pitfalls = data.dig("budget", "known_pitfalls").to_i
@@ -91,7 +91,7 @@ end
 check("context_pack write_doc weights project context highest") do
   out, _err, _status = run_soft("python3", MCP, "context-pack",
                                 "--task", "update the readme documentation guide",
-                                "--project", "ai-security")
+                                "--project", "example-project")
   data = JSON.parse(out)
   assert(data["task_type"] == "write_doc", "task_type=#{data['task_type']}")
   pc = data.dig("budget", "project_context").to_i
@@ -101,7 +101,7 @@ end
 check("context_pack falls back to unknown for unmatched task") do
   out, _err, _status = run_soft("python3", MCP, "context-pack",
                                 "--task", "qqzz nonsense xyzzy",
-                                "--project", "ai-security")
+                                "--project", "example-project")
   data = JSON.parse(out)
   assert(data["task_type"] == "unknown", "expected unknown, got #{data['task_type']}")
 end

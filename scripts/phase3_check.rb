@@ -48,7 +48,7 @@ check("propose-write creates a proposed memory with session provenance") do
                  "--title", "#{marker} prefer ripgrep",
                  "--type", "pitfall",
                  "--body", "Prefer ripgrep over find for vault scans. #{marker}",
-                 "--project", "ai-security",
+                 "--project", "example-project",
                  "--task", "phase3 self-test",
                  "--agent", "codex")
   probe_id = res.fetch("proposal_id")
@@ -67,12 +67,12 @@ check("propose-write refuses a real secret value in the body") do
                                 "--title", "#{marker} leak",
                                 "--type", "decision",
                                 "--body", "key is #{fake_key} do not commit",
-                                "--project", "ai-security")
+                                "--project", "example-project")
   assert(!status.success?, "a secret-bearing proposal must be refused")
 end
 
 check("proposals list shows the pending proposal with a dedup hint") do
-  res = run_json("python3", CLI, "proposals", "list", "--project", "ai-security")
+  res = run_json("python3", CLI, "proposals", "list", "--project", "example-project")
   probe = res.fetch("proposals").find { |p| p["id"] == probe_id }
   assert(probe, "list should include #{probe_id}")
   assert(probe["similar"].is_a?(Array), "each proposal should carry a similar[] dedup hint")
@@ -81,7 +81,7 @@ end
 check("proposed memory stays OUT of the active context pack") do
   pack = run_json("python3", MCP, "context-pack",
                   "--task", "known pitfalls when searching the vault",
-                  "--project", "ai-security")
+                  "--project", "example-project")
   assert(!pack.fetch("content").include?(probe_id),
          "proposed memory must not appear in the context pack until approved")
 end
@@ -96,7 +96,7 @@ check("approve promotes the proposal to the wiki and makes it searchable") do
   assert(!File.file?(File.join(ROOT, "inbox", "proposals", "#{probe_id}.md")),
          "proposal should be removed from inbox/proposals")
   search = run_json("python3", MCP, "search", marker, "--agent", "codex",
-                    "--project", "ai-security", "--limit", "5")
+                    "--project", "example-project", "--limit", "5")
   assert(search.fetch("items").any? { |i| i["id"] == probe_id },
          "approved memory should be searchable")
 end
@@ -106,7 +106,7 @@ check("approve refuses targets outside wiki") do
                  "--title", "#{marker} unsafe target",
                  "--type", "decision",
                  "--body", "target validation note #{marker}",
-                 "--project", "ai-security")
+                 "--project", "example-project")
   unsafe_id = res.fetch("proposal_id")
   CLEANUP << File.join(ROOT, res.fetch("path"))
   _out, _err, status = run_soft("python3", CLI, "proposals", "approve",
@@ -121,7 +121,7 @@ check("reject moves a proposal to inbox/rejected with a reason") do
                  "--title", "#{marker} reject me",
                  "--type", "decision",
                  "--body", "a low-value note #{marker}",
-                 "--project", "ai-security")
+                 "--project", "example-project")
   rid = res.fetch("proposal_id")
   CLEANUP << File.join(ROOT, res.fetch("path"))
   rej = run_json("python3", CLI, "proposals", "reject", rid, "--reason", "not durable")

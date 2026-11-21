@@ -18,6 +18,7 @@ defaults:
     context_per_day: 2000     # context_pack is cheap/read-only; allow heavy dev use
     save_per_day: 200
     status_per_day: 1000
+    retry_per_day: 50
     report_per_day: 5
     write_per_day: 20
   per_chat:
@@ -67,6 +68,9 @@ users:
       ask_per_day: 10000       # local CLI shouldn't be throttled during dev
       save_per_day: 10000
       write_per_day: 10000
+      status_per_day: 10000
+      retry_per_day: 10000
+      report_per_day: 10000
     per_chat:
       burst_per_minute: 600
 

@@ -25,9 +25,17 @@ writing/drafts/*
 reports/sessions/*
 !reports/sessions/.gitkeep
 
-# Local app caches
-.obsidian/workspace*.json
-.obsidian/cache/
+# Local app caches — this is a single-user, single-Mac vault (see AGENTS.md),
+# so Obsidian's local UI/plugin state has no cross-machine value; ignore the
+# whole config dir rather than tracking machine-specific noise.
+.obsidian/
+
+# Obsidian's Daily Notes / Canvas / Bases core plugins write scaffolding
+# straight into the vault root, outside the A/B/machinery structure. These
+# are local UI artifacts, not memory content — never auto-commit them.
+/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].md
+/Untitled*.canvas
+/Untitled*.base
 
 # Secret material — defense in depth. The system reads no secrets from
 # files inside the repo (see docs/secret-manager-recipes.md), but block
@@ -52,3 +60,22 @@ secrets/*.age
 # patterns for back-compat during transition.
 reports/insights/*
 !reports/insights/.gitkeep
+
+# Python implementation/test caches.
+__pycache__/
+*.pyc
+reports/upgrade-checks/
+
+# Explicitly imported normalized conversations stay local.
+sources/conversations/**/*.jsonl
+
+# Private Dreaming input snapshots, drafts, and recovery journals.
+reports/dreams/
+inbox/transactions/
+
+# Locks and per-project navigation are derived runtime artifacts.
+indexes/*.lock
+exports/*/*/
+
+# Synthetic real-provider acceptance is a local runtime report.
+reports/native-task-acceptance.json

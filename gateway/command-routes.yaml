@@ -19,9 +19,12 @@ routes:
   status:
     action: capture.status
     write: false
-  report:
-    action: report.queued
+  retry:
+    action: capture.retry
     write: true
+  report:
+    action: report.daily_summary
+    write: false
   write:
     action: writing.queued
     write: true

@@ -87,6 +87,18 @@ ALLOWLIST_SUBSTRINGS = [
     "node_modules", "ANTHROPIC_API_KEY",  # env var name, not a value
 ]
 
+# Public share-link path formats whose slug is inherently high-entropy but is
+# NOT a secret (no access control — it's the article's public permalink).
+# Scoped narrowly to the exact known domain/path prefix so it can't be used to
+# smuggle a real secret past layer 3 on an unrelated line.
+PUBLIC_URL_SLUG_CONTEXTS = [
+    re.compile(r"mp\.weixin\.qq\.com/s/"),
+    # Twitter/X status permalinks: the numeric tweet id is public and long
+    # enough to read as high-entropy, but it's a public identifier, not a
+    # secret.
+    re.compile(r"(?:x|twitter)\.com/[^/\s]+/status/\d+"),
+]
+
 # Files that should never be scanned (binaries, indexes, audit logs).
 SKIP_DIR_NAMES = {".git", "indexes", "logs", "node_modules", "__pycache__", ".venv"}
 SKIP_FILE_SUFFIXES = {".sqlite", ".sqlite-shm", ".sqlite-wal", ".ndjson",
@@ -162,6 +174,8 @@ def scan_text(text: str, source: str = "<text>") -> List[dict]:
             if len(value) < ENTROPY_MIN_LEN:
                 continue
             if is_allowlisted(value):
+                continue
+            if any(ctx.search(line) for ctx in PUBLIC_URL_SLUG_CONTEXTS):
                 continue
             if shannon_entropy(value) < ENTROPY_THRESHOLD:
                 continue

@@ -18,3 +18,4 @@ updated_at: 2026-01-01
 
 - <e.g. run `make test` before every commit>
 - <e.g. never store secrets in the repo>
+- Do not store secrets in memory; use a Keychain reference.

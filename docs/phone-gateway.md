@@ -53,14 +53,83 @@ not require exposing your Mac to the public internet.
    https://example.com/article 这篇之后整理进记忆
    /save https://example.com/article 这篇之后整理进记忆
    /status cap_YYYYMMDDTHHMMSS_xxxxxxxx
+   /retry cap_YYYYMMDDTHHMMSS_xxxxxxxx
+   /report today
    ```
 
    A direct private Telegram message containing a URL is treated as a
-   save-and-process capture.
+   save-and-process capture. `/retry` re-queues a capture whose fetch was
+   blocked or failed (e.g. a WeChat verification page) and processes it again.
+   `/report [today|YYYY-MM-DD]` returns a deterministic summary of that day's
+   captures (counts by status/fetch plus the entries) — no LLM involved.
 
-## Feishu
+## Run as a resident service (launchd)
 
-Feishu can be connected through `serve-webhook`, but it requires a reachable
-HTTPS callback URL and Feishu app event configuration. Keep Feishu app secrets
-in macOS Keychain (or environment variables for local tests); do not commit bot
-tokens, webhook secrets, chat IDs, or real user IDs.
+A gateway that only runs while a terminal is open is not a low-friction entry.
+Optionally customize the example before installing it. Replace every
+`/path/to/agent-memory-hub` with your checkout and configure your Keychain
+references and trusted sender IDs locally. Nothing starts on clone:
+
+```bash
+mkdir -p ~/Library/LaunchAgents
+cp scripts/launchd/com.agent-memory.telegram-gateway.plist.example ~/Library/LaunchAgents/com.agent-memory.telegram-gateway.plist
+# Edit the copied plist paths before running the next command.
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.agent-memory.telegram-gateway.plist
+```
+
+Manage it with:
+
+```bash
+launchctl kickstart -k gui/$(id -u)/com.agent-memory.telegram-gateway   # restart now
+launchctl bootout   gui/$(id -u)/com.agent-memory.telegram-gateway     # stop + unload
+# Configure StandardErrorPath in your local plist if file logging is desired.
+```
+
+Operational notes:
+
+- **Keychain**: the agent runs in your user session, so the login Keychain is
+  normally unlocked. If it is locked, the gateway exits fail-closed
+  (`SECRET_BACKEND_LOCKED`) and launchd retries at most once per 60 s
+  (`ThrottleInterval`) — no hot loop, no silent env fallback.
+- **Network blips** don't kill the loop: transient poll errors are logged to
+  `logs/telegram-gateway.err.log` and retried. A message that fails to process
+  never blocks the Telegram offset (no poison-message loop).
+- **WeChat helper**: the plist puts `~/.local/bin` on `PATH` so
+  `wechat-article-to-markdown` is found for `mp.weixin.qq.com` links.
+- `scripts/doctor.sh` checks that the process is running and the agent is loaded.
+
+## Feishu (WebSocket long connection — no public exposure)
+
+Feishu is connected through the open-platform **long-connection** mode
+(`feishu-ws`), which receives events over an outbound WebSocket — no public
+HTTPS callback, same posture as Telegram polling. (The older `serve-webhook`
+path still exists for webhook-style deployments.)
+
+1. Create a custom app at <https://open.feishu.cn>; enable the bot capability
+   and subscribe to the `im.message.receive_v1` event with **长连接** (long
+   connection) as the delivery mode. Grant `im:message` scopes.
+2. Install the SDK the gateway loads lazily (only needed for `feishu-ws`):
+
+   ```bash
+   python3 -m pip install --user lark-oapi
+   ```
+
+3. Store credentials in Keychain (never in the repo):
+
+   ```bash
+   bin/agent-memory-cli secrets set feishu_app_id
+   bin/agent-memory-cli secrets set feishu_app_secret
+   ```
+
+4. Add your Feishu `open_id` to `gateway/trusted-users.local.yaml`
+   (platform: `feishu`). Untrusted senders are ignored silently.
+5. Start the resident connection:
+
+   ```bash
+   bin/agent-memory-message-gateway feishu-ws
+   ```
+
+Events flow through the same `normalize_feishu → handle_command` path as
+`feishu-event`, so trusted users, per-command permissions, and rate limits
+apply unchanged. To run it under launchd, clone the Telegram plist and swap
+the `ProgramArguments` for `feishu-ws`.

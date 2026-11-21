@@ -72,6 +72,20 @@ ensure
   server&.close
 end
 
+def wait_for_server(port, pid, timeout: 10)
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+  loop do
+    raise "fixture HTTP server exited before becoming ready" if Process.waitpid(pid, Process::WNOHANG)
+    begin
+      Socket.tcp("127.0.0.1", port, connect_timeout: 0.1) { |socket| socket.close }
+      return
+    rescue SystemCallError, IOError
+      raise "fixture HTTP server did not become ready on port #{port}" if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+      sleep 0.05
+    end
+  end
+end
+
 def with_test_web_page
   Dir.mktmpdir("agent-memory-web") do |dir|
     unique = "phase25web#{Time.now.to_i}"
@@ -96,16 +110,13 @@ def with_test_web_page
     port = free_port
     pid = Process.spawn(
       "python3",
-      "-m",
-      "http.server",
+      File.join(ROOT, "tests", "http_fixture.py"),
       port.to_s,
-      "--bind",
-      "127.0.0.1",
-      chdir: dir,
+      dir,
       out: File::NULL,
-      err: File::NULL
+      err: $stderr
     )
-    sleep 0.6
+    wait_for_server(port, pid)
     yield "http://127.0.0.1:#{port}/article.html", unique
   ensure
     if pid
@@ -121,16 +132,13 @@ def with_test_html_page(html_text)
     port = free_port
     pid = Process.spawn(
       "python3",
-      "-m",
-      "http.server",
+      File.join(ROOT, "tests", "http_fixture.py"),
       port.to_s,
-      "--bind",
-      "127.0.0.1",
-      chdir: dir,
+      dir,
       out: File::NULL,
-      err: File::NULL
+      err: $stderr
     )
-    sleep 0.6
+    wait_for_server(port, pid)
     yield "http://127.0.0.1:#{port}/index.html"
   ensure
     if pid
@@ -142,6 +150,23 @@ end
 
 at_exit do
   CLEANUP_PATHS.each { |path| FileUtils.rm_f(path) }
+end
+
+check("fixture readiness waits for slow startup and rejects unavailable servers") do
+  port = free_port
+  pid = Process.spawn("python3", File.join(ROOT, "tests", "http_fixture.py"), port.to_s, ROOT, "--startup-delay", "0.8", out: File::NULL, err: $stderr)
+  wait_for_server(port, pid)
+  begin
+    wait_for_server(free_port, pid, timeout: 0.1)
+    raise "unavailable fixture unexpectedly became ready"
+  rescue RuntimeError => e
+    assert(e.message.include?("did not become ready"), "unavailable fixture must fail with a readiness diagnostic")
+  end
+ensure
+  if pid
+    Process.kill("TERM", pid) rescue nil
+    Process.wait(pid) rescue nil
+  end
 end
 
 check("Phase 1.5 checks still pass") do
@@ -175,7 +200,7 @@ check("capture-text creates proposed source and review node") do
     "--agent",
     "codex",
     "--project",
-    "ai-security",
+    "example-project",
     "--tags",
     "phase25,test"
   )
@@ -188,7 +213,7 @@ check("capture-text creates proposed source and review node") do
   assert(source.include?("status: \"proposed\""), "source should be proposed")
   assert(node.include?("type: \"knowledge_node\""), "node should be a knowledge_node")
 
-  search = run_json(BIN, "search", unique, "--agent", "codex", "--project", "ai-security", "--limit", "5")
+  search = run_json(BIN, "search", unique, "--agent", "codex", "--project", "example-project", "--limit", "5")
   assert(search.fetch("items").any? { |item| item.fetch("id") == result.fetch("source_id") }, "captured source should be searchable")
 end
 
@@ -203,7 +228,7 @@ check("capture-link fetches HTML and cleans markdown") do
       "--agent",
       "codex",
       "--project",
-      "ai-security",
+      "example-project",
       "--tags",
       "phase25,link",
       "--allow-private-fetch"
@@ -224,7 +249,13 @@ end
 
 check("capture-link uses wechat-article-to-markdown helper for WeChat URLs") do
   Dir.mktmpdir("agent-memory-wechat-helper") do |dir|
+    # The real published wechat-article-to-markdown CLI has no -o flag: it
+    # reads only argv[1] (the URL) and always writes under its own package's
+    # output/ directory. This stub mirrors that exact contract (see
+    # resolve_wechat_output_dir in bin/agent-memory-mcp) instead of the old
+    # (incorrect) -o interface.
     fake_cli = File.join(dir, "wechat-article-to-markdown")
+    output_dir = File.join(dir, "output")
     File.write(
       fake_cli,
       <<~PY
@@ -232,7 +263,7 @@ check("capture-link uses wechat-article-to-markdown helper for WeChat URLs") do
         import pathlib
         import sys
         url = sys.argv[1]
-        out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+        out = pathlib.Path(#{output_dir.inspect})
         article_dir = out / "WeChat Helper Article"
         article_dir.mkdir(parents=True)
         (article_dir / "WeChat Helper Article.md").write_text(
@@ -247,8 +278,10 @@ check("capture-link uses wechat-article-to-markdown helper for WeChat URLs") do
       PY
     )
     File.chmod(0o755, fake_cli)
-    previous = ENV["AGENT_MEMORY_WECHAT_ARTICLE_CMD"]
+    previous_cmd = ENV["AGENT_MEMORY_WECHAT_ARTICLE_CMD"]
+    previous_output = ENV["AGENT_MEMORY_WECHAT_OUTPUT_DIR"]
     ENV["AGENT_MEMORY_WECHAT_ARTICLE_CMD"] = fake_cli
+    ENV["AGENT_MEMORY_WECHAT_OUTPUT_DIR"] = output_dir
     url = "https://mp.weixin.qq.com/s/phase25-helper"
     result = run_json(
       BIN,
@@ -257,7 +290,7 @@ check("capture-link uses wechat-article-to-markdown helper for WeChat URLs") do
       "--agent",
       "codex",
       "--project",
-      "ai-security"
+      "example-project"
     )
     cleanup_result_paths(result)
     assert(result.fetch("status") == "processed", "WeChat helper capture should be processed")
@@ -269,8 +302,12 @@ check("capture-link uses wechat-article-to-markdown helper for WeChat URLs") do
     assert(source.include?("This article came from the Camoufox helper."), "source should include helper body")
     assert(source.include?("[Image omitted: diagram]"), "source should not keep temporary local image paths")
     assert(node.include?("This article came from the Camoufox helper."), "node should summarize helper body")
+    # The tool's own output/ dir is unmanaged; a successful fetch should clean
+    # up the article folder it just produced (see fetch_wechat_article_content).
+    assert(!Dir.exist?(File.join(output_dir, "WeChat Helper Article")), "processed WeChat helper output should be cleaned up")
   ensure
-    ENV["AGENT_MEMORY_WECHAT_ARTICLE_CMD"] = previous
+    ENV["AGENT_MEMORY_WECHAT_ARTICLE_CMD"] = previous_cmd
+    ENV["AGENT_MEMORY_WECHAT_OUTPUT_DIR"] = previous_output
   end
 end
 
@@ -298,12 +335,12 @@ check("capture-link marks verification pages as blocked") do
       "--agent",
       "codex",
       "--project",
-      "ai-security",
+      "example-project",
       "--allow-private-fetch"
     )
     cleanup_result_paths(result)
     assert(result.fetch("status") == "processed", "blocked pages should still save URL evidence")
-    assert(result.fetch("fetch_status") == "blocked", "verification page should be marked blocked")
+    assert(result.fetch("fetch_status") == "blocked", "verification page should be marked blocked: #{result['fetch_error']}")
     assert(result.fetch("fetch_error").include?("verification page"), "blocked fetch should explain verification page")
     assert(result.fetch("warnings").any? { |warning| warning.include?("Fetch blocked") }, "warnings should explain blocked fetch")
     source = File.read(File.join(ROOT, result.fetch("source_path")))
@@ -350,7 +387,7 @@ check("capture-link can explicitly skip fetch") do
     "--agent",
     "codex",
     "--project",
-    "ai-security",
+    "example-project",
     "--tags",
     "phase25,link",
     "--no-fetch"
@@ -372,7 +409,7 @@ check("process-captures turns queued phone save into source and node") do
           "capture_id" => capture_id,
           "status" => "queued",
           "capture_type" => "link",
-          "project" => "ai-security",
+          "project" => "example-project",
           "sensitivity" => "local-private",
           "payload" => {"text" => "#{url} queued from phone"}
         }
@@ -388,9 +425,32 @@ check("process-captures turns queued phone save into source and node") do
     assert(updated.fetch("status") == "processed", "capture file should be marked processed")
     assert(updated.fetch("source_id") == processed.fetch("source_id"), "capture should record source_id")
     assert(updated.fetch("node_ids").any?, "capture should record node_ids")
-    assert(processed.fetch("fetch_status") == "fetched", "queued link should be fetched")
+    assert(processed.fetch("fetch_status") == "fetched", "queued link should be fetched: #{processed['fetch_error']}")
     source = File.read(File.join(ROOT, processed.fetch("source_path")))
     assert(source.include?(unique), "processed queued link should contain fetched content")
+  end
+end
+
+check("/retry re-queues a saved capture and fetches it") do
+  with_test_web_page do |url, unique|
+    previous = ENV["AGENT_MEMORY_ALLOW_PRIVATE_FETCH"]
+    ENV["AGENT_MEMORY_ALLOW_PRIVATE_FETCH"] = "1"
+    saved = run_json(GATEWAY, "local", "--sender-id", "local_test", "--text", "/save #{url} retry test")
+    capture_id = saved.dig("result", "capture_id")
+    assert(capture_id, "/save missing capture_id")
+    CLEANUP_PATHS << saved.dig("result", "path")
+
+    retried = run_json(GATEWAY, "local", "--sender-id", "local_test", "--text", "/retry #{capture_id}")
+    processed = retried.fetch("result")
+    cleanup_result_paths(processed)
+    assert(retried.fetch("route") == "capture.retry", "/retry wrong route")
+    assert(processed.fetch("status") == "processed", "/retry should process the capture")
+    assert(processed.fetch("fetch_status") == "fetched", "/retry should fetch the URL body: #{processed['fetch_error']}")
+    assert(processed.fetch("retry_count") == 1, "first retry should record retry_count 1")
+    source = File.read(File.join(ROOT, processed.fetch("source_path")))
+    assert(source.include?(unique), "retried capture should contain fetched content")
+  ensure
+    ENV["AGENT_MEMORY_ALLOW_PRIVATE_FETCH"] = previous
   end
 end
 
@@ -404,7 +464,7 @@ check("private plain URL auto-saves and processes through gateway") do
     CLEANUP_PATHS << processed.fetch("path")
     assert(result.fetch("command") == "save", "plain private URL should route to save")
     assert(processed.fetch("status") == "processed", "plain private URL should be processed")
-    assert(processed.fetch("fetch_status") == "fetched", "plain private URL should fetch HTML")
+    assert(processed.fetch("fetch_status") == "fetched", "plain private URL should fetch HTML: #{processed['fetch_error']}")
     source = File.read(File.join(ROOT, processed.fetch("source_path")))
     assert(source.include?(unique), "gateway auto-save should contain fetched content")
   ensure

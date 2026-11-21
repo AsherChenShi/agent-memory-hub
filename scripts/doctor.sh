@@ -39,6 +39,24 @@ echo "Pre-commit secret-scan hook"
 if [ -f "$ROOT/.git/hooks/pre-commit" ]; then pass "installed"; else warning "not installed — run: scripts/install-hooks.sh"; fi
 
 echo
+echo "Message gateway (Telegram resident service)"
+if pgrep -f "agent-memory-message-gateway telegram-poll" >/dev/null 2>&1; then
+  pass "gateway process running"
+else
+  warning "gateway not running — optional setup: docs/phone-gateway.md (customize the example paths first)"
+fi
+if launchctl print "gui/$(id -u)/com.agent-memory.telegram-gateway" >/dev/null 2>&1; then
+  pass "launchd agent loaded (com.agent-memory.telegram-gateway)"
+else
+  warning "launchd agent not loaded (manual runs only survive the terminal session)"
+fi
+if command -v wechat-article-to-markdown >/dev/null 2>&1 || [ -x "$HOME/.local/bin/wechat-article-to-markdown" ]; then
+  pass "wechat-article-to-markdown helper available"
+else
+  warning "wechat-article-to-markdown missing — mp.weixin.qq.com captures fall back to plain HTTP (usually blocked)"
+fi
+
+echo
 echo "Register the MCP server with your agent (stdio: newline-delimited JSON)"
 echo
 echo "  Codex — ~/.codex/config.toml:"

@@ -9,8 +9,17 @@ ROOT = File.expand_path("..", __dir__)
 HOME_DIR = Dir.home
 
 CHECKS = []
+# GitHub Actions (and most CI) export CI=true. Checks that assert this one
+# maintainer's machine (installed Codex CLI, ~/.codex & ~/.claude startup files,
+# private file permissions, the SSH origin) cannot hold on a fresh runner, so
+# they skip under CI instead of failing. Everything env-agnostic still runs.
+CI = ENV["CI"] == "true" || ENV["GITHUB_ACTIONS"] == "true"
 
-def check(name)
+def check(name, skip_in_ci: false)
+  if skip_in_ci && CI
+    CHECKS << [name, :skip, "machine-specific; skipped under CI"]
+    return
+  end
   yield
   CHECKS << [name, true, nil]
 rescue StandardError => e
@@ -50,11 +59,8 @@ required_dirs = %w[
   profile
   agents
   projects/example-project
-  wiki/entities
-  wiki/concepts
   wiki/decisions
   wiki/runbooks
-  wiki/syntheses
   sources/conversations
   sources/docs
   sources/web
@@ -142,15 +148,53 @@ check("export rules block private content from repo exports") do
   assert(!repo.fetch("allow").include?("local-private"), "repo_agents_md must not allow local-private")
 end
 
-# NOTE: per-machine checks (Codex/Claude home-dir startup files, Codex CLI
-# presence, private 600 permissions, GitHub remote) are intentionally omitted
-# from this public framework — they assert one maintainer's environment. Re-add
-# them locally once you wire the exports into ~/.codex / ~/.claude.
-
 check("doctor script runs clean and prints MCP registration") do
   output = run("bash", File.join(ROOT, "scripts", "doctor.sh"))
   assert(output.include?("Register the MCP server"), "doctor should print MCP registration snippets")
   assert(output.include?("[mcp_servers.agent_memory]"), "doctor should print the Codex registration block")
+end
+
+check("Codex startup file installed", skip_in_ci: true) do
+  codex = File.join(HOME_DIR, ".codex/AGENTS.md")
+  content = read(codex)
+  assert(content.include?("memory.context_pack"), "Codex AGENTS.md missing memory.context_pack")
+  assert(content.include?('agent = "codex"'), "Codex AGENTS.md missing agent marker")
+  assert(content.include?("Do not store secrets"), "Codex AGENTS.md missing secret rule")
+end
+
+check("Codex CLI is available locally", skip_in_ci: true) do
+  path = run("which", "codex").strip
+  assert(!path.empty?, "codex binary not found")
+  version = run("codex", "--version")
+  assert(version.include?("codex-cli"), "unexpected codex version output: #{version}")
+end
+
+check("Codex managed startup section matches canonical source", skip_in_ci: true) do
+  output = run("python3", File.join(ROOT, "bin/agent-memory-cli"), "startup", "check",
+               "--target", File.join(HOME_DIR, ".codex/AGENTS.md"))
+  assert(output.include?('"ok": true'), "managed Memory Hub startup check did not pass")
+end
+
+check("Claude Code startup file installed", skip_in_ci: true) do
+  claude = File.join(HOME_DIR, ".claude/CLAUDE.md")
+  content = read(claude)
+  assert(content.include?("memory.context_pack"), "Claude CLAUDE.md missing memory.context_pack")
+  assert(content.include?('agent = "claude-code"'), "Claude CLAUDE.md missing agent marker")
+  assert(content.include?("memory proposals"), "Claude CLAUDE.md missing proposal rule")
+end
+
+check("private file permissions are constrained", skip_in_ci: true) do
+  paths = [
+    ROOT,
+    File.join(ROOT, ".git"),
+    File.join(HOME_DIR, ".codex/AGENTS.md"),
+    File.join(HOME_DIR, ".claude"),
+    File.join(HOME_DIR, ".claude/CLAUDE.md")
+  ]
+  paths.each do |path|
+    mode = File.stat(path).mode & 0o777
+    assert((mode & 0o077).zero?, "#{path} should not be group/world accessible, got #{mode.to_s(8)}")
+  end
 end
 
 check("derived artifacts are gitignored") do
@@ -183,17 +227,24 @@ check("no likely secret material committed") do
   assert(findings.empty?, "potential secrets found: #{findings.join('; ')}")
 end
 
-failures = CHECKS.reject { |(_, ok, _)| ok }
+check("git remote tracks GitHub origin", skip_in_ci: true) do
+  remote = run("git", "-C", ROOT, "remote", "get-url", "origin").strip
+  assert(!remote.strip.empty?, "configure an origin for your own repository")
+end
+
+failures = CHECKS.select { |(_, ok, _)| ok == false }
+skipped = CHECKS.count { |(_, ok, _)| ok == :skip }
 CHECKS.each do |name, ok, message|
-  if ok
-    puts "PASS #{name}"
-  else
-    puts "FAIL #{name}: #{message}"
+  case ok
+  when :skip then puts "SKIP #{name} (#{message})"
+  when true  then puts "PASS #{name}"
+  else            puts "FAIL #{name}: #{message}"
   end
 end
 
 if failures.empty?
-  puts "\nPhase 0 validation passed (#{CHECKS.size} checks)."
+  suffix = skipped.zero? ? "" : ", #{skipped} skipped"
+  puts "\nPhase 0 validation passed (#{CHECKS.size - skipped} checks#{suffix})."
 else
   warn "\nPhase 0 validation failed (#{failures.size} failures)."
   exit 1

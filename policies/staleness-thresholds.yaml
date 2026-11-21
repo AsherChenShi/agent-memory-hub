@@ -54,7 +54,7 @@ defaults:
 # are skipped at load time with a warning, not an error.
 scope_overrides:
   - scope: project
-    project: ai-security
+    project: example-project
     threshold_days_by_type:
       project_rule: 60          # security project rules drift faster
       decision: 365             # but accepted decisions are durable

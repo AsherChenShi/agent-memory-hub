@@ -1,0 +1,13 @@
+version: 1
+# The native Codex scheduled task supplies inference using its selected model.
+# No separate Codex CLI process or locally hosted model is required.
+default_backend: codex-task
+remote_allowed_sensitivities: [public, project-public]
+max_input_bytes: 96000
+max_output_bytes: 1000000
+timeout_seconds: 120
+api:
+  endpoint: "https://api.openai.com/v1/responses"
+  allowed_origins: ["https://api.openai.com"]
+  model: ""
+  secret_ref: dreaming_api_key

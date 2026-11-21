@@ -9,6 +9,7 @@ developer/reference docs and is the in-repo home for the directory layout.
 |---|---|---|
 | `index.md` | this index + directory layout | — |
 | `implementation-map.md` | as-built: plan→file map, divergences, change log | verified |
+| `local-memory-upgrade.md` | local Dreaming implementation, CLI and acceptance | implemented |
 | `usage.md` | full command reference (index/query, gateway, capture) | verified |
 | `phone-gateway.md` | Telegram / Feishu connection setup | verified |
 | `security-hardening.md` | secret scanning, fail-closed, staleness, rate limits | verified |
@@ -30,7 +31,8 @@ through the review gate.
   profile/                   user profile, preferences, communication style
   agents/registry.md         the one Agent Registry (descriptive)
   projects/<name>/           per-project rules / decisions / pitfalls / context
-  wiki/                      entities/ concepts/ decisions/ nodes/ runbooks/ syntheses/
+  wiki/                      nodes/ decisions/ pitfalls/ preferences/ runbooks/
+                             (subdirs = TYPE_TARGET_DIR in bin/agent-memory-cli)
 
   ── Zone B · Capture / PKM (raw, large, generative) ────────────────
   captures/inbox/            raw saved links/text queue   (NOTE: != inbox/ below)
