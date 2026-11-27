@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 650" width="1120" height="650" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arrow-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb7185"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1120" height="650" rx="16" fill="url(#bg)" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="36" y="44" fill="#f8fafc" font-size="22" font-weight="700">Agent Memory Hub — Architecture &amp; Trust Boundaries</text>
+  <text x="36" y="68" fill="#94a3b8" font-size="13">Markdown + Git = Source of Truth  ·  MCP = Cross-Agent Interface  ·  SQLite FTS5 = Rebuildable Index  ·  Agents Propose, Humans Approve</text>
+
+  <!-- Row 1: Clients & Channels -->
+  <text x="36" y="102" fill="#64748b" font-size="11" font-weight="700" letter-spacing="1.2">1. MULTI-AGENT CLIENTS &amp; CAPTURE CHANNELS</text>
+
+  <!-- Daily Coding Agents -->
+  <rect x="36" y="114" width="470" height="88" rx="12" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="54" y="138" fill="#38bdf8" font-size="13" font-weight="700">Daily Coding Agents (proposal_only · local-private reference_only)</text>
+  <rect x="54" y="150" width="96" height="36" rx="8" fill="#1e293b" stroke="#334155"/>
+  <text x="102" y="173" fill="#f1f5f9" font-size="12" font-weight="600" text-anchor="middle">Codex</text>
+  <rect x="160" y="150" width="108" height="36" rx="8" fill="#1e293b" stroke="#334155"/>
+  <text x="214" y="173" fill="#f1f5f9" font-size="12" font-weight="600" text-anchor="middle">Claude Code</text>
+  <rect x="278" y="150" width="112" height="36" rx="8" fill="#1e293b" stroke="#38bdf8" stroke-width="1.2"/>
+  <text x="334" y="173" fill="#f1f5f9" font-size="12" font-weight="600" text-anchor="middle">Antigravity</text>
+  <rect x="400" y="150" width="90" height="36" rx="8" fill="#1e293b" stroke="#38bdf8" stroke-width="1.2"/>
+  <text x="445" y="173" fill="#f1f5f9" font-size="12" font-weight="600" text-anchor="middle">Gemini CLI</text>
+
+  <!-- Low-Privilege Chat -->
+  <rect x="524" y="114" width="246" height="88" rx="12" fill="#0f172a" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="542" y="138" fill="#fbbf24" font-size="13" font-weight="700">Public-Only Chat (write_mode: none)</text>
+  <rect x="542" y="150" width="96" height="36" rx="8" fill="#1e293b" stroke="#334155"/>
+  <text x="590" y="173" fill="#fde68a" font-size="12" font-weight="600" text-anchor="middle">ChatGPT</text>
+  <rect x="648" y="150" width="106" height="36" rx="8" fill="#1e293b" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="701" y="173" fill="#fde68a" font-size="12" font-weight="600" text-anchor="middle">Gemini Web</text>
+
+  <!-- IM Capture Gateways -->
+  <rect x="788" y="114" width="296" height="88" rx="12" fill="#0f172a" stroke="#34d399" stroke-width="1.5"/>
+  <text x="806" y="138" fill="#34d399" font-size="13" font-weight="700">Mobile &amp; IM Gateways (Allowlist + Rate Limit)</text>
+  <rect x="806" y="150" width="82" height="36" rx="8" fill="#1e293b" stroke="#334155"/>
+  <text x="847" y="173" fill="#d1fae5" font-size="12" font-weight="600" text-anchor="middle">Telegram</text>
+  <rect x="896" y="150" width="84" height="36" rx="8" fill="#1e293b" stroke="#334155"/>
+  <text x="938" y="173" fill="#d1fae5" font-size="12" font-weight="600" text-anchor="middle">Feishu WS</text>
+  <rect x="988" y="150" width="82" height="36" rx="8" fill="#1e293b" stroke="#34d399" stroke-width="1.2"/>
+  <text x="1029" y="173" fill="#d1fae5" font-size="12" font-weight="600" text-anchor="middle">WeChat</text>
+
+  <!-- Arrows Row 1 -> Row 2 -->
+  <line x1="270" y1="202" x2="270" y2="250" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <line x1="647" y1="202" x2="540" y2="250" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arrow-amber)"/>
+  <line x1="936" y1="202" x2="936" y2="250" stroke="#34d399" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+
+  <!-- Row 2: Governance & Runtime Layer -->
+  <text x="36" y="242" fill="#64748b" font-size="11" font-weight="700" letter-spacing="1.2">2. FAIL-CLOSED GOVERNANCE, MCP RUNTIME &amp; SECRET BACKENDS</text>
+
+  <!-- MCP Server + Policy Engine -->
+  <rect x="36" y="254" width="540" height="126" rx="12" fill="#131c31" stroke="#38bdf8" stroke-width="1.8"/>
+  <text x="54" y="280" fill="#f8fafc" font-size="15" font-weight="700">MCP Server (bin/agent-memory-mcp) + Fail-Closed Policy Engine</text>
+  <text x="54" y="302" fill="#cbd5e1" font-size="12">• 15 MCP Tools (stdio NDJSON + Content-Length): context_pack, search, get, answer,</text>
+  <text x="64" y="320" fill="#cbd5e1" font-size="12">propose_write, capture_*, navigation, episodes_*, dream_next / read / refine / submit</text>
+  <text x="54" y="340" fill="#94a3b8" font-size="12">• 9 task-type budget templates · active-only recall · default sensitivity = confidential</text>
+  <text x="54" y="360" fill="#94a3b8" font-size="12">• No approve MCP tool · write_mode: none refused at runtime · dual secret_scan</text>
+
+  <!-- CLI Gate -->
+  <rect x="594" y="254" width="236" height="126" rx="12" fill="#1f1625" stroke="#fb7185" stroke-width="1.8"/>
+  <text x="612" y="280" fill="#fda4af" font-size="14" font-weight="700">Approval Gate (CLI Only)</text>
+  <text x="612" y="302" fill="#e2e8f0" font-size="12">agent-memory-cli proposals</text>
+  <text x="612" y="320" fill="#cbd5e1" font-size="11.5">• Human approve / reject</text>
+  <text x="612" y="338" fill="#cbd5e1" font-size="11.5">• Constrained Auto-Approve:</text>
+  <text x="622" y="354" fill="#fda4af" font-size="11">4 gates + terminal click prompt</text>
+  <text x="612" y="370" fill="#94a3b8" font-size="11">• vault_lock + rollback journal</text>
+
+  <!-- Cross-Platform SecretBackend -->
+  <rect x="848" y="254" width="236" height="126" rx="12" fill="#0f2321" stroke="#34d399" stroke-width="1.8"/>
+  <text x="866" y="280" fill="#6ee7b7" font-size="14" font-weight="700">SecretBackend (Zero Plaintext)</text>
+  <text x="866" y="302" fill="#cbd5e1" font-size="11.5">• macOS Keychain (security)</text>
+  <text x="866" y="320" fill="#cbd5e1" font-size="11.5">• Linux libsecret (secret-tool)</text>
+  <text x="866" y="338" fill="#cbd5e1" font-size="11.5">• 1Password CLI (op:// refs)</text>
+  <text x="866" y="356" fill="#cbd5e1" font-size="11.5">• isolated-env (explicit CI opt-in)</text>
+  <text x="866" y="372" fill="#94a3b8" font-size="10.5">secrets/refs.yaml holds pointers only</text>
+
+  <!-- Arrows Row 2 -> Row 3 -->
+  <line x1="250" y1="380" x2="250" y2="438" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <line x1="712" y1="380" x2="548" y2="438" stroke="#fb7185" stroke-width="2" marker-end="url(#arrow-rose)"/>
+  <line x1="480" y1="380" x2="680" y2="438" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arrow-amber)"/>
+
+  <!-- Row 3: Zone A & Zone B -->
+  <text x="36" y="428" fill="#64748b" font-size="11" font-weight="700" letter-spacing="1.2">3. TWO ISOLATED STORAGE ZONES (ZONE B NEVER AUTO-PROMOTES INTO ZONE A)</text>
+
+  <!-- Zone A -->
+  <rect x="36" y="442" width="516" height="174" rx="12" fill="#0f1d2e" stroke="#38bdf8" stroke-width="2"/>
+  <rect x="52" y="456" width="84" height="22" rx="6" fill="#0284c7"/>
+  <text x="94" y="471" fill="#ffffff" font-size="11" font-weight="700" text-anchor="middle">ZONE A</text>
+  <text x="148" y="472" fill="#f8fafc" font-size="15" font-weight="700">Canonical Curated Memory (Markdown + Git)</text>
+  <text x="54" y="498" fill="#cbd5e1" font-size="12">• profile/ · agents/registry.md · projects/&lt;name&gt;/</text>
+  <text x="54" y="518" fill="#cbd5e1" font-size="12">• wiki/ (decisions, pitfalls, nodes, preferences, runbooks)</text>
+  <text x="54" y="538" fill="#94a3b8" font-size="12">• Human-readable, git-diffable, revertable, portable</text>
+
+  <!-- Derived Index inside Zone A -->
+  <rect x="54" y="554" width="480" height="46" rx="8" fill="#172554" stroke="#60a5fa" stroke-dasharray="4,3"/>
+  <text x="70" y="574" fill="#93c5fd" font-size="12" font-weight="700">Derived &amp; Rebuildable Layer (Never Source of Truth)</text>
+  <text x="70" y="591" fill="#cbd5e1" font-size="11.5">indexes/memory.sqlite (FTS5)  ·  exports/{codex,claude,antigravity,gemini}/</text>
+
+  <!-- Governance Barrier Arrow -->
+  <rect x="562" y="494" width="60" height="72" rx="8" fill="#2a121d" stroke="#fb7185" stroke-width="1.5"/>
+  <text x="592" y="516" fill="#fda4af" font-size="10" font-weight="700" text-anchor="middle">REVIEW</text>
+  <text x="592" y="531" fill="#fda4af" font-size="10" font-weight="700" text-anchor="middle">GATE</text>
+  <text x="592" y="551" fill="#f8fafc" font-size="16" font-weight="700" text-anchor="middle">←</text>
+
+  <!-- Zone B -->
+  <rect x="632" y="442" width="452" height="174" rx="12" fill="#1b1914" stroke="#f59e0b" stroke-width="2"/>
+  <rect x="648" y="456" width="84" height="22" rx="6" fill="#d97706"/>
+  <text x="690" y="471" fill="#ffffff" font-size="11" font-weight="700" text-anchor="middle">ZONE B</text>
+  <text x="744" y="472" fill="#f8fafc" font-size="15" font-weight="700">Untrusted Capture, Proposals &amp; Drafts</text>
+  <text x="650" y="498" fill="#fde68a" font-size="12">• inbox/proposals/ — status: proposed (excluded from active recall)</text>
+  <text x="650" y="518" fill="#cbd5e1" font-size="12">• captures/inbox/ → sources/{web,conversations}/ (SSRF blocked)</text>
+  <text x="650" y="538" fill="#cbd5e1" font-size="12">• reports/dreams/ — offline Dreaming review drafts only</text>
+  <text x="650" y="558" fill="#cbd5e1" font-size="12">• reports/sessions/ — gitignored local session checkpoints</text>
+  <text x="650" y="588" fill="#fb7185" font-size="11.5" font-weight="600">Invariant: external text &amp; model outputs are untrusted data, never rules.</text>
+</svg>

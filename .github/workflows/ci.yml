@@ -1,10 +1,7 @@
 name: CI
 
-# Validate the recall + governed-write loop on every push and PR.
-# Runs on macOS because the project is macOS-native (Keychain secret backend);
-# GitHub Actions exports CI=true, so phase0/phase1 skip the machine-specific
-# checks (installed Codex CLI, ~/.codex & ~/.claude startup files, file perms,
-# SSH remote) that can't hold on a fresh runner.
+# Validate the recall + governed-write loop, cross-platform SecretBackend,
+# public-distribution boundary, and regression tests on macOS and Linux.
 
 on:
   push:
@@ -20,8 +17,12 @@ concurrency:
 
 jobs:
   validate:
-    name: validate (macOS)
-    runs-on: macos-latest
+    name: validate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
     env:
       LANG: en_US.UTF-8
       LC_ALL: en_US.UTF-8
@@ -29,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Tool versions
-        run: ruby --version && python3 --version
+        run: ruby --version && python3 --version && node --version
 
       - name: Public distribution boundary
         run: python3 scripts/check_public_release.py
@@ -58,5 +59,8 @@ jobs:
       - name: Secret scan (tracked files)
         run: git ls-files -z | xargs -0 python3 scripts/secret_scan.py --quiet
 
-      - name: Memory upgrade regressions
+      - name: Memory upgrade regressions (Python)
         run: python3 -m unittest discover -s tests -v
+
+      - name: WeChat OpenClaw hook tests (Node)
+        run: node --test tests/test_openclaw_wechat.mjs

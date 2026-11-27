@@ -1,5 +1,5 @@
 version: 1
-updated_at: "2026-06-13"
+updated_at: "2026-11-27"
 targets:
   repo_agents_md:
     description: "Project AGENTS.md that may be committed to Git."
@@ -25,6 +25,28 @@ targets:
       - secret
   claude_md:
     description: "User-level or project-level Claude Code context file."
+    allow:
+      - public
+      - project-public
+    redact:
+      - local-private
+    reference_only:
+      - confidential
+    deny:
+      - secret
+  gemini_md:
+    description: "User-level or project-level Gemini CLI context file."
+    allow:
+      - public
+      - project-public
+    redact:
+      - local-private
+    reference_only:
+      - confidential
+    deny:
+      - secret
+  antigravity_rules_md:
+    description: "Antigravity plugin or workspace rules file."
     allow:
       - public
       - project-public

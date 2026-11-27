@@ -44,6 +44,12 @@ class PublicReleaseTests(unittest.TestCase):
             root = Path(directory)
             (root / 'unknown.bin').write_bytes(bytes([255]))
             self.assertEqual(check_paths(root, ['unknown.bin']), [('unknown.bin', 'uninspectable-file')])
+            assets = root / 'docs/assets'
+            assets.mkdir(parents=True)
+            (assets / 'demo.gif').write_bytes(b'GIF89a\x01\x00\x01\x00\x00\x00\x00;')
+            self.assertEqual(check_paths(root, ['docs/assets/demo.gif']), [])
+            (assets / 'fake.gif').write_bytes(bytes([255, 254, 253]))
+            self.assertEqual(check_paths(root, ['docs/assets/fake.gif']), [('docs/assets/fake.gif', 'uninspectable-file')])
 
     def test_template_edits_are_blocked_even_without_known_identifiers(self):
         with tempfile.TemporaryDirectory() as directory:

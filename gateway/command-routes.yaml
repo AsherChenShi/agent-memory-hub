@@ -25,6 +25,9 @@ routes:
   report:
     action: report.daily_summary
     write: false
+  review:
+    action: capture.review
+    write: true
   write:
     action: writing.queued
     write: true

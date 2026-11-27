@@ -1,5 +1,5 @@
 version: 1
-updated_at: "2026-06-13"
+updated_at: "2026-11-27"
 agents:
   codex:
     allowed_scopes:
@@ -23,6 +23,28 @@ agents:
     export_targets:
       - claude_md
     cloud_processing: false
+  antigravity:
+    allowed_scopes:
+      - global
+      - project
+      - repo
+    max_sensitivity: local-private
+    sensitive_access: reference_only
+    write_mode: proposal_only
+    export_targets:
+      - antigravity_rules_md
+    cloud_processing: false
+  gemini_cli:
+    allowed_scopes:
+      - global
+      - project
+      - repo
+    max_sensitivity: local-private
+    sensitive_access: reference_only
+    write_mode: proposal_only
+    export_targets:
+      - gemini_md
+    cloud_processing: false
   hermes:
     allowed_scopes:
       - global
@@ -44,6 +66,14 @@ agents:
       - openclaw_memory_md
     cloud_processing: false
   chatgpt:
+    allowed_scopes:
+      - global
+    max_sensitivity: public
+    sensitive_access: deny
+    write_mode: none
+    export_targets: []
+    cloud_processing: true
+  gemini:
     allowed_scopes:
       - global
     max_sensitivity: public

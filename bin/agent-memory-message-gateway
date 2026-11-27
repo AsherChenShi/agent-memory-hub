@@ -18,6 +18,7 @@ Off by default; never use in normal operation.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import hashlib
 import http.server
@@ -26,11 +27,14 @@ import os
 import re
 import subprocess
 import sys
+from threading import Event, Thread
 import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+import uuid
+from zoneinfo import ZoneInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +43,14 @@ TRUSTED_USERS = ROOT / "gateway" / "trusted-users.yaml"
 
 sys.path.insert(0, str(ROOT / "scripts"))
 import secret_backend as _sb  # noqa: E402
+from memory_captures import canonical_url, capture_lock, capture_records, redact_url_secrets, redact_urls_in_text, write_record
+from memory_capture_summary import is_knowledge_text
+from secret_scan import scan_text
+
+
+CAPTURE_RECEIPT_FIELDS = ("capture_type", "title", "summary", "key_points")
+WECHAT_CAPTURE_HELP = "发文章链接或知识长文即可收藏。也可发 /save 加正文，或发 /review 查看收藏。"
+WECHAT_TEXT_LIMIT = 24_000
 
 
 def get_telegram_token() -> str:
@@ -224,14 +236,15 @@ def run_memory(*args: str) -> Dict[str, Any]:
 
 
 def trusted_user(platform: str, sender_id: str) -> Optional[Dict[str, Any]]:
-    users: List[Dict[str, Any]] = []
+    return next((user for user in trusted_users()
+                 if user.get("platform") == platform and str(user.get("sender_id")) == str(sender_id)), None)
+
+
+def trusted_users():
     for path in (TRUSTED_USERS, TRUSTED_USERS_LOCAL):
-        data = load_yaml(path)
-        users.extend(user for user in data.get("users", []) if isinstance(user, dict))
-    for user in users:
-        if str(user.get("platform")) == platform and str(user.get("sender_id")) == str(sender_id):
-            return user
-    return None
+        for user in load_yaml(path).get("users", []):
+            if isinstance(user, dict):
+                yield user
 
 
 def route_for(command: str) -> Dict[str, Any]:
@@ -265,7 +278,7 @@ def parse_command(text: str, chat_type: str = "private") -> Dict[str, Any]:
         payload_text = stripped
         auto_process = False
 
-    if command in {"ask", "search", "context", "save", "status", "retry", "report", "write"}:
+    if command in {"ask", "search", "context", "save", "status", "retry", "report", "review", "write"}:
         return {"command": command, "payload": {"text": payload_text, "auto_process": auto_process}}
     if command in {"help", "start"}:
         return {"command": "help", "payload": {}}
@@ -295,6 +308,7 @@ def normalize_telegram(update: Dict[str, Any]) -> Dict[str, Any]:
     parsed = parse_command(text, chat_type)
     return {
         "id": f"telegram_{update.get('update_id', int(time.time()))}",
+        "delivery_id": str(update["update_id"]) if "update_id" in update else "",
         "platform": "telegram",
         "sender_id": str(sender.get("id", "")),
         "chat_id": str(chat.get("id", "")),
@@ -304,6 +318,37 @@ def normalize_telegram(update: Dict[str, Any]) -> Dict[str, Any]:
         "command": parsed["command"],
         "payload": parsed["payload"],
     }
+
+
+def feishu_message_text(message_type: str, content: Any) -> str:
+    if isinstance(content, str):
+        try:
+            content = json.loads(content)
+        except json.JSONDecodeError:
+            return content if message_type == "text" else ""
+    if not isinstance(content, dict):
+        return ""
+    if message_type == "text":
+        return str(content.get("text") or "")
+    if message_type != "post":
+        return ""
+    post = next((content[key] for key in ("zh_cn", "en_us", "ja_jp") if key in content), content)
+    if not isinstance(post, dict):
+        return ""
+    lines = [str(post.get("title") or "")]
+    for paragraph in post.get("content") or []:
+        if not isinstance(paragraph, list):
+            continue
+        parts = []
+        for element in paragraph:
+            if not isinstance(element, dict):
+                continue
+            if element.get("tag") == "a":
+                parts.extend((str(element.get("text") or ""), str(element.get("href") or "")))
+            elif element.get("tag") == "text":
+                parts.append(str(element.get("text") or ""))
+        lines.append(" ".join(part for part in parts if part))
+    return "\n".join(line for line in lines if line)
 
 
 def normalize_feishu(event: Dict[str, Any]) -> Dict[str, Any]:
@@ -318,18 +363,22 @@ def normalize_feishu(event: Dict[str, Any]) -> Dict[str, Any]:
         or ""
     )
     message = body.get("message") or {}
-    content = message.get("content") or body.get("content") or ""
-    text = content
-    if isinstance(content, str):
-        try:
-            parsed_content = json.loads(content)
-            text = parsed_content.get("text") or content
-        except json.JSONDecodeError:
-            text = content
+    message_type = message.get("message_type") or "text"
+    text = feishu_message_text(message_type, message.get("content") or body.get("content") or "")
+    message_id = message.get("message_id") or body.get("message_id") or event.get("uuid") or ""
     chat_type = "private" if (message.get("chat_type") or body.get("chat_type")) == "p2p" else "group"
     parsed = parse_command(text, chat_type)
+    if message_type == "post":
+        parsed = {"command": "save" if chat_type == "private" and extract_url(text) else "unsupported",
+                  "payload": {"text": text, "auto_process": True}}
+    elif message_type != "text":
+        parsed = {"command": "unsupported", "payload": {}}
+    if sender.get("sender_type") not in (None, "user"):
+        parsed = {"command": "ignore", "payload": {}}
     return {
-        "id": f"feishu_{body.get('message_id') or event.get('uuid') or int(time.time())}",
+        "id": f"feishu_{message_id or int(time.time())}",
+        "delivery_id": message_id,
+        "message_id": message_id,
         "platform": "feishu",
         "sender_id": str(sender_id),
         "chat_type": chat_type,
@@ -338,6 +387,61 @@ def normalize_feishu(event: Dict[str, Any]) -> Dict[str, Any]:
         "command": parsed["command"],
         "payload": parsed["payload"],
     }
+
+
+def handle_wechat_event(event: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(event, dict):
+        return {"ok": False, "status": "unauthorized"}
+    sender_id = event.get("sender_id")
+    if not isinstance(sender_id, str) or not sender_id:
+        return {"ok": False, "status": "unauthorized"}
+    user = trusted_user("wechat", sender_id)
+    if not user or event.get("direct") is not True:
+        return {"ok": False, "status": "unauthorized"}
+    text = event.get("text")
+    if not isinstance(text, str):
+        return {"ok": False, "status": "error", "reply": WECHAT_CAPTURE_HELP}
+    if len(text) > WECHAT_TEXT_LIMIT:
+        return {"ok": False, "status": "error", "reply": "这条正文超过 24,000 字，请发文章链接。"}
+    parsed = parse_command(text)
+    command_name = parsed["command"]
+    payload = parsed["payload"]
+    body = payload.get("text", "")
+    url = extract_url(body)
+    bare_message = not text.lstrip().startswith("/")
+    explicit_text = command_name == "save" and not url
+    auto_text = (bare_message or command_name == "save") and is_knowledge_text(body)
+    knowledge_text = not (url and body.startswith(url)) and (explicit_text or auto_text)
+    if knowledge_text:
+        if not body:
+            return {"ok": False, "status": "error", "reply": WECHAT_CAPTURE_HELP}
+        if scan_text(redact_urls_in_text(body), source="wechat capture"):
+            return {"ok": False, "status": "error", "reply": "正文可能含有凭据。请移除敏感字段后再收藏。"}
+        parsed["command"] = command_name = "save"
+        payload["knowledge_text"] = True
+        payload["text"] = text if bare_message else body
+    if command_name == "help":
+        return {"ok": True, "status": "ok", "reply": WECHAT_CAPTURE_HELP}
+    if command_name not in {"save", "review", "status", "retry"}:
+        return {"ok": False, "status": "error", "reply": WECHAT_CAPTURE_HELP}
+    if command_name == "save":
+        payload["auto_process"] = True
+    if command_name in {"status", "retry"}:
+        try:
+            capture = capture_status(payload["text"])
+        except ValueError as exc:
+            return {"ok": False, "status": "error", "reply": str(exc)}
+        if capture.get("project") != (user.get("default_project") or "personal-knowledge"):
+            return {"ok": False, "status": "error", "reply": "没有找到这条收藏。"}
+    return handle_command({
+        "platform": "wechat",
+        "sender_id": sender_id,
+        "delivery_id": event.get("message_id") if isinstance(event.get("message_id"), str) else "",
+        "chat_type": "private",
+        "received_at": now_iso(),
+        "raw_text": text,
+        **parsed,
+    })
 
 
 def audit(command: Dict[str, Any], status: str, capture_id: Optional[str] = None) -> None:
@@ -358,12 +462,40 @@ def audit(command: Dict[str, Any], status: str, capture_id: Optional[str] = None
 
 
 def queue_capture(command: Dict[str, Any], user: Dict[str, Any]) -> Dict[str, Any]:
-    text = command.get("payload", {}).get("text") or ""
+    payload = command.get("payload") or {}
+    text = payload.get("text") or ""
     if not text:
         raise ValueError("/save requires text or URL")
-    capture_id = f"cap_{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}_{short_hash(text)}"
-    capture_type = "link" if re.search(r"https?://", text) else "text"
-    CAPTURE_INBOX.mkdir(parents=True, exist_ok=True)
+    knowledge_text = payload.get("knowledge_text") is True
+    if knowledge_text:
+        text = redact_urls_in_text(text)
+    url = None if knowledge_text else extract_url(text)
+    capture_type = "link" if url else "text"
+    project = user.get("default_project") or "personal-knowledge"
+    delivery_id = command.get("delivery_id")
+    event_key = short_hash(f"{command['platform']}:{command.get('sender_id')}:{delivery_id}") if delivery_id else None
+    url_key = short_hash(canonical_url(url)) if url else None
+    text_key = short_hash(" ".join(text.split())) if knowledge_text else None
+    with capture_lock(CAPTURE_INBOX / "queue.json"):
+        for path, existing in capture_records(CAPTURE_INBOX):
+            if existing.get("project") != project:
+                continue
+            existing_key = existing.get("url_key")
+            if url_key and not existing_key and not existing.get("text_key"):
+                old_url = extract_url((existing.get("payload") or {}).get("text") or "")
+                existing_key = short_hash(canonical_url(old_url)) if old_url else None
+            replay = event_key and event_key == existing.get("event_key")
+            if replay or (url_key and url_key == existing_key) or (text_key and text_key == existing.get("text_key")):
+                return {"capture_id": existing.get("capture_id") or path.stem,
+                        "status": "duplicate", "fetch_status": existing.get("fetch_status"),
+                        "capture_status": existing.get("status"),
+                        **{key: existing.get(key) for key in CAPTURE_RECEIPT_FIELDS},
+                        "replayed": bool(replay), "path": str(path)}
+        return save_capture_record(command, user, text, capture_type, project, url_key, event_key, text_key)
+
+
+def save_capture_record(command, user, text, capture_type, project, url_key, event_key, text_key):
+    capture_id = f"cap_{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:16]}"
     path = CAPTURE_INBOX / f"{capture_id}.json"
     record = {
         "capture_id": capture_id,
@@ -373,12 +505,18 @@ def queue_capture(command: Dict[str, Any], user: Dict[str, Any]) -> Dict[str, An
         "sender_hash": short_hash(str(command.get("sender_id") or "")),
         "trusted_user": user.get("name"),
         "received_at": command.get("received_at"),
-        "project": user.get("default_project") or "personal-knowledge",
+        "project": project,
         "sensitivity": "local-private",
         "source_trust": "user-provided",
         "payload": {"text": text},
+        "url_key": url_key,
+        "event_key": event_key,
     }
-    path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    if text_key:
+        record["text_key"] = text_key
+    if command.get("feishu_background"):
+        record["feishu_message_id"] = command["message_id"]
+    write_record(path, record)
     return {
         "capture_id": capture_id,
         "status": "queued",
@@ -411,7 +549,7 @@ def capture_status(capture_id: str) -> Dict[str, Any]:
     return {
         "capture_id": capture_id,
         "status": data.get("status", "queued"),
-        "capture_type": data.get("capture_type"),
+        **{key: data.get(key) for key in CAPTURE_RECEIPT_FIELDS},
         "project": data.get("project"),
         "source_id": data.get("source_id"),
         "node_ids": data.get("node_ids") or [],
@@ -423,7 +561,10 @@ def capture_status(capture_id: str) -> Dict[str, Any]:
 
 
 def normalize_capture_id(value: str) -> str:
-    return (value or "").strip().strip("`'\" \t\r\n.。,，;；:：!！?？")
+    capture_id = (value or "").strip().strip("`'\" \t\r\n.。,，;；:：!！?？")
+    if not re.fullmatch(r"cap_\d{8}T\d{6}_[0-9a-f]+", capture_id):
+        raise ValueError("Invalid capture ID.")
+    return capture_id
 
 
 def retry_capture(text: str, agent: str) -> Dict[str, Any]:
@@ -439,13 +580,16 @@ def retry_capture(text: str, agent: str) -> Dict[str, Any]:
     path = CAPTURE_INBOX / f"{capture_id}.json"
     if not path.exists():
         return {"capture_id": capture_id, "status": "not_found", "message": f"{capture_id}: not_found"}
-    record = json.loads(path.read_text(encoding="utf-8"))
-    for key in ("error", "fetch_status", "fetch_error"):
-        record.pop(key, None)
-    record["status"] = "queued"
-    record["retry_count"] = int(record.get("retry_count") or 0) + 1
-    record["retried_at"] = now_iso()
-    path.write_text(json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+    with capture_lock(path):
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if record.get("status") == "processed" and record.get("fetch_status") not in {"blocked", "failed", "skipped"}:
+            return {**capture_status(capture_id), "message": "Capture is already processed."}
+        for key in ("error", "fetch_status", "fetch_error", "summary", "key_points"):
+            record.pop(key, None)
+        record["status"] = "queued"
+        record["retry_count"] = int(record.get("retry_count") or 0) + 1
+        record["retried_at"] = now_iso()
+        write_record(path, record)
 
     project = record.get("project") or "personal-knowledge"
     process_result = process_capture(capture_id, agent, project)
@@ -456,7 +600,8 @@ def retry_capture(text: str, agent: str) -> Dict[str, Any]:
         "retry_count": record["retry_count"],
         "message": f"Retried {capture_id} (attempt {record['retry_count'] + 1}).",
     }
-    for key in ("source_id", "source_path", "node_ids", "node_paths", "warnings", "fetch_status", "fetch_error", "error"):
+    for key in (*CAPTURE_RECEIPT_FIELDS, "source_id", "source_path", "node_ids", "node_paths",
+                "warnings", "fetch_status", "fetch_error", "error"):
         if key in processed:
             result[key] = processed[key]
     return result
@@ -510,9 +655,58 @@ def report_summary(text: str) -> Dict[str, Any]:
     }
 
 
+def review_captures(project: str, text: str = "", today: Optional[dt.date] = None) -> Dict[str, Any]:
+    today = today or dt.date.today()
+    if text:
+        action, _, capture_id = text.partition(" ")
+        if action not in {"read", "later", "archive"}:
+            raise ValueError("用法：/review [read|later|archive 收藏编号]")
+        capture_id = normalize_capture_id(capture_id)
+        path = CAPTURE_INBOX / f"{capture_id}.json"
+        if not path.is_file():
+            return {"message": "未找到这条收藏。"}
+        with capture_lock(path):
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if record.get("project") != project or not (record.get("capture_type") == "link" or record.get("text_key")):
+                return {"message": "未找到这条收藏。"}
+            record["review_state"] = "unread" if action == "later" else action
+            record.pop("review_after", None)
+            if action == "later":
+                record["review_after"] = (today + dt.timedelta(days=7)).isoformat()
+            write_record(path, record)
+        labels = {"read": "已读", "later": "7 天后再回顾", "archive": "已归档"}
+        return {"message": f"{capture_id} · {labels[action]}"}
+
+    items = []
+    seen = set()
+    for path, record in capture_records(CAPTURE_INBOX):
+        if record.get("project") != project or not (record.get("capture_type") == "link" or record.get("text_key")):
+            continue
+        if record.get("review_state") in {"read", "archive"} or (record.get("review_after") or "") > today.isoformat():
+            continue
+        text = (record.get("payload") or {}).get("text") or ""
+        url = extract_url(text) if record.get("capture_type") == "link" else None
+        key = canonical_url(url) if url else record.get("text_key")
+        if not key:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append({
+            "capture_id": path.stem, "url": redact_url_secrets(url) if url else "",
+            "note": compact_line(redact_urls_in_text(text.replace(url, "", 1)), 100) if url else "",
+            "title": compact_line(redact_urls_in_text(record.get("title") or ""), 90),
+            "summary": compact_line(redact_urls_in_text(record.get("summary") or ""), 145),
+            "fetch_status": record.get("fetch_status"),
+        })
+        if len(items) == 3:
+            break
+    return {"items": items}
+
+
 def help_response() -> Dict[str, Any]:
     return {
-        "message": "Commands: /ask <question>, /search <query>, /context <task>, /save <url or text>, /status <capture_id>, /retry <capture_id>, /report [today|YYYY-MM-DD], /write <topic>, /help"
+        "message": "Commands: /ask <question>, /search <query>, /context <task>, /save <url or text>, /status <capture_id>, /retry <capture_id>, /report [today|YYYY-MM-DD], /review [read|later|archive <capture_id>], /write <topic>, /help"
     }
 
 
@@ -539,6 +733,11 @@ def check_rate_limit(user_name: str, command_name: str) -> Optional[str]:
     limit = _rate_limit_for(user_name, command_name)
     if limit is None:
         return None
+    with capture_lock(RATE_COUNTERS):
+        return increment_rate_counter(user_name, command_name, limit)
+
+
+def increment_rate_counter(user_name: str, command_name: str, limit: int) -> Optional[str]:
     today = dt.date.today().isoformat()
     try:
         store = json.loads(RATE_COUNTERS.read_text(encoding="utf-8")) if RATE_COUNTERS.exists() else {}
@@ -552,8 +751,7 @@ def check_rate_limit(user_name: str, command_name: str) -> Optional[str]:
     if count >= limit:
         return f"rate_limited: {command_name} reached daily cap {limit}"
     day[bucket_key] = count + 1
-    RATE_COUNTERS.parent.mkdir(parents=True, exist_ok=True)
-    RATE_COUNTERS.write_text(json.dumps(store, ensure_ascii=False), encoding="utf-8")
+    write_record(RATE_COUNTERS, store)
     return None
 
 
@@ -569,6 +767,10 @@ def handle_command(command: Dict[str, Any]) -> Dict[str, Any]:
 
     command_name = command.get("command") or "help"
     permissions = user.get("permissions") or []
+    if command_name == "unsupported" and command.get("chat_type") == "private":
+        return {"ok": False, "status": "error", "reply": "这条消息没有可收录的链接，请复制文章链接发给我。"}
+    if command_name == "review" and command.get("chat_type") != "private":
+        return {"ok": False, "status": "forbidden", "reply": "请在机器人私聊中回顾收藏。"}
     if command_name not in permissions and command_name != "help":
         audit(command, "forbidden")
         return {"ok": False, "status": "forbidden", "reply": f"Command not allowed: {command_name}"}
@@ -621,13 +823,15 @@ def dispatch_command(command: Dict[str, Any], command_name: str, text: str, proj
         result = run_memory("context-pack", "--task", text or "Phone gateway context request", "--agent", command["platform"], "--project", project, "--budget-tokens", "1000")
     elif command_name == "save":
         result = queue_capture(command, user)
-        if command.get("payload", {}).get("auto_process"):
+        if (result["status"] == "queued" and command.get("payload", {}).get("auto_process")
+                and not command.get("feishu_background")):
             process_result = process_capture(result["capture_id"], command["platform"], project)
             processed = (process_result.get("results") or [{}])[0]
             result["processing"] = process_result
             if processed.get("status") in {"processed", "failed"}:
                 result["status"] = processed.get("status")
-            for key in ("source_id", "source_path", "node_ids", "node_paths", "warnings", "fetch_status", "fetch_error"):
+            for key in (*CAPTURE_RECEIPT_FIELDS, "source_id", "source_path", "node_ids", "node_paths",
+                        "warnings", "fetch_status", "fetch_error"):
                 if key in processed:
                     result[key] = processed[key]
     elif command_name == "status":
@@ -636,6 +840,8 @@ def dispatch_command(command: Dict[str, Any], command_name: str, text: str, proj
         result = retry_capture(text, command["platform"])
     elif command_name == "report":
         result = report_summary(text)
+    elif command_name == "review":
+        result = review_captures(project, text)
     elif command_name == "write":
         result = {"status": "queued", "message": "Writing workflow is reserved for Phase 2.5.", "project": project, "topic": text}
     else:
@@ -724,6 +930,31 @@ def compact_warning(payload: Dict[str, Any]) -> str:
     return compact_line(str(payload.get("fetch_error") or ""), 220)
 
 
+def wechat_capture_receipt(payload: Dict[str, Any]) -> str:
+    duplicate = payload["status"] == "duplicate"
+    status = payload.get("capture_status") if duplicate else payload["status"]
+    if status == "failed":
+        return "已暂存消息，整理失败。发送 /review 查看收藏编号后可重试。"
+    if status != "processed":
+        return "已暂存消息，正在整理。发送 /review 查看进度。"
+    if payload.get("fetch_status") in {"blocked", "failed", "skipped"}:
+        return "已存链接，正文待补。可以把可读正文直接发给我。"
+
+    title = compact_line(strip_markdown_noise(payload.get("title") or ""), 90)
+    label = "已在收藏中" if duplicate else (
+        "已收藏长文" if payload.get("capture_type") == "text" else "已收录正文"
+    )
+    summary = compact_line(strip_markdown_noise(payload.get("summary") or ""), 180)
+    lines = [f"{label}｜{title}" if title and title != summary else label]
+    if summary:
+        lines.append(f"内容概括：{summary}")
+    points = payload.get("key_points") or []
+    if points:
+        lines.append("要点")
+        lines.extend(f"• {compact_line(point, 115)}" for point in points[:3])
+    return "\n".join(lines)
+
+
 def format_phone_reply(result: Dict[str, Any]) -> str:
     if not result.get("ok"):
         return str(result.get("reply") or result.get("status") or "Request failed.")
@@ -740,6 +971,12 @@ def format_phone_reply(result: Dict[str, Any]) -> str:
     elif command == "context":
         text = compact_context(payload)
     elif command in {"save", "retry"}:
+        if result.get("platform") == "wechat" and payload.get("status") in {"queued", "processed", "failed", "duplicate"}:
+            return wechat_capture_receipt(payload)
+        if payload.get("status") == "duplicate":
+            return f"已在收藏中：{payload['capture_id']}"
+        if result.get("platform") == "feishu" and payload.get("status") == "queued":
+            return f"已存入收藏，正在处理：{payload['capture_id']}"
         text = payload.get("message") or f"Saved: {payload.get('capture_id')}"
         if payload.get("status") == "processed":
             if payload.get("fetch_status") in {"blocked", "failed"}:
@@ -798,11 +1035,32 @@ def format_phone_reply(result: Dict[str, Any]) -> str:
             text = "\n".join(lines)
         else:
             text = payload.get("message") or "Queued."
+    elif command == "review":
+        text = payload.get("message") or format_review(payload.get("items") or [])
     elif command == "write":
         text = payload.get("message") or "Queued."
     else:
         text = payload.get("message") or result.get("reply") or "OK"
     return text[:3900]
+
+
+def format_review(items: List[Dict[str, Any]]) -> str:
+    if not items:
+        return "没有待回顾的收藏。"
+    lines = ["待回顾收藏"]
+    for item in items:
+        fallback = "链接" if item["url"] else "转发文本"
+        lines.extend(("", f"{item['capture_id']} · {item['title'] or item['note'] or fallback}"))
+        if item["url"]:
+            lines.append(item["url"])
+        if item["note"] and item["title"]:
+            lines.append(f"备注：{item['note']}")
+        if item["summary"]:
+            lines.append(item["summary"])
+        elif item["fetch_status"] in {"blocked", "failed", "skipped"}:
+            lines.append("已保存链接，正文待补。")
+    lines.extend(("", "/review read 编号 · /review later 编号 · /review archive 编号"))
+    return "\n".join(lines)
 
 
 def telegram_send_message(bot_credential: str, chat_id: str, text: str) -> Dict[str, Any]:
@@ -947,6 +1205,73 @@ def get_feishu_secret(name: str) -> str:
         ) from exc
 
 
+def feishu_command(data: Any) -> Dict[str, Any]:
+    message = data.event.message
+    sender = data.event.sender
+    command = normalize_feishu({
+        "event": {
+            "sender": {"sender_type": sender.sender_type, "sender_id": {"open_id": sender.sender_id.open_id}},
+            "message": {
+                "message_id": message.message_id, "message_type": message.message_type,
+                "chat_type": message.chat_type, "content": message.content,
+            },
+        },
+    })
+    if command["command"] == "save" and command["chat_type"] == "private" and command["message_id"]:
+        command["feishu_background"] = True
+    return command
+
+
+def process_feishu_inbox(send_reply, *, no_reply: bool = False) -> None:
+    for path, record in capture_records(CAPTURE_INBOX):
+        message_id = record.get("feishu_message_id")
+        if not message_id or record.get("feishu_completed"):
+            continue
+        capture_id = path.stem
+        try:
+            if record.get("status") == "queued":
+                process_capture(capture_id, "feishu", record["project"])
+            state = capture_status(capture_id)
+            if state["status"] not in {"processed", "failed"}:
+                continue
+            if state.get("fetch_status") == "fetched":
+                reply = f"已收录正文：{capture_id}"
+            elif state.get("capture_type") == "text" and state["status"] == "processed":
+                reply = f"已收录文本：{capture_id}"
+            else:
+                reply = f"已存链接，正文待补：{capture_id}\n可用 /retry {capture_id} 重试。"
+            if no_reply or send_reply(message_id, reply):
+                with capture_lock(path):
+                    updated = json.loads(path.read_text(encoding="utf-8"))
+                    updated["feishu_completed"] = True
+                    write_record(path, updated)
+        except Exception as exc:
+            sys.stderr.write(f"[feishu-ws] {now_iso()} capture worker: {type(exc).__name__}\n")
+
+
+def send_weekly_reviews(send_message, now: dt.datetime) -> None:
+    shanghai = now.astimezone(ZoneInfo("Asia/Shanghai"))
+    if shanghai.weekday() == 0 and shanghai.hour < 9:
+        return
+    week = shanghai.date() - dt.timedelta(days=shanghai.weekday())
+    for user in trusted_users():
+        open_id = str(user.get("sender_id") or "")
+        if (user.get("platform") != "feishu" or not open_id.startswith("ou_")
+                or not user.get("weekly_review") or "review" not in (user.get("permissions") or [])):
+            continue
+        project = user.get("default_project") or "personal-knowledge"
+        key = short_hash(f"{open_id}:{project}")
+        path = AUDIT_LOG.parent / f"feishu-weekly-{key}.json"
+        with capture_lock(path):
+            if path.exists() and json.loads(path.read_text(encoding="utf-8")).get("week") == week.isoformat():
+                continue
+            items = review_captures(project, today=shanghai.date())["items"]
+            if items:
+                message_key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{key}:{week}"))
+                if send_message(open_id, format_review(items), message_key):
+                    write_record(path, {"week": week.isoformat()})
+
+
 def feishu_ws_loop(args: argparse.Namespace) -> None:
     """Resident Feishu entry over the open-platform WebSocket long connection.
 
@@ -967,7 +1292,7 @@ def feishu_ws_loop(args: argparse.Namespace) -> None:
     app_secret = get_feishu_secret("feishu_app_secret")
     api_client = lark.Client.builder().app_id(app_id).app_secret(app_secret).build()
 
-    def send_feishu_reply(message_id: str, text: str) -> None:
+    def send_feishu_reply(message_id: str, text: str) -> bool:
         from lark_oapi.api.im.v1 import (
             ReplyMessageRequest,
             ReplyMessageRequestBody,
@@ -987,52 +1312,79 @@ def feishu_ws_loop(args: argparse.Namespace) -> None:
         response = api_client.im.v1.message.reply(request)
         if not response.success():
             sys.stderr.write(
-                f"[feishu-ws] {now_iso()} reply failed: {response.code} {response.msg}\n"
+                f"[feishu-ws] {now_iso()} reply failed: {response.code}\n"
             )
+        return response.success()
 
-    def on_message(data: Any) -> None:
-        try:
-            message = data.event.message
-            sender = data.event.sender
-            raw_event = {
-                "event": {
-                    "message_id": message.message_id,
-                    "sender": {"sender_id": {"open_id": sender.sender_id.open_id}},
-                    "message": {
-                        "chat_type": message.chat_type,
-                        "content": message.content,
-                    },
-                }
-            }
-            command = normalize_feishu(raw_event)
+    def send_feishu_message(open_id: str, text: str, message_key: str) -> bool:
+        from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
+
+        request = (
+            CreateMessageRequest.builder().receive_id_type("open_id").request_body(
+                CreateMessageRequestBody.builder().receive_id(open_id).msg_type("text")
+                .content(json.dumps({"text": text}, ensure_ascii=False)).uuid(message_key).build()
+            ).build()
+        )
+        response = api_client.im.v1.message.create(request)
+        if not response.success():
+            sys.stderr.write(f"[feishu-ws] {now_iso()} weekly message failed: {response.code}\n")
+        return response.success()
+
+    stop = Event()
+    wake = Event()
+
+    def worker() -> None:
+        review_check_at = 0.0
+        while not stop.is_set():
             try:
-                result = handle_command(command)
-            except Exception as exc:  # poison message must not kill the socket
-                sys.stderr.write(f"[feishu-ws] {now_iso()} handle_command failed: {exc}\n")
-                result = {"ok": False, "status": "error", "reply": "Command failed; see gateway log."}
-            if args.no_reply:
-                return
-            if result.get("status") == "ignored":
-                return
-            # Reply to trusted users even on errors; stay silent to strangers.
-            if result.get("ok") or result.get("status") in {"error", "rate_limited", "forbidden"}:
-                send_feishu_reply(message.message_id, format_phone_reply(result))
-        except Exception as exc:
-            sys.stderr.write(f"[feishu-ws] {now_iso()} event dropped: {exc}\n")
+                process_feishu_inbox(send_feishu_reply, no_reply=args.no_reply)
+                if not args.no_reply and time.monotonic() >= review_check_at:
+                    review_check_at = time.monotonic() + 60
+                    send_weekly_reviews(send_feishu_message, dt.datetime.now(dt.timezone.utc))
+            except Exception as exc:
+                sys.stderr.write(f"[feishu-ws] {now_iso()} worker: {type(exc).__name__}\n")
+            wake.wait(timeout=10)
+            wake.clear()
 
-    handler = (
-        lark.EventDispatcherHandler.builder("", "")
-        .register_p2_im_message_receive_v1(on_message)
-        .build()
-    )
-    ws_client = lark.ws.Client(
-        app_id,
-        app_secret,
-        event_handler=handler,
-        log_level=lark.LogLevel.INFO,
-    )
-    print("agent-memory-message-gateway feishu-ws connecting…", file=sys.stderr)
-    ws_client.start()
+    def reply(message_id: str, result: Dict[str, Any]) -> None:
+        try:
+            if args.no_reply or result.get("status") in {"ignored", "unauthorized"}:
+                return
+            if (result.get("result") or {}).get("replayed"):
+                return
+            send_feishu_reply(message_id, format_phone_reply(result))
+        except Exception as exc:
+            sys.stderr.write(f"[feishu-ws] {now_iso()} reply: {type(exc).__name__}\n")
+        finally:
+            wake.set()
+
+    def handle_other(command: Dict[str, Any]) -> None:
+        try:
+            reply(command["message_id"], handle_command(command))
+        except Exception as exc:
+            sys.stderr.write(f"[feishu-ws] {now_iso()} command: {type(exc).__name__}\n")
+
+    with capture_lock(CAPTURE_INBOX / "feishu-worker.json", blocking=False):
+        with ThreadPoolExecutor(max_workers=1) as receiver:
+            def on_message(data: Any) -> None:
+                command = feishu_command(data)
+                if command.get("feishu_background"):
+                    # Persist before the SDK acknowledges the event. HTTP and extraction run elsewhere.
+                    result = handle_command(command)
+                    receiver.submit(reply, command["message_id"], result)
+                else:
+                    receiver.submit(handle_other, command)
+
+            handler = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(on_message).build()
+            ws_client = lark.ws.Client(app_id, app_secret, event_handler=handler, log_level=lark.LogLevel.WARNING)
+            processor = Thread(target=worker, name="feishu-capture-worker", daemon=True)
+            processor.start()
+            print("agent-memory-message-gateway feishu-ws connecting…", file=sys.stderr)
+            try:
+                ws_client.start()
+            finally:
+                stop.set()
+                wake.set()
 
 
 def main() -> int:
@@ -1052,6 +1404,9 @@ def main() -> int:
     feishu = subparsers.add_parser("feishu-event", help="Handle a Feishu event JSON file or stdin")
     feishu.add_argument("--json", default="-")
     feishu.add_argument("--phone-reply", action="store_true", help="Print the compact phone reply instead of raw gateway JSON")
+
+    wechat = subparsers.add_parser("wechat-event", help="Handle a private event from the local OpenClaw capture plugin")
+    wechat.add_argument("--json", default="-")
 
     telegram_poll = subparsers.add_parser("telegram-poll", help="Poll Telegram updates (token from Keychain)")
     telegram_poll.add_argument("--loop", action="store_true", help="Keep polling until interrupted")
@@ -1075,6 +1430,10 @@ def main() -> int:
         result = handle_command(normalize_telegram(read_json_arg(args.json)))
     elif args.command == "feishu-event":
         result = handle_command(normalize_feishu(read_json_arg(args.json)))
+    elif args.command == "wechat-event":
+        result = handle_wechat_event(read_json_arg(args.json))
+        json_out({"reply": "" if result.get("status") == "unauthorized" else format_phone_reply(result)})
+        return 0
     elif args.command == "telegram-poll":
         result = telegram_poll_loop(args)
     elif args.command == "serve-webhook":

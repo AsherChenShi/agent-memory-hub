@@ -1,14 +1,16 @@
 """Deterministic, policy-filtered navigation derived from canonical memory IDs."""
 import json
 from pathlib import Path
-from memory_episodes import clean_content, digest, identifier, private_write, safe_path, vault_lock
+from memory_episodes import clean_content, digest, identifier, private_write, resolve_agent, safe_path, vault_lock
 
 CANONICAL=('wiki/','projects/','profile/','agents/')
 
 
 def build(root,mcp,project,agent='codex',budget=1500,write=False):
     identifier(project);identifier(agent)
-    if agent not in mcp.load_policy().get('agents',{}):
+    agents=mcp.load_policy().get('agents',{})
+    resolved=resolve_agent(agents,agent)
+    if resolved not in agents:
         raise PermissionError('unknown navigation identity')
     budget=max(1,min(int(budget),12000))
     exports=mcp.yaml_like_load((Path(root)/'policies/export-rules.yaml').read_text())

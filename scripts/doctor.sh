@@ -43,7 +43,7 @@ echo "Message gateway (Telegram resident service)"
 if pgrep -f "agent-memory-message-gateway telegram-poll" >/dev/null 2>&1; then
   pass "gateway process running"
 else
-  warning "gateway not running — optional setup: docs/phone-gateway.md (customize the example paths first)"
+  warning "gateway not running — install: cp scripts/launchd/com.agent-memory.telegram-gateway.plist ~/Library/LaunchAgents/ && launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/com.agent-memory.telegram-gateway.plist"
 fi
 if launchctl print "gui/$(id -u)/com.agent-memory.telegram-gateway" >/dev/null 2>&1; then
   pass "launchd agent loaded (com.agent-memory.telegram-gateway)"
@@ -69,6 +69,20 @@ echo "    \"agent_memory\": {"
 echo "      \"command\": \"$MCP\","
 echo "      \"args\": [\"serve\"]"
 echo "    }"
+echo
+echo "  Gemini CLI — ~/.gemini/settings.json (under \"mcpServers\"; or run: bin/agent-memory-cli startup gemini-mcp-sync):"
+echo "    \"agent_memory\": {"
+echo "      \"command\": \"$MCP\","
+echo "      \"args\": [\"serve\"]"
+echo "    }"
+echo "    Startup rules: bin/agent-memory-cli startup sync --agent gemini"
+echo
+echo "  Antigravity — ~/.gemini/config/plugins/agent-memory/mcp_config.json (or run: bin/agent-memory-cli startup plugin-sync):"
+echo "    \"agent_memory\": {"
+echo "      \"command\": \"$MCP\","
+echo "      \"args\": [\"serve\"]"
+echo "    }"
+echo "    Plugin bundle (MCP + rules + skill): bin/agent-memory-cli startup plugin-sync"
 
 echo
 printf 'Summary: %d ok, %d warn, %d fail\n' "$ok" "$warn" "$fail"

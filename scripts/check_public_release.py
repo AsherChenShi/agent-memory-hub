@@ -17,6 +17,23 @@ PUBLIC_WIKI = {
 }
 HOME_PATH = re.compile(r'/(?:Users|home)/[^/\s\x22\x27`]+')
 EMAIL = re.compile(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}')
+ALLOWED_BINARY_ASSETS = {
+    '.gif': (b'GIF89a', b'GIF87a'),
+    '.png': (b'\x89PNG\r\n\x1a\n',),
+}
+
+
+def _is_allowed_binary_asset(relative, path):
+    if not relative.startswith('docs/assets/'):
+        return False
+    headers = ALLOWED_BINARY_ASSETS.get(path.suffix.lower())
+    if not headers:
+        return False
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    return len(raw) <= 5_000_000 and any(raw.startswith(sig) for sig in headers)
 
 
 def check_paths(root, paths, deny=()):
@@ -34,6 +51,8 @@ def check_paths(root, paths, deny=()):
             findings.append((relative, 'unreviewed-memory'))
         if relative.startswith('projects/') and not relative.startswith(('projects/example-project/', 'projects/agent-memory-hub/')):
             findings.append((relative, 'personal-project'))
+        if _is_allowed_binary_asset(relative, path):
+            continue
         try:
             text = path.read_text(encoding='utf-8')
         except (OSError, UnicodeError):

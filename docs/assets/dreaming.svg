@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 410" width="1120" height="410" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="dbg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#60a5fa"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1120" height="410" rx="16" fill="url(#dbg)" stroke="#1e293b" stroke-width="2"/>
+
+  <text x="36" y="44" fill="#f8fafc" font-size="21" font-weight="700">Dreaming Pipeline — Governed Offline Memory Consolidation</text>
+  <text x="36" y="68" fill="#94a3b8" font-size="13">Distill explicit session evidence into reviewable create / supersede / merge / retract drafts — never auto-approved.</text>
+
+  <!-- Step 1 -->
+  <rect x="36" y="96" width="190" height="196" rx="12" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5"/>
+  <rect x="50" y="110" width="64" height="22" rx="6" fill="#0284c7"/>
+  <text x="82" y="125" fill="#fff" font-size="11" font-weight="700" text-anchor="middle">STEP 1</text>
+  <text x="50" y="154" fill="#f8fafc" font-size="14" font-weight="700">Explicit Evidence</text>
+  <text x="50" y="178" fill="#cbd5e1" font-size="11.5">episodes import</text>
+  <text x="50" y="198" fill="#94a3b8" font-size="11">• Normalized JSONL only</text>
+  <text x="50" y="216" fill="#94a3b8" font-size="11">• No silent auto-harvest</text>
+  <text x="50" y="234" fill="#94a3b8" font-size="11">• SHA-256 content hashes</text>
+  <text x="50" y="252" fill="#94a3b8" font-size="11">• Secret &amp; URL token scan</text>
+  <text x="50" y="274" fill="#38bdf8" font-size="10.5">sources/conversations/</text>
+
+  <line x1="226" y1="194" x2="250" y2="194" stroke="#60a5fa" stroke-width="2" marker-end="url(#arr)"/>
+
+  <!-- Step 2 -->
+  <rect x="252" y="96" width="190" height="196" rx="12" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5"/>
+  <rect x="266" y="110" width="64" height="22" rx="6" fill="#0284c7"/>
+  <text x="298" y="125" fill="#fff" font-size="11" font-weight="700" text-anchor="middle">STEP 2</text>
+  <text x="266" y="154" fill="#f8fafc" font-size="14" font-weight="700">Read-Only Snapshot</text>
+  <text x="266" y="178" fill="#cbd5e1" font-size="11.5">dream prepare / next</text>
+  <text x="266" y="198" fill="#94a3b8" font-size="11">• ≤ 96 KB byte budget</text>
+  <text x="266" y="216" fill="#94a3b8" font-size="11">• Project + policy filtered</text>
+  <text x="266" y="234" fill="#94a3b8" font-size="11">• Remote = public/proj-pub</text>
+  <text x="266" y="252" fill="#94a3b8" font-size="11">• Pinned input_hash</text>
+  <text x="266" y="274" fill="#38bdf8" font-size="10.5">reports/dreams/input.json</text>
+
+  <line x1="442" y1="194" x2="466" y2="194" stroke="#60a5fa" stroke-width="2" marker-end="url(#arr)"/>
+
+  <!-- Step 3 -->
+  <rect x="468" y="96" width="190" height="196" rx="12" fill="#0f172a" stroke="#a78bfa" stroke-width="1.5"/>
+  <rect x="482" y="110" width="64" height="22" rx="6" fill="#7c3aed"/>
+  <text x="514" y="125" fill="#fff" font-size="11" font-weight="700" text-anchor="middle">STEP 3</text>
+  <text x="482" y="154" fill="#f8fafc" font-size="14" font-weight="700">Analyze &amp; Refine</text>
+  <text x="482" y="178" fill="#cbd5e1" font-size="11.5">dream_read / refine</text>
+  <text x="482" y="198" fill="#94a3b8" font-size="11">• Native task / API / local</text>
+  <text x="482" y="216" fill="#94a3b8" font-size="11">• 1× query expansion refine</text>
+  <text x="482" y="234" fill="#94a3b8" font-size="11">• Strict JSON changes plan</text>
+  <text x="482" y="252" fill="#94a3b8" font-size="11">• Validates refs &amp; versions</text>
+  <text x="482" y="274" fill="#c4b5fd" font-size="10.5">reports/dreams/plan.json</text>
+
+  <line x1="658" y1="194" x2="682" y2="194" stroke="#60a5fa" stroke-width="2" marker-end="url(#arr)"/>
+
+  <!-- Step 4 -->
+  <rect x="684" y="96" width="190" height="196" rx="12" fill="#1b1914" stroke="#f59e0b" stroke-width="1.6"/>
+  <rect x="698" y="110" width="64" height="22" rx="6" fill="#d97706"/>
+  <text x="730" y="125" fill="#fff" font-size="11" font-weight="700" text-anchor="middle">STEP 4</text>
+  <text x="698" y="154" fill="#fde68a" font-size="14" font-weight="700">Human Review</text>
+  <text x="698" y="178" fill="#cbd5e1" font-size="11.5">dream show → propose</text>
+  <text x="698" y="198" fill="#94a3b8" font-size="11">• Drafts never hit wiki/</text>
+  <text x="698" y="216" fill="#94a3b8" font-size="11">• Pick --select N explicitly</text>
+  <text x="698" y="234" fill="#94a3b8" font-size="11">• Requires --confirmed</text>
+  <text x="698" y="252" fill="#94a3b8" font-size="11">• Writes status: proposed</text>
+  <text x="698" y="274" fill="#fbbf24" font-size="10.5">inbox/proposals/*.md</text>
+
+  <line x1="874" y1="194" x2="898" y2="194" stroke="#34d399" stroke-width="2" marker-end="url(#arr-green)"/>
+
+  <!-- Step 5 -->
+  <rect x="900" y="96" width="184" height="196" rx="12" fill="#0f2321" stroke="#34d399" stroke-width="1.8"/>
+  <rect x="914" y="110" width="64" height="22" rx="6" fill="#059669"/>
+  <text x="946" y="125" fill="#fff" font-size="11" font-weight="700" text-anchor="middle">STEP 5</text>
+  <text x="914" y="154" fill="#6ee7b7" font-size="14" font-weight="700">Canonical Promote</text>
+  <text x="914" y="178" fill="#cbd5e1" font-size="11.5">proposals approve</text>
+  <text x="914" y="198" fill="#94a3b8" font-size="11">• Runs under vault_lock</text>
+  <text x="914" y="216" fill="#94a3b8" font-size="11">• Checks target file hash</text>
+  <text x="914" y="234" fill="#94a3b8" font-size="11">• Rollback journal on crash</text>
+  <text x="914" y="252" fill="#94a3b8" font-size="11">• Preserves superseded file</text>
+  <text x="914" y="274" fill="#34d399" font-size="10.5">wiki/ + FTS5 reindex</text>
+
+  <!-- Bottom Safety Invariants -->
+  <rect x="36" y="314" width="1048" height="68" rx="10" fill="#131c31" stroke="#334155"/>
+  <text x="56" y="340" fill="#f8fafc" font-size="13" font-weight="700">Hard Invariants &amp; Synthetic/Holdout Benchmark</text>
+  <text x="56" y="362" fill="#cbd5e1" font-size="12">• Governing rules &amp; user profiles cannot be modified by Dreaming  ·  • Holdout recall: 11/24 (45.8%) → 22/24 (91.7%) with 1× dream_refine  ·  • Cross-project leaks: 0</text>
+</svg>

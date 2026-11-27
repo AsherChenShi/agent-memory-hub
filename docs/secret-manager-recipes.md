@@ -5,13 +5,27 @@
 > wins. Naming, fail-closed rules, and the SecretRef registry are defined
 > there; this doc only shows how to run the commands.
 
-This vault stores **no** secret values in files. Secrets live in macOS
-Keychain; the repo only holds `secrets/refs.yaml` (which Keychain item to
-read) and `secrets/devices.yaml` (public device metadata).
+This vault stores **no** secret values in files. Secrets live in an external
+secret backend; the repo only holds `secrets/refs.yaml` (reference pointers:
+`provider`, `service`, `account`, rotation cadence, migration policy) and
+`secrets/devices.yaml` (public device metadata).
 
-**v0.1 default = macOS Keychain.** 1Password and `pass` are documented at
-the end as **v0.2 optional** backends, not parallel choices — pick Keychain
-first.
+**Supported `SecretBackend` providers (`scripts/secret_backend.py`):**
+
+| Provider | Platform | Underlying tool | Notes |
+|---|---|---|---|
+| `macos-keychain` | macOS | `security(1)` | Default on macOS (`auto` resolves here on Darwin) |
+| `linux-libsecret` | Linux | `secret-tool(1)` (GNOME Keyring / KWallet) | Default on Linux (`auto` resolves here on Linux) |
+| `1password-cli` | macOS / Linux / Windows | `op read` (`op://vault/service/account`) | Cross-device sync; optional `op_ref` / `op_vault` in `refs.yaml` |
+| `isolated-env` | Linux / Windows / CI | Namespaced `AGENT_MEMORY_SECRET_*` | Explicit opt-in only (requires `AGENT_MEMORY_ALLOW_ENV_SECRETS=1`); never a silent fallback |
+
+Override the provider for your machine or CI runner without editing `refs.yaml`:
+
+```bash
+# Choose one of: macos-keychain | linux-libsecret | 1password-cli | isolated-env
+export AGENT_MEMORY_SECRET_BACKEND="linux-libsecret"
+bin/agent-memory-cli secrets check
+```
 
 ## Canonical Keychain naming
 

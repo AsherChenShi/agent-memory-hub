@@ -1,0 +1,72 @@
+{
+  "duplicate": [
+    ["d01", "构建完成后保留制品", "打包结束才归档产物"],
+    ["d02", "超时后避免立即重试", "等待上限触发后延迟再尝试"],
+    ["d03", "故障恢复前先回滚", "恢复发布前先回退版本"],
+    ["d04", "缓存命中需要保留版本号", "cache entry must retain a version"],
+    ["d05", "读取顺序采用依赖锁定", "install in existing lockfile order"],
+    ["d06", "服务启动时写入日志", "logging starts during service startup"],
+    ["d07", "离线状态使用上次结果", "offline operation uses the last result"],
+    ["d08", "前端参数从环境变量读取", "use an env var for frontend configuration"],
+    ["d09", "必须开启签名校验", "verify signature before accepting a package"],
+    ["d10", "缩窄请求节流的范围", "rate limit at the narrowest boundary"],
+    ["d11", "保存状态副本再开始", "take a snapshot before starting"],
+    ["d12", "全量索引重建在空闲时运行", "full rebuild during idle time"],
+    ["d13", "增量同步只处理已授权材料", "incremental processing uses approved inputs"],
+    ["d14", "发布前检查版本清单", "发布前核对版本清单"],
+    ["d15", "不要并发更新同一文件", "同一文件禁止同时执行写入"],
+    ["d16", "测试完成后清理临时文件", "cleanup temporary output after tests"],
+    ["d17", "读取原稿时保持只读", "readonly access to the original"],
+    ["d18", "测试链接要检查重定向", "redirect handling should be tested"],
+    ["d19", "中断后接着处理剩余工作", "从断点恢复任务"],
+    ["d20", "遇见已提交的结果便跳过", "幂等写入可避免二次落盘"]
+  ],
+  "conflict": [
+    ["c01", "应用构建基于 Node 18", "新版发布要求 Node 22", "node.runtime"],
+    ["c02", "快照保留有三份", "仅保存第五代备份", "backup.retention"],
+    ["c03", "请求等待限制是五秒", "网关读写期限调整为八秒", "request.deadline"],
+    ["c04", "每日整理用远程推理", "内网运行模型处理复盘", "review.backend"],
+    ["c05", "构建输出为单个压缩包", "交付独立模块文件", "build.output"],
+    ["c06", "系统默认东八区", "每天以 UTC 计日", "time.zone"],
+    ["c07", "依赖管理沿用 yarn", "安装方案更新为 pnpm", "dependency.manager"],
+    ["c08", "只保存 CSV 导出", "只能取 JSON 文件", "data.format"],
+    ["c09", "验证执行串行任务", "测试改为并行流水线", "test.execution"],
+    ["c10", "上游读用只读副本", "请求必须走主节点", "database.routing"],
+    ["c11", "缓存保留 60 分钟", "缓存保留 10 分钟"],
+    ["c12", "允许重定向继续下载", "下载时禁止转跳"],
+    ["c13", "回归检查包含接口用例", "test suite excludes endpoint checks"],
+    ["c14", "每批允许三次重试", "retry at most once per batch"],
+    ["c15", "日志保留七天", "日志只留一天"],
+    ["c16", "允许全量重建后推送", "只允许增量推送禁止完整重建"],
+    ["c17", "离线时暂停任务", "offline jobs may run"],
+    ["c18", "超时后提交当前结果", "deadline expires discard partial results"],
+    ["c19", "清晨六点开始", "任务在傍晚启动"],
+    ["c20", "只留近期三批", "永久保存历史输出"]
+  ],
+  "different_version": [
+    ["v01", "Node 18 构建", "Node 22 构建", "node.runtime"],
+    ["v02", "第一版协议签名方式", "新协议关闭签名", "signature.mode"],
+    ["v03", "旧接口等待十秒", "新版中止时间三秒", "request.deadline"],
+    ["v04", "旧产物添加索引", "新版跳过产物索引", "build.index"],
+    ["v05", "旧版只接受 CSV", "新版只接受 JSON", "data.format"],
+    ["v06", "旧流程逐条通知", "新版批量通知", "review.notification"],
+    ["v07", "旧作业使用时钟 A", "新作业配置时钟 B", "job.clock"],
+    ["v08", "旧提交打上正式标签", "新提交先审核", "publish.review"]
+  ],
+  "different_project": [
+    ["p01", "Node 18 构建", "Node 22 构建", "node.runtime"],
+    ["p02", "用 PostgreSQL 备份", "改为 MySQL 备份", "database.engine"],
+    ["p03", "日志保存三份", "日志保存五份", "logging.retention"],
+    ["p04", "主任务使用远程推理", "主任务使用本地推理", "review.backend"],
+    ["p05", "只发 Markdown", "输出 HTML", "report.format"],
+    ["p06", "在 CDN 复用缓存", "每次重新加载缓存", "cache.policy"]
+  ],
+  "complementary": [
+    ["n01", "构建时记录版本号", "构建后清理临时制品"],
+    ["n02", "日志需要保留时间戳", "日志需要隐去账号"],
+    ["n03", "超时设定五秒", "超时后应打印状态"],
+    ["n04", "回滚需要保留新记录", "回滚需要验证旧结果"],
+    ["n05", "离线时暂停下载", "离线时可读旧文件"],
+    ["n06", "签名校验后读取版本", "签名校验前检查文件存在"]
+  ]
+}

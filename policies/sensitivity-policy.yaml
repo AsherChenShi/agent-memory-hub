@@ -27,5 +27,5 @@ rules:
   - id: confidential_reference_only
     description: "Confidential memory defaults to reference-only unless the user explicitly authorizes a task-specific release."
   - id: local_private_no_repo_export
-    description: "Local-private memory must not be exported into repository-level AGENTS.md or CLAUDE.md files."
+    description: "Local-private memory must not be exported into repository-level AGENTS.md, CLAUDE.md, or GEMINI.md files."
 

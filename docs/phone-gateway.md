@@ -133,3 +133,18 @@ Events flow through the same `normalize_feishu → handle_command` path as
 `feishu-event`, so trusted users, per-command permissions, and rate limits
 apply unchanged. To run it under launchd, clone the Telegram plist and swap
 the `ProgramArguments` for `feishu-ws`.
+
+Repeated deliveries and repeated URLs share one capture within a project.
+Use `/review`, `/review read <capture_id>`, `/review later <capture_id>`, and
+`/review archive <capture_id>` to work through saved links, or set
+`weekly_review: true` on your allowlist entry for a weekly digest.
+
+## Personal WeChat (ClawBot via OpenClaw)
+
+Use a dedicated OpenClaw profile with Tencent's
+[official WeChat channel](https://github.com/Tencent/openclaw-weixin). Load
+`gateway/openclaw-wechat` as an OpenClaw plugin, enable
+`agent-memory-wechat-capture`, and point `gatewayPath` to your local checkout's
+`bin/agent-memory-message-gateway`. Add the paired sender ID to
+`gateway/trusted-users.local.yaml` (see the example template). Run the hook
+tests with `node --test tests/test_openclaw_wechat.mjs`.

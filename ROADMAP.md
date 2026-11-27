@@ -1,56 +1,26 @@
 # Roadmap
 
-Honest status. v0.1 is a working MVP of the recall + governed-write loop. The
-remaining items below are **designed but not built** — pull requests welcome.
+Honest status. v0.2.0 is a working cross-platform multi-agent Memory Hub with
+governed writes, offline Dreaming consolidation, and reproducible review
+benchmarks. The deferred items below remain bottleneck-triggered — pull requests
+welcome.
 
-## Built: evidence and Dreaming upgrade
-
-- Fourteen MCP tools including project evidence search/read, navigation, and
-  native task next/read/submit.
-- Explicit immutable session evidence with source IDs, hashes and privacy filters.
-- Incremental Dreaming, reviewed correction/retraction/merge, and recovery.
-- Default native Codex task inference; optional API/local transports.
-- Managed startup sections, independent public-data checks and regression tests.
-- Scheduling is opt-in; raw histories are not automatically harvested. Generated
-  plans remain drafts until user review and CLI approval.
-
-## Built (v0.1)
-- Markdown/Git canonical store + SQLite FTS5 index (rebuildable).
-- MCP server: `search`, `get`, `context_pack` (task-type budgets, active-only),
-  `answer`, `capture_link`, `capture_text`, `process_captures`, `propose_write`.
-- Governed write loop: `propose_write` → `inbox/proposals/` → human `proposals
-  approve`/`reject` (no `approve` tool over MCP).
-- Fail-closed Policy Engine; secret scanner (pre-commit + indexer); macOS
-  Keychain secret backend.
-- Durable Learning Checkpoint workflow (recall at start, archive on confirmation).
-- Message gateway (Telegram / Feishu) for lightweight capture.
-- **CI** — GitHub Actions runs the full `phase0–phase3` suite + a tracked-file
-  secret scan on every push/PR (`.github/workflows/ci.yml`, macOS).
-- **Security evals** — `evals/security-tests.yaml` specs (injection, write
-  governance, secret leak, SSRF, gateway trust, fail-closed), each mapped to the
-  `phase*_check.rb` that enforces it.
-- **Dedup / conflict hint** — `proposals list`/`approve` surface the active
-  memories most similar to a proposal (FTS bm25) so a human can merge/supersede
-  a near-copy. Read-only; never blocks the write.
-- **Staleness hygiene** — `agent-memory-cli hygiene stale` lists active memories
-  past their `staleness-thresholds.yaml` threshold (advisory; never auto-changes
-  status).
-- **Session checkpoint** — `agent-memory-cli session checkpoint|resume` persists
-  scope + open threads at session end and replays them at the next start
-  (gitignored local state under `reports/sessions/`).
-- **Doctor** — `scripts/doctor.sh` checks the toolchain/layout/index and prints
-  MCP registration snippets.
+## Built (v0.1 – v0.2.0)
+- **Canonical store & derived index** — Markdown/Git source of truth + rebuildable SQLite FTS5 index.
+- **15 MCP tools** — `search`, `get`, `context_pack` (9 task-type budgets, active-only), `answer`, `navigation`, `episodes_search`, `episodes_get`, `capture_link`, `capture_text`, `process_captures`, `propose_write`, `dream_next`, `dream_read`, `dream_refine`, `dream_submit`.
+- **Multi-agent support & wiring** — Codex, Claude Code, **Antigravity** (native global plugin bundle via `startup plugin-sync`), **Gemini CLI** (`startup sync --agent gemini` + `startup gemini-mcp-sync`), plus public-only isolation for ChatGPT and **Gemini App/Web** (`write_mode: none` enforced at runtime).
+- **Governed write loop & Constrained Auto-Approve** — `propose_write` → `inbox/proposals/` → CLI `proposals approve`/`reject` (no `approve` tool over MCP; opt-in 4-gate physical terminal confirmation with `<agent>:auto` audit stamp).
+- **Cross-platform `SecretBackend`** — fail-closed abstraction supporting `macos-keychain`, `linux-libsecret`, `1password-cli`, and explicit `isolated-env` (zero plaintext values in `secrets/refs.yaml`).
+- **Offline Dreaming & scoped review recall** — explicit normalized JSONL session import, bounded read-only snapshots, `create/supersede/merge/retract` review drafts with rollback journals, 60-case synthetic + 24-case SHA-256 holdout benchmarks.
+- **IM & bookmark capture gateways** — Telegram, Feishu WebSocket (including `/review` and weekly digest), and Personal WeChat via OpenClaw ClawBot hook (`gateway/openclaw-wechat/`).
+- **CI & security evals** — GitHub Actions running on **macOS + Linux**, 7 phase suites, 108+ Python regressions, Node hook tests, 16 security specs, public-boundary gate, and tracked-file secret scan.
 
 ## Not built yet (bottleneck-triggered)
-- **Automatic classification / organization** — the dedup hint flags likely
-  duplicates at review time, but there is still no auto-categorize or
-  entity-level conflict resolution; type + promotion stay human-decided.
-- **Hybrid / vector retrieval** — FTS5 only; `indexes/vectors/` is a placeholder.
-- **Daily insight / theme synthesis** — capture-to-article generation.
-- **Agent adapters** beyond Codex/Claude (Hermes, OpenClaw exports are scaffolds).
-- **Reliability**: audit-log archival, MCP error-code fallback, emergency switch,
-  disaster-recovery drills.
-- **Multi-device migration** (age-encrypted bundles).
+- **Real-world production task A/B benchmark** — measuring end-to-end token savings and repeat-pitfall reduction on live developer sessions (synthetic/holdout benchmarks are built; live task eval is next).
+- **Hybrid / vector retrieval** — FTS5 + lexical/topic/query-expansion recall today; optional local embedding index (`indexes/vectors/`) remains deferred until semantic misses outweigh complexity.
+- **Team PR approval workflow & multi-user RBAC** — mapping `propose_write` to GitHub/GitLab Pull Requests for shared team vaults.
+- **Multi-device encrypted secret migration** (`age` bundles via `secrets device|export|import`).
+- **Automated disaster-recovery drills & audit-log archival**.
 
 Design principle: add a heavier component only when a real bottleneck appears,
 not upfront.

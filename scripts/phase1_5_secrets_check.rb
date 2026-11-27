@@ -39,12 +39,14 @@ check("refs.yaml schema is complete") do
   data = YAML.load_file(REFS)
   assert(data.is_a?(Hash) && data["secrets"].is_a?(Hash), "refs.yaml missing 'secrets' map")
   required_fields = %w[provider service account purpose migration_policy]
+  valid_providers = %w[macos-keychain linux-libsecret 1password-cli isolated-env auto]
   valid_policies = %w[allow approval_required deny]
   data["secrets"].each do |id, ref|
     required_fields.each do |f|
       assert(!ref[f].nil? && ref[f].to_s != "", "#{id} missing field #{f}")
     end
-    assert(ref["provider"] == "macos-keychain", "#{id} provider must be macos-keychain in v0.1")
+    assert(valid_providers.include?(ref["provider"]),
+           "#{id} provider must be one of #{valid_providers.join('/')}")
     assert(valid_policies.include?(ref["migration_policy"]),
            "#{id} migration_policy must be one of #{valid_policies.join('/')}")
   end
@@ -74,17 +76,26 @@ check("agent-memory-cli secrets check returns structured report") do
   end
 end
 
-check("Keychain-missing secret is fail-closed (absent, not crash)") do
-  # A guaranteed-absent secret must resolve to a clean "absent"/MISSING,
-  # never an env fallback or a crash.
-  script = <<~PY
-    import sys; sys.path.insert(0, #{File.join(ROOT, 'scripts').inspect})
-    import secret_backend as sb
-    print(sb.keychain_present("agent-memory.definitely-absent", "nope"))
-  PY
+check("missing secret is fail-closed across backends (absent, not crash)") do
+  # On macOS exercises live Keychain lookup; on Linux/other platforms exercises
+  # the isolated-env fail-closed path so CI runs cleanly cross-platform.
+  script = if RUBY_PLATFORM.include?("darwin")
+    <<~PY
+      import sys; sys.path.insert(0, #{File.join(ROOT, 'scripts').inspect})
+      import secret_backend as sb
+      print(sb.keychain_present("agent-memory.definitely-absent", "nope"))
+    PY
+  else
+    <<~PY
+      import os, sys; sys.path.insert(0, #{File.join(ROOT, 'scripts').inspect})
+      import secret_backend as sb
+      os.environ["AGENT_MEMORY_ALLOW_ENV_SECRETS"] = "1"
+      print(sb.get_backend("isolated-env").present("agent-memory.definitely-absent", "nope"))
+    PY
+  end
   out, err, status = run_soft("python3", "-c", script)
   assert(status.success?, "fail-closed probe crashed: #{err}")
-  assert(out.strip == "False", "absent Keychain item should report False, got #{out.strip}")
+  assert(out.strip == "False", "absent secret should report False, got #{out.strip}")
 end
 
 check("gateway resolves token via Keychain backend, not bare env") do

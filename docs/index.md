@@ -23,8 +23,9 @@ through the review gate.
 
 ```text
 ~/agent-memory/
-  AGENTS.md                  map / operating rules (start here)
+  AGENTS.md                  map / operating rules (start here; auto-loaded by Codex & Antigravity)
   CLAUDE.md                  one-line pointer -> AGENTS.md (Claude Code auto-load)
+  GEMINI.md                  one-line pointer -> AGENTS.md (Gemini CLI auto-load)
   README.md                  front door
 
   ── Zone A · Memory (curated, small, high-authority) ───────────────
@@ -49,7 +50,7 @@ through the review gate.
   policies/                  agent-permissions.yaml (the only enforced permission source),
                              sensitivity-policy, export-rules, threat-model, staleness, context-pack-templates
   indexes/                   memory.sqlite (FTS5), vectors/ (empty — not enabled)
-  exports/                   codex|claude|hermes|openclaw/  generated, read-only
+  exports/                   codex|claude|antigravity|gemini|hermes|openclaw/  generated, read-only
   secrets/                   refs.yaml / devices.yaml  (references only — no secret values)
   gateway/                   command-routes / trusted-users / rate-limits
   evals/                     recall-tests.yaml / security-tests.yaml

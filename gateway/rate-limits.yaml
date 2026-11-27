@@ -20,6 +20,7 @@ defaults:
     status_per_day: 1000
     retry_per_day: 50
     report_per_day: 5
+    review_per_day: 100
     write_per_day: 20
   per_chat:
     burst_per_minute: 10

@@ -7,7 +7,7 @@ sensitivity: project-public
 authority_level: user_confirmed
 source_trust: user-provided
 created_at: 2026-06-13
-updated_at: 2026-06-19
+updated_at: 2026-11-27
 ---
 
 # Agent Registry
@@ -29,9 +29,12 @@ truth) lives under `exports/<agent>/`.
 |---|---|---|---|
 | Codex | yes, daily | Repo edits, tests, code review, local automation | `exports/codex/AGENTS.md` |
 | Claude Code | yes, daily | Long-context design, architecture review, refactor plans | `exports/claude/CLAUDE.md` |
+| Antigravity | yes, daily | Agentic IDE / App / `agy` CLI engineering, multi-step & browser workflows | `exports/antigravity/AGENTS.md` |
+| Gemini CLI | yes, daily | Terminal coding, fast repo exploration, CLI-driven edits & reviews | `exports/gemini/GEMINI.md` |
 | Hermes | candidate | Always-on assistant / messaging entry point | `exports/hermes/HERMES.md` |
 | OpenClaw | candidate | Local automation, memory-wiki experiments | `exports/openclaw/MEMORY.md` |
 | ChatGPT | candidate | General research / consultation | none by default |
+| Gemini | candidate | General research / multimodal consultation (App / Web) | none by default |
 
 ## In use
 
@@ -48,6 +51,22 @@ truth) lives under `exports/<agent>/`.
   work; treat memory as context, not as a hard security boundary; save durable
   learnings as proposals, not direct writes.
 
+### Antigravity
+- Best for: full-stack engineering in the Antigravity IDE / App / `agy` CLI,
+  multi-step implementation, interactive verification, and browser workflows.
+- Memory rules: call `memory.context_pack` (`agent = "antigravity"`) before
+  non-trivial tasks; treat returned hard rules / project rules as high-priority
+  context; propose durable learnings with `memory.propose_write`; keep remote
+  Dreaming disabled (`cloud_processing: false`).
+
+### Gemini CLI
+- Best for: terminal-first codebase exploration, CLI-driven refactoring, test
+  triage, and quick reviews.
+- Memory rules: call `memory.context_pack` (`agent = "gemini_cli"`) before
+  non-trivial tasks; propose durable learnings with `memory.propose_write`
+  (never direct `wiki/` edits); keep remote Dreaming disabled
+  (`cloud_processing: false`).
+
 ## Candidates (not yet in daily use — one line until they are)
 
 - **Hermes** — built-in memory stays a compact cache; durable cross-agent
@@ -56,6 +75,8 @@ truth) lives under `exports/<agent>/`.
   promotion to canonical memory without review.
 - **ChatGPT** — never exposed to local-private or confidential memory unless I
   hand it a task-specific sanitized context pack (`write_mode: none`).
+- **Gemini** (App / Web) — general chat / multimodal research surface; public-only
+  read boundary with `write_mode: none`, matching ChatGPT.
 
 ## Adding an agent
 

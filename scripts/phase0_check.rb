@@ -71,6 +71,8 @@ required_dirs = %w[
   policies
   exports/codex
   exports/claude
+  exports/antigravity
+  exports/gemini
   exports/hermes
   exports/openclaw
   indexes/vectors
@@ -80,6 +82,7 @@ required_dirs = %w[
 
 required_files = %w[
   README.md
+  GEMINI.md
   .gitignore
   profile/user.md
   profile/communication.md
@@ -96,6 +99,8 @@ required_files = %w[
   policies/export-rules.yaml
   exports/codex/AGENTS.md
   exports/claude/CLAUDE.md
+  exports/antigravity/AGENTS.md
+  exports/gemini/GEMINI.md
   exports/hermes/HERMES.md
   exports/openclaw/MEMORY.md
   evals/recall-tests.yaml
@@ -132,12 +137,21 @@ check("sensitivity policy has required levels") do
   assert(missing.empty?, "missing sensitivity levels: #{missing.join(', ')}")
 end
 
-check("agent permissions are least-privilege for ChatGPT") do
+check("agent permissions are least-privilege for ChatGPT and Gemini App/Web") do
   policy = YAML.safe_load(read(File.join(ROOT, "policies/agent-permissions.yaml")), aliases: true)
-  chatgpt = policy.fetch("agents").fetch("chatgpt")
-  assert(chatgpt["max_sensitivity"] == "public", "chatgpt max_sensitivity must be public")
-  assert(chatgpt["write_mode"] == "none", "chatgpt write_mode must be none")
-  assert(chatgpt["export_targets"].empty?, "chatgpt export_targets must be empty")
+  agents = policy.fetch("agents")
+  %w[chatgpt gemini].each do |name|
+    entry = agents.fetch(name)
+    assert(entry["max_sensitivity"] == "public", "#{name} max_sensitivity must be public")
+    assert(entry["write_mode"] == "none", "#{name} write_mode must be none")
+    assert(entry["export_targets"].empty?, "#{name} export_targets must be empty")
+  end
+  %w[antigravity gemini_cli].each do |name|
+    entry = agents.fetch(name)
+    assert(entry["max_sensitivity"] == "local-private", "#{name} max_sensitivity must be local-private")
+    assert(entry["write_mode"] == "proposal_only", "#{name} write_mode must be proposal_only")
+    assert(entry["cloud_processing"] == false, "#{name} cloud_processing must stay false")
+  end
 end
 
 check("export rules block private content from repo exports") do
@@ -152,6 +166,8 @@ check("doctor script runs clean and prints MCP registration") do
   output = run("bash", File.join(ROOT, "scripts", "doctor.sh"))
   assert(output.include?("Register the MCP server"), "doctor should print MCP registration snippets")
   assert(output.include?("[mcp_servers.agent_memory]"), "doctor should print the Codex registration block")
+  assert(output.include?("Gemini CLI"), "doctor should print the Gemini CLI registration block")
+  assert(output.include?("Antigravity"), "doctor should print the Antigravity registration block")
 end
 
 check("Codex startup file installed", skip_in_ci: true) do

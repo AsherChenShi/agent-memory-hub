@@ -9,7 +9,7 @@ Deep command reference for the Memory Hub. For the high-level map see
 - `memory.search`, `memory.get`, `memory.context_pack`, `memory.answer`
 - SQLite FTS5 indexing with file hash / mtime refresh
 - Policy filtering by agent, scope, status, sensitivity, and visibility
-- Registered with Codex MCP as `agent_memory`
+- Registered as `agent_memory` MCP server across Codex, Claude Code, Antigravity, and Gemini CLI
 
 ```bash
 bin/agent-memory-mcp index
@@ -135,11 +135,37 @@ agent-memory-cli session checkpoint \
   --thread "an unfinished thread" --next "a concrete next step" --note "..."
 ```
 
+## Startup & client wiring
+
+Managed startup rules (`docs/startup/*.md` → `exports/<agent>/...`) and local
+client wiring for Codex, Gemini CLI, and Antigravity:
+
+```bash
+agent-memory-cli startup check --agent all        # check Codex, Gemini CLI, and Antigravity startup sections
+agent-memory-cli startup sync --agent gemini      # sync managed section in ~/.gemini/GEMINI.md
+agent-memory-cli startup gemini-mcp-sync          # merge mcpServers.agent_memory into ~/.gemini/settings.json
+agent-memory-cli startup plugin-sync              # sync ~/.gemini/config/plugins/agent-memory/ (MCP + rules + skill)
+agent-memory-cli startup plugin-check             # verify the Antigravity global plugin bundle
+```
+
+## Cross-platform secrets (`SecretBackend`)
+
+`secrets/refs.yaml` stores pointer metadata only (never plaintext values).
+Override the active provider on macOS, Linux, Windows, or CI via
+`AGENT_MEMORY_SECRET_BACKEND` (`macos-keychain`, `linux-libsecret`,
+`1password-cli`, or explicit `isolated-env` with `AGENT_MEMORY_ALLOW_ENV_SECRETS=1`):
+
+```bash
+agent-memory-cli secrets check
+agent-memory-cli secrets set telegram_bot_token
+agent-memory-cli secrets rotate telegram_bot_token
+```
+
 ## Doctor
 
 `scripts/doctor.sh` checks the toolchain, repo layout, index freshness, and the
-pre-commit hook, then prints ready-to-paste MCP registration snippets for Codex
-and Claude Code. Read-only; safe to run anytime.
+pre-commit hook, then prints ready-to-paste MCP registration snippets for Codex,
+Claude Code, Gemini CLI, and Antigravity. Read-only; safe to run anytime.
 
 ```bash
 scripts/doctor.sh

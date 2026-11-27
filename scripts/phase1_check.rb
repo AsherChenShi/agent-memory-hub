@@ -89,6 +89,23 @@ check("get command reads project rules") do
   assert(item.fetch("body").include?("Do not store secrets"), "project rules body missing expected safety rule")
 end
 
+check("antigravity and gemini_cli read project rules while gemini web/app is denied") do
+  %w[antigravity agy gemini_cli gemini-cli].each do |agent_id|
+    res = run_json(BIN, "get", "project_example_rules", "--agent", agent_id)
+    assert(res.dig("item", "access") == "allow", "#{agent_id} should read project-public rules")
+  end
+  denied = run_json(BIN, "get", "project_example_rules", "--agent", "gemini")
+  assert(denied.fetch("access") == "deny", "gemini (App/Web) must be denied project-public rules")
+  _out, _err, status = Open3.capture3(
+    "python3", BIN, "propose-write",
+    "--title", "Denied probe",
+    "--type", "decision",
+    "--body", "Should be refused for write_mode none",
+    "--agent", "gemini"
+  )
+  assert(!status.success?, "gemini (App/Web) with write_mode=none must be refused on propose-write")
+end
+
 check("context-pack command is scoped and redacts private profile") do
   result = run_json(
     BIN,

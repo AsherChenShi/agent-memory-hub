@@ -14,6 +14,25 @@ users:
       - retry
       - report
       - write
+  - platform: feishu
+    sender_id: "ou_your_feishu_open_id"
+    name: "my-feishu"
+    default_project: example-project
+    weekly_review: false
+    permissions:
+      - save
+      - status
+      - retry
+      - review
+  - platform: wechat
+    sender_id: "wechat_openclaw_owner@wechat.test"
+    name: "my-wechat-bookmarks"
+    default_project: example-project
+    permissions:
+      - save
+      - status
+      - retry
+      - review
 
 notes:
   - "Copy this file to gateway/trusted-users.local.yaml and replace sender_id with your real Telegram from.id."

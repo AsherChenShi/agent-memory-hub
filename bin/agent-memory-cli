@@ -59,12 +59,14 @@ def secrets_check(args: argparse.Namespace) -> int:
     for secret_id, ref in refs["secrets"].items():
         service = ref.get("service", "")
         account = ref.get("account", "")
+        provider = ref.get("provider", "auto")
         status: str
         try:
-            present = sb.keychain_present(service, account)
+            provider = sb.resolve_provider(ref=ref)
+            present = sb.secret_present(secret_id, provider=provider)
             status = "present" if present else "absent"
         except sb.SecretBackendError as exc:
-            status = exc.code  # e.g. SECRET_BACKEND_LOCKED
+            status = exc.code  # e.g. SECRET_BACKEND_LOCKED / UNAVAILABLE
             if exc.code == "SECRET_BACKEND_LOCKED":
                 locked += 1
 
@@ -74,6 +76,7 @@ def secrets_check(args: argparse.Namespace) -> int:
 
         rows.append({
             "secret_id": secret_id,
+            "provider": provider,
             "service": service,
             "account": account,
             "required_here": is_required,
@@ -104,20 +107,21 @@ def secrets_check(args: argparse.Namespace) -> int:
 def secrets_set(args: argparse.Namespace) -> int:
     try:
         service, account, ref = sb.resolve(args.secret_id)
+        provider = sb.resolve_provider(ref=ref)
     except sb.SecretBackendError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    print(f"Setting {args.secret_id} -> Keychain {service}/{account}", file=sys.stderr)
-    print("security will prompt for the value (hidden input):", file=sys.stderr)
+    print(f"Setting {args.secret_id} -> {provider} {service}/{account}", file=sys.stderr)
+    print("Backend will prompt for the value (hidden input):", file=sys.stderr)
     try:
-        sb.keychain_set_interactive(service, account)
+        sb.set_secret_interactive(args.secret_id, provider=provider)
     except sb.SecretBackendError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     # Verify without echoing the value.
-    ok = sb.keychain_present(service, account)
-    _print({"secret_id": args.secret_id, "service": service, "account": account,
-            "stored": ok})
+    ok = sb.secret_present(args.secret_id, provider=provider)
+    _print({"secret_id": args.secret_id, "provider": provider, "service": service,
+            "account": account, "stored": ok})
     return 0 if ok else 1
 
 
@@ -159,16 +163,17 @@ def _append_rotation_log(entry: Dict[str, Any]) -> None:
 def secrets_rotate(args: argparse.Namespace) -> int:
     try:
         service, account, ref = sb.resolve(args.secret_id)
+        provider = sb.resolve_provider(ref=ref)
     except sb.SecretBackendError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    print(f"Rotating {args.secret_id}. Enter the NEW value (hidden):", file=sys.stderr)
+    print(f"Rotating {args.secret_id} ({provider}). Enter the NEW value (hidden):", file=sys.stderr)
     try:
-        sb.keychain_set_interactive(service, account)
+        sb.set_secret_interactive(args.secret_id, provider=provider)
     except sb.SecretBackendError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    if not sb.keychain_present(service, account):
+    if not sb.secret_present(args.secret_id, provider=provider):
         print("error: value not present after set", file=sys.stderr)
         return 1
 
@@ -180,6 +185,7 @@ def secrets_rotate(args: argparse.Namespace) -> int:
     entry = {
         "event": "secret_rotated",
         "secret_id": args.secret_id,
+        "provider": provider,
         "service": service,
         "account": account,
         "rotated_at": _now(),
@@ -303,6 +309,8 @@ def _proposal_query_text(meta: Dict[str, Any], body: str) -> str:
 
 
 def proposals_list(args: argparse.Namespace) -> int:
+    from memory_review import active_pool, describe_scope, rank_candidates
+
     mcp = _mcp()
     show_similar = not getattr(args, "no_similar", False)
     conn = None
@@ -310,6 +318,7 @@ def proposals_list(args: argparse.Namespace) -> int:
         mcp.refresh_index()
         conn = mcp.connect_db()
     rows: List[Dict[str, Any]] = []
+    pools = {}
     try:
         for path in sorted(PROPOSALS_DIR.glob("*.md")):
             meta, body = mcp.split_frontmatter(path.read_text(encoding="utf-8"))
@@ -328,8 +337,17 @@ def proposals_list(args: argparse.Namespace) -> int:
                 "age_days": _age_days(meta),
             }
             if show_similar:
-                row["similar"] = _similar_active(
-                    conn, mcp, _proposal_query_text(meta, body), str(meta.get("id") or ""))
+                agent = str(meta.get("proposed_by") or "codex")
+                project = str(meta.get("project") or "")
+                if (project, agent) not in pools:
+                    pools[project, agent] = list(active_pool(conn, mcp, project, agent))
+                pool = [item for item in pools[project, agent] if item["id"] != row["id"]]
+                candidates = rank_candidates(conn, mcp, pool,
+                                             [str(meta.get("title") or ""), body], source=meta)
+                row["review_scope"] = describe_scope(meta)
+                row["review_candidates"] = candidates
+                row["similar"] = [{key: candidate[key] for key in ("id", "path", "type")}
+                                  for candidate in candidates[:3]]
             rows.append(row)
     finally:
         if conn is not None:
@@ -590,7 +608,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--by", default="user",
                        help="Approver identity for audit (default: user). "
                             "Agents auto-approving under Constrained Auto-Approve "
-                            "MUST pass e.g. 'claude_code:auto' or 'codex:auto'.")
+                            "MUST pass e.g. 'claude_code:auto', 'codex:auto', "
+                            "'antigravity:auto', or 'gemini_cli:auto'.")
     p_rej = psub.add_parser("reject", help="Reject a proposal (moves to inbox/rejected)")
     p_rej.add_argument("id")
     p_rej.add_argument("--reason", required=True)

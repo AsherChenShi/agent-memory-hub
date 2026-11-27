@@ -9,8 +9,10 @@ have yet.
 
 ## First principles (read once)
 
-1. Who is the agent for? — Me. **Codex** and **Claude Code** are the example
-   clients; configure the registry for your own use.
+1. Who is the agent for? — Me. **Codex**, **Claude Code**, **Antigravity**, and
+   **Gemini CLI** are the daily coding clients (with **ChatGPT** and **Gemini
+   App/Web** sandboxed to public-only read); configure `agents/registry.md` for
+   your own use.
 2. Who is the memory for? — **Me first** (it must stay readable / diffable /
    migratable), agents second.
 3. What to remember? — Only durable, reusable, expensive-to-rederive facts:
@@ -44,16 +46,19 @@ have yet.
 
 | Name | Meaning |
 |---|---|
-| this file (`/AGENTS.md`) | How to work **on this repo** |
+| this file (`/AGENTS.md`) | How to work **on this repo** (also imported by `CLAUDE.md` and `GEMINI.md`) |
 | `agents/registry.md` | Registry of **which agents exist** and their policy |
-| `exports/<agent>/AGENTS.md` | **Generated** startup context shipped to that agent in **other** projects — a build artifact, never edit as truth |
+| `exports/<agent>/...` | **Generated** startup context shipped to that agent in **other** projects — a build artifact, never edit as truth |
 
 ## Red lines (non-negotiable)
 
-- Secrets **never** live in the vault — only a Keychain reference (`secrets/refs.yaml`).
+- Secrets **never** live in the vault — only a `SecretBackend` reference (`secrets/refs.yaml`, supporting macOS Keychain, Linux `libsecret`, 1Password CLI, and explicit `isolated-env`).
 - `exports/` is **derived**; it must never be treated as a source of truth.
-- Agents **propose**, humans **approve**: write to `inbox/`, never edit `wiki/`
-  directly as an agent.
+- Agents **propose**; an agent **never** edits `wiki/` directly. Promotion to
+  `wiki/` runs through CLI `approve`, which an agent MAY invoke **only** under
+  the **Constrained Auto-Approve** protocol (4 gates below: same-session
+  self-proposed id + explicit approval word + audit echo + retained harness
+  terminal confirmation prompt). Outside those bounds, `approve` is manual.
 - Do **not** move code-coupled top-level dirs (`policies/ indexes/ sources/
   evals/ secrets/ logs/ inbox/ exports/ docs/`); the binaries hard-code these paths.
 - Untrusted captured content never auto-promotes to a hard rule or project rule.
@@ -100,9 +105,15 @@ Before ending a non-trivial task, self-check: *did anything durable emerge?*
 - An MCP tool call does **not** by itself raise a system permission prompt, so
   the first authorization is **in the conversation**: show candidates → wait for
   my explicit confirmation → only then `propose_write`.
-- The **second** gate is human approval: a proposal reaches `wiki/` only when *I*
-  run `agent-memory-cli proposals approve` (CLI-only — there is no `approve` MCP
-  tool, so an agent cannot self-promote).
+- The **second** gate is `approve` (CLI-only — there is no `approve` MCP tool,
+  so an agent cannot silently self-promote over MCP).
+- **Constrained Auto-Approve (opt-in convenience — daily coding agents):**
+  When **all four** hold — (1) same-session self-proposed id, (2) explicit
+  approval word for that specific candidate, (3) audit echo of `title + id`,
+  and (4) retained harness terminal confirmation prompt (Claude Code Bash /
+  Codex, Gemini CLI, or Antigravity per-command approval — never allowlisted) —
+  the agent may run `agent-memory-cli proposals approve <id> --by <agent>:auto`.
+  Any condition unmet falls back to manual human CLI approval.
 
 ### When to trigger
 - Always when I say "记住 / 整理 / 归档 / 沉淀 / write to memory".

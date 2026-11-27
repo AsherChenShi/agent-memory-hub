@@ -21,6 +21,24 @@ from secret_scan import scan_text
 
 KINDS = {'user_message','assistant_message','tool_call','tool_result'}
 LEVELS = {'public':0,'project-public':1,'local-private':2,'confidential':3,'secret':4}
+AGENT_ALIASES = {
+    'claude-code': 'claude_code',
+    'claude': 'claude_code',
+    'gemini-cli': 'gemini_cli',
+    'agy': 'antigravity',
+    'antigravity-cli': 'antigravity',
+    'antigravity_cli': 'antigravity',
+    'gemini-app': 'gemini',
+    'gemini_app': 'gemini',
+    'gemini-web': 'gemini',
+    'gemini_web': 'gemini',
+}
+
+def resolve_agent(agents, agent):
+    if agent in agents:
+        return agent
+    mapped = AGENT_ALIASES.get(agent) or str(agent).replace('-', '_')
+    return mapped if mapped in agents else agent
 
 def digest(value):
     if not isinstance(value, bytes):
@@ -159,7 +177,7 @@ def read_events(root,project):
 
 def access(mcp,event,agent):
     agents=mcp.load_policy().get('agents',{})
-    policy=agents.get(agent)
+    policy=agents.get(resolve_agent(agents,agent))
     if not policy or 'project' not in policy.get('allowed_scopes',[]):
         return 'deny'
     sensitivity=event.get('sensitivity','confidential')

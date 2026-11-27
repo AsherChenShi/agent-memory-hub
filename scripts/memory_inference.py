@@ -6,18 +6,23 @@ import urllib.parse
 import urllib.request
 
 from memory_episodes import clean_content, private_write
+from memory_review import scope_schema
 
 BACKENDS=('codex-task','api','local')
 
 
-def output_schema():
+def output_schema(strict=False):
     fields={name:{'type':'string'} for name in ('title','type','claim','reason','applicability','verification_kind','operation')}
     fields['operation']['enum']=['create','supersede','merge','retract']
     fields['type']['enum']=['pitfall','decision','procedural','knowledge_node','preference']
     fields['verification_kind']['enum']=['inferred','user_report','tool_observed']
     for name in ('target_ids','evidence_refs'):
         fields[name]={'type':'array','items':{'type':'string'}}
-    item={'type':'object','properties':fields,'required':list(fields),'additionalProperties':False}
+    required=list(fields)
+    if strict:
+        required.append('review_scope')
+    fields['review_scope']=scope_schema(strict=strict)
+    item={'type':'object','properties':fields,'required':required,'additionalProperties':False}
     return {'type':'object','properties':{'changes':{'type':'array','items':item}},
             'required':['changes'],'additionalProperties':False}
 
@@ -53,6 +58,8 @@ def authorize_remote(mcp,snapshot,config):
         clean_content(memory['body'])
         for key in ('title','applicability'):
             clean_content(memory['metadata'].get(key,''))
+        if 'review_scope' in memory['metadata']:
+            clean_content(json.dumps(memory['metadata']['review_scope'], ensure_ascii=False))
     if len(json.dumps(snapshot,ensure_ascii=False).encode())>config['max_input_bytes']:
         raise ValueError('remote inference input exceeds budget')
 
@@ -83,11 +90,15 @@ def api_infer(snapshot,config,endpoint=None,model=None):
     selected=model or section.get('model')
     if not selected:
         raise ValueError('configure api.model or pass --model for the API backend')
-    service,account,_=secret_backend.resolve(section['secret_ref'])
-    credential=secret_backend.keychain_get(service,account)
+    service,account,ref=secret_backend.resolve(section['secret_ref'])
+    effective=secret_backend.resolve_provider(ref=ref or {'provider':'macos-keychain'})
+    if effective=='macos-keychain':
+        credential=secret_backend.keychain_get(service,account)
+    else:
+        credential=secret_backend.get_backend(effective,ref).get(service,account,ref)
     payload={'model':selected,'instructions':SYSTEM,'input':json.dumps(snapshot,ensure_ascii=False),
         'store':False,'max_output_tokens':4096,
-        'text':{'format':{'type':'json_schema','name':'memory_plan','strict':True,'schema':output_schema()}}}
+        'text':{'format':{'type':'json_schema','name':'memory_plan','strict':True,'schema':output_schema(strict=True)}}}
     request=urllib.request.Request(destination,data=json.dumps(payload).encode(),
         headers={'Content-Type':'application/json','Authorization':'Bearer '+credential})
     try:
