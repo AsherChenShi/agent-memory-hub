@@ -4,6 +4,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python: Stdlib Only](https://img.shields.io/badge/Python-Stdlib%20Zero--Dep-3776AB.svg)](bin/agent-memory-mcp)
 
+**English** | [简体中文](README.zh-CN.md)
+
 **Git for Agent Memory** — a local-first, human-auditable memory and context governance layer shared across **Codex**, **Claude Code**, **Antigravity**, **Gemini CLI**, and any MCP client.
 
 One canonical memory vault you own in Markdown + Git, queried by every coding agent over MCP — instead of each tool locking your decisions and pitfalls inside a siloed black box.
@@ -168,7 +170,7 @@ bin/agent-memory-cli proposals approve <proposal_id>
 ### One-Command Client Wiring
 
 ```bash
-# Antigravity (IDE / App / agy CLI) — installs global plugin bundle (MCP + rules + skill)
+# Antigravity (IDE / App / agy CLI) — installs global plugin bundle (MCP + rules + skill + PreInvocation auto-recall hook)
 bin/agent-memory-cli startup plugin-sync
 
 # Gemini CLI — syncs managed section in ~/.gemini/GEMINI.md & merges ~/.gemini/settings.json

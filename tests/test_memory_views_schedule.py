@@ -91,7 +91,7 @@ class ViewsScheduleTests(unittest.TestCase):
 
     def test_document_links_and_runtime_entry_points_exist(self):
         import re
-        for relative in ('README.md','AGENTS.md','docs/index.md','docs/implementation-map.md','docs/local-memory-upgrade.md'):
+        for relative in ('README.md','README.zh-CN.md','AGENTS.md','docs/index.md','docs/implementation-map.md','docs/local-memory-upgrade.md'):
             file=foundation.ROOT/relative
             for target in re.findall(r'\]\(([^)#]+)(?:#[^)]*)?\)',file.read_text()):
                 if '://' not in target and not target.startswith('~'):

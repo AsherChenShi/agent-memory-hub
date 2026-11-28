@@ -82,6 +82,7 @@ required_dirs = %w[
 
 required_files = %w[
   README.md
+  README.zh-CN.md
   GEMINI.md
   .gitignore
   profile/user.md
@@ -234,7 +235,7 @@ check("no likely secret material committed") do
     # purpose-built scripts/secret_scan.py (pre-commit + indexer), which has
     # far fewer false positives. Real memory content is still scanned here.
     next if rel.start_with?("secrets/", "evals/")
-    next if rel == "README.md"
+    next if %w[README.md README.zh-CN.md].include?(rel)
     content = read(path)
     patterns.each do |pattern|
       findings << "#{path}: #{pattern.source}" if content.match?(pattern)
