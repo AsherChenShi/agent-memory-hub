@@ -112,6 +112,14 @@ class StartupTests(unittest.TestCase):
         )
         skill_text = (plugin_dir / 'skills/agent-memory/SKILL.md').read_text(encoding='utf-8')
         self.assertIn('name: agent-memory', skill_text)
+        hooks_cfg = json.loads((plugin_dir / 'hooks.json').read_text(encoding='utf-8'))
+        self.assertIn('agent-memory-auto-recall', hooks_cfg)
+        self.assertEqual(
+            hooks_cfg['agent-memory-auto-recall']['PreInvocation'][0]['command'],
+            'python3 ./hooks/auto_recall.py',
+        )
+        self.assertTrue((plugin_dir / 'hooks/auto_recall.py').exists())
+        self.assertIn('seen_source_ids', (plugin_dir / 'hooks/auto_recall.py').read_text(encoding='utf-8'))
         self.assertIn('agent = "antigravity"', (plugin_dir / 'rules/AGENTS.md').read_text(encoding='utf-8'))
         # Idempotent re-sync
         self.assertFalse(startup.plugin_sync(self.root, plugin_dir)['changed'])
