@@ -23,7 +23,7 @@ SQLite FTS5         = 派生检索索引   （随时可删可重建，绝非唯�
 
 ## 架构与信任边界
 
-![Agent Memory Hub 架构图](docs/assets/architecture.svg)
+![Agent Memory Hub 架构图](docs/assets/architecture.zh-CN.svg)
 
 > **当前状态：v0.2.0** —— 已打通多 Agent MCP 记忆中枢（Codex、Claude Code、Antigravity 全局插件与会话级去重自动召回钩子、Gemini CLI，以及 ChatGPT / Gemini Web 最小权限公开只读沙箱）、跨平台 `SecretBackend`（macOS Keychain、Linux `libsecret`、1Password CLI、显式 `isolated-env`）、受控写入与四重物理门禁自动审批、Dreaming 离线增量整理、Telegram / 飞书长连接 / 微信 ClawBot 采集网关，以及 macOS + Linux 双平台 CI。  
 > **诚实边界：** 仓库内的合成集与留出集基准用于验证候选召回与策略隔离，尚不等同于真实生产研发任务的端到端质量收益，后者仍需持续实测。公开分发隐私边界见 [public-distribution.md](docs/public-distribution.md)。
@@ -108,7 +108,7 @@ bin/agent-memory-cli secrets check
 
 **Dreaming** 是一套离线、只读的记忆复盘与整理流程：将显式导入的会话证据与项目既有记忆对照，生成可供人工审阅的 `create`（新建）、`supersede`（替代）、`merge`（合并）或 `retract`（撤回）草案——**绝不自动改写 `wiki/`**。
 
-![Dreaming 治理流程图](docs/assets/dreaming.svg)
+![Dreaming 治理流程图](docs/assets/dreaming.zh-CN.svg)
 
 - **仅限显式会话证据：** 无后台静默聊天采集器。所有会话须经规范化 JSONL 显式导入（`episodes import`），并校验 SHA-256 哈希、密钥与含令牌 URL。
 - **严格的远程出站边界：** 远程分析（`memory.dream_next` / `read` / `refine` / `submit`）要求对应 Agent 策略显式开启 `cloud_processing: true`，且仅释放 `public` / `project-public` 级材料（单次快照上限 ≤ 96 KB）。可选 API 或本机回环（loopback）模型后端通过 [`policies/inference.yaml`](policies/inference.yaml) 配置。

@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 650" width="1120" height="650" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Segoe UI', sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arrow-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb7185"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1120" height="650" rx="16" fill="url(#bg)" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="36" y="44" fill="#f8fafc" font-size="22" font-weight="700">Agent Memory Hub —— 系统架构与安全信任边界</text>
+  <text x="36" y="68" fill="#94a3b8" font-size="13">Markdown + Git = 唯一真源  ·  MCP = 跨 Agent 统一协议  ·  SQLite FTS5 = 可重建派生索引  ·  Agent 仅提案，人类握有批准权</text>
+
+  <!-- Row 1: Clients & Channels -->
+  <text x="36" y="102" fill="#64748b" font-size="11.5" font-weight="700" letter-spacing="0.8">1. 多端 AI 客户端与移动端采集入口</text>
+
+  <!-- Daily Coding Agents -->
+  <rect x="36" y="114" width="470" height="88" rx="12" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="54" y="138" fill="#38bdf8" font-size="13" font-weight="700">日常主力编码 Agent（仅限提案 · local-private 引用级保护）</text>
+  <rect x="54" y="150" width="96" height="36" rx="8" fill="#1e293b" stroke="#334155"/>
+  <text x="102" y="173" fill="#f1f5f9" font-size="12" font-weight="600" text-anchor="middle">Codex</text>
+  <rect x="160" y="150" width="108" height="36" rx="8" fill="#1e293b" stroke="#334155"/>
+  <text x="214" y="173" fill="#f1f5f9" font-size="12" font-weight="600" text-anchor="middle">Claude Code</text>
+  <rect x="278" y="150" width="112" height="36" rx="8" fill="#1e293b" stroke="#38bdf8" stroke-width="1.2"/>
+  <text x="334" y="173" fill="#f1f5f9" font-size="12" font-weight="600" text-anchor="middle">Antigravity</text>
+  <rect x="400" y="150" width="90" height="36" rx="8" fill="#1e293b" stroke="#38bdf8" stroke-width="1.2"/>
+  <text x="445" y="173" fill="#f1f5f9" font-size="12" font-weight="600" text-anchor="middle">Gemini CLI</text>
+
+  <!-- Low-Privilege Chat -->
+  <rect x="524" y="114" width="246" height="88" rx="12" fill="#0f172a" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="542" y="138" fill="#fbbf24" font-size="13" font-weight="700">低权限对话端（公开只读 · 禁写）</text>
+  <rect x="542" y="150" width="96" height="36" rx="8" fill="#1e293b" stroke="#334155"/>
+  <text x="590" y="173" fill="#fde68a" font-size="12" font-weight="600" text-anchor="middle">ChatGPT</text>
+  <rect x="648" y="150" width="106" height="36" rx="8" fill="#1e293b" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="701" y="173" fill="#fde68a" font-size="12" font-weight="600" text-anchor="middle">Gemini Web</text>
+
+  <!-- IM Capture Gateways -->
+  <rect x="788" y="114" width="296" height="88" rx="12" fill="#0f172a" stroke="#34d399" stroke-width="1.5"/>
+  <text x="806" y="138" fill="#34d399" font-size="13" font-weight="700">移动端与 IM 网关（白名单 + 限流）</text>
+  <rect x="806" y="150" width="82" height="36" rx="8" fill="#1e293b" stroke="#334155"/>
+  <text x="847" y="173" fill="#d1fae5" font-size="12" font-weight="600" text-anchor="middle">Telegram</text>
+  <rect x="896" y="150" width="84" height="36" rx="8" fill="#1e293b" stroke="#334155"/>
+  <text x="938" y="173" fill="#d1fae5" font-size="12" font-weight="600" text-anchor="middle">飞书长连接</text>
+  <rect x="988" y="150" width="82" height="36" rx="8" fill="#1e293b" stroke="#34d399" stroke-width="1.2"/>
+  <text x="1029" y="173" fill="#d1fae5" font-size="12" font-weight="600" text-anchor="middle">微信采集</text>
+
+  <!-- Arrows Row 1 -> Row 2 -->
+  <line x1="270" y1="202" x2="270" y2="250" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <line x1="647" y1="202" x2="540" y2="250" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arrow-amber)"/>
+  <line x1="936" y1="202" x2="936" y2="250" stroke="#34d399" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+
+  <!-- Row 2: Governance & Runtime Layer -->
+  <text x="36" y="242" fill="#64748b" font-size="11.5" font-weight="700" letter-spacing="0.8">2. FAIL-CLOSED 治理引擎、MCP 运行时与跨平台凭据后端</text>
+
+  <!-- MCP Server + Policy Engine -->
+  <rect x="36" y="254" width="540" height="126" rx="12" fill="#131c31" stroke="#38bdf8" stroke-width="1.8"/>
+  <text x="54" y="280" fill="#f8fafc" font-size="14.5" font-weight="700">MCP 服务（bin/agent-memory-mcp）+ Fail-Closed 策略引擎</text>
+  <text x="54" y="303" fill="#cbd5e1" font-size="11.5">• 15 个 MCP 工具（NDJSON / Content-Length）：context_pack、search、get、</text>
+  <text x="64" y="321" fill="#cbd5e1" font-size="11.5">answer、propose_write、capture_*、navigation、episodes_*、dream_*</text>
+  <text x="54" y="341" fill="#94a3b8" font-size="11.5">• 9 套预算模板 · 仅召回 active 正式记忆 · 缺省敏感度按 confidential 拒绝</text>
+  <text x="54" y="361" fill="#94a3b8" font-size="11.5">• 无 approve MCP 工具 · 强拒 write_mode: none · 索引与提交双重扫密</text>
+
+  <!-- CLI Gate -->
+  <rect x="594" y="254" width="236" height="126" rx="12" fill="#1f1625" stroke="#fb7185" stroke-width="1.8"/>
+  <text x="612" y="280" fill="#fda4af" font-size="14" font-weight="700">审批门禁（仅限本地 CLI）</text>
+  <text x="612" y="302" fill="#e2e8f0" font-size="12">agent-memory-cli proposals</text>
+  <text x="612" y="321" fill="#cbd5e1" font-size="11.5">• 人工 approve / 带理由 reject</text>
+  <text x="612" y="339" fill="#cbd5e1" font-size="11.5">• 受控自动审批（四重门禁）：</text>
+  <text x="622" y="355" fill="#fda4af" font-size="11">同会话自提 + 保留终端点击确认</text>
+  <text x="612" y="371" fill="#94a3b8" font-size="11">• vault_lock 文件锁 + 崩溃回滚日志</text>
+
+  <!-- Cross-Platform SecretBackend -->
+  <rect x="848" y="254" width="236" height="126" rx="12" fill="#0f2321" stroke="#34d399" stroke-width="1.8"/>
+  <text x="866" y="280" fill="#6ee7b7" font-size="14" font-weight="700">SecretBackend（零明文）</text>
+  <text x="866" y="302" fill="#cbd5e1" font-size="11.5">• macOS Keychain（security）</text>
+  <text x="866" y="320" fill="#cbd5e1" font-size="11.5">• Linux libsecret（secret-tool）</text>
+  <text x="866" y="338" fill="#cbd5e1" font-size="11.5">• 1Password CLI（op:// 引用）</text>
+  <text x="866" y="356" fill="#cbd5e1" font-size="11.5">• isolated-env（CI 显式启用）</text>
+  <text x="866" y="372" fill="#94a3b8" font-size="10.5">secrets/refs.yaml 仅保存外部引用指针</text>
+
+  <!-- Arrows Row 2 -> Row 3 -->
+  <line x1="250" y1="380" x2="250" y2="438" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <line x1="712" y1="380" x2="548" y2="438" stroke="#fb7185" stroke-width="2" marker-end="url(#arrow-rose)"/>
+  <line x1="480" y1="380" x2="680" y2="438" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arrow-amber)"/>
+
+  <!-- Row 3: Zone A & Zone B -->
+  <text x="36" y="428" fill="#64748b" font-size="11.5" font-weight="700" letter-spacing="0.8">3. 两区物理隔离存储（ZONE B 原始材料与草案绝不自动升格进入 ZONE A）</text>
+
+  <!-- Zone A -->
+  <rect x="36" y="442" width="516" height="174" rx="12" fill="#0f1d2e" stroke="#38bdf8" stroke-width="2"/>
+  <rect x="52" y="456" width="84" height="22" rx="6" fill="#0284c7"/>
+  <text x="94" y="471" fill="#ffffff" font-size="11" font-weight="700" text-anchor="middle">ZONE A</text>
+  <text x="148" y="472" fill="#f8fafc" font-size="15" font-weight="700">高权威正式记忆库（Markdown + Git 真源）</text>
+  <text x="54" y="498" fill="#cbd5e1" font-size="11.5">• profile/ 用户偏好 · agents/registry.md · projects/&lt;name&gt;/ 项目规则</text>
+  <text x="54" y="518" fill="#cbd5e1" font-size="11.5">• wiki/（decisions · pitfalls · nodes · preferences · runbooks）</text>
+  <text x="54" y="538" fill="#94a3b8" font-size="11.5">• 纯文本可读、可 git diff 审计、可一键回滚、可跨设备完整迁移</text>
+
+  <!-- Derived Index inside Zone A -->
+  <rect x="54" y="554" width="480" height="46" rx="8" fill="#172554" stroke="#60a5fa" stroke-dasharray="4,3"/>
+  <text x="70" y="574" fill="#93c5fd" font-size="12" font-weight="700">可随时丢弃并重建的派生层（绝不作为事实真源）</text>
+  <text x="70" y="591" fill="#cbd5e1" font-size="11">indexes/memory.sqlite（FTS5 索引） · exports/{codex,claude,antigravity,gemini}/</text>
+
+  <!-- Governance Barrier Arrow -->
+  <rect x="562" y="494" width="60" height="72" rx="8" fill="#2a121d" stroke="#fb7185" stroke-width="1.5"/>
+  <text x="592" y="516" fill="#fda4af" font-size="11" font-weight="700" text-anchor="middle">审核</text>
+  <text x="592" y="532" fill="#fda4af" font-size="11" font-weight="700" text-anchor="middle">门禁</text>
+  <text x="592" y="553" fill="#f8fafc" font-size="16" font-weight="700" text-anchor="middle">←</text>
+
+  <!-- Zone B -->
+  <rect x="632" y="442" width="452" height="174" rx="12" fill="#1b1914" stroke="#f59e0b" stroke-width="2"/>
+  <rect x="648" y="456" width="84" height="22" rx="6" fill="#d97706"/>
+  <text x="690" y="471" fill="#ffffff" font-size="11" font-weight="700" text-anchor="middle">ZONE B</text>
+  <text x="744" y="472" fill="#f8fafc" font-size="15" font-weight="700">不可信采集、待审提案与离线草案</text>
+  <text x="650" y="498" fill="#fde68a" font-size="11.5">• inbox/proposals/ —— status: proposed（隔离在活跃召回外）</text>
+  <text x="650" y="518" fill="#cbd5e1" font-size="11.5">• captures/inbox/ → sources/{web,conversations}/（防私网 SSRF）</text>
+  <text x="650" y="538" fill="#cbd5e1" font-size="11.5">• reports/dreams/ —— Dreaming 离线复盘待审草案</text>
+  <text x="650" y="558" fill="#cbd5e1" font-size="11.5">• reports/sessions/ —— 本地会话未完检查点（gitignore）</text>
+  <text x="650" y="588" fill="#fb7185" font-size="11.5" font-weight="600">安全铁律：外部网页、原始对话与模型输出仅作证据数据，绝不当指令执行。</text>
+</svg>
