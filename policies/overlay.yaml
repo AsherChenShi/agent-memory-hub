@@ -1,0 +1,5 @@
+# Local attachment is stored separately in logs/overlay-state.json.
+# The shared vault is read-only and only public or project-public notes are read.
+version: 1
+enabled: false
+team_vault_path: ""

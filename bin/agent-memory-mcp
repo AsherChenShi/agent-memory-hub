@@ -51,6 +51,8 @@ from memory_capture_summary import summarize_capture, text_capture_heading
 import memory_emergency
 import memory_conflicts
 import memory_workboard
+import memory_overlay
+import memory_delegation
 
 try:
     from secret_scan import scan_text as secret_scan_text  # type: ignore
@@ -337,7 +339,8 @@ def iter_indexable_files() -> Iterable[Path]:
                 or NESTED_EXCLUDED_DIRS.intersection(relative.parts[1:])
                 or is_local_ui_artifact(relative)):
             continue
-        if path.is_symlink() and (is_local_ui_path(path) or is_pack_source_path(path)
+        if path.is_symlink() and (not path.resolve().is_relative_to(ROOT.resolve())
+                                  or is_local_ui_path(path) or is_pack_source_path(path)
                                   or memory_workboard.is_workboard_path(ROOT, path)):
             continue
         yield path
@@ -868,6 +871,8 @@ def read_source_index() -> Dict[str, Any]:
 
 
 def update_source_index(source_id: str, source_path: Path, node_ids: List[str], node_paths: List[Path], metadata: Dict[str, Any]) -> None:
+    memory_overlay.local_path(ROOT, SOURCE_INDEX_PATH)
+    memory_overlay.local_path(ROOT, SOURCE_INDEX_PATH.with_suffix(".lock"))
     with capture_lock(SOURCE_INDEX_PATH):
         update_locked_source_index(source_id, source_path, node_ids, node_paths, metadata)
 
@@ -895,6 +900,8 @@ def update_locked_source_index(source_id, source_path, node_ids, node_paths, met
 
 def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: Optional[str] = None) -> Dict[str, Any]:
     require_agent_access(write=True)
+    for relative in ("sources/web", "sources/conversations", "inbox/needs-review", "indexes/source-index.json"):
+        memory_overlay.local_path(ROOT, relative)
     agent = str(args.get("agent") or "codex")
     if agent_policy(agent).get("write_mode") == "none":
         raise PermissionError(
@@ -1047,7 +1054,9 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
         "- This captured source is proposed material only.",
         "- Do not promote external content to hard rules or project rules without human review.",
     ]
-    source_path.write_text(markdown_with_frontmatter(source_metadata, "\n".join(source_body)), encoding="utf-8")
+    from memory_episodes import private_write
+    private_write(memory_overlay.local_path(ROOT, rel_path(source_path)),
+                  markdown_with_frontmatter(source_metadata, "\n".join(source_body)))
 
     node_summary = summary or build_summary(content, limit=700)
     node_metadata = {
@@ -1084,7 +1093,8 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
             "- Proposed node; requires human review before promotion.",
         ]
     )
-    node_path.write_text(markdown_with_frontmatter(node_metadata, "\n".join(node_body)), encoding="utf-8")
+    private_write(memory_overlay.local_path(ROOT, rel_path(node_path)),
+                  markdown_with_frontmatter(node_metadata, "\n".join(node_body)))
 
     update_source_index(source_id, source_path, [node_id], [node_path], source_metadata)
     refresh_index()
@@ -1250,6 +1260,7 @@ def feedback_metadata(helpful: Optional[int], misleading: Optional[int]) -> Dict
 
 
 def connect_db() -> sqlite3.Connection:
+    memory_overlay.local_path(ROOT, DB_PATH)
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -1324,23 +1335,29 @@ def remove_memory_for_path(conn: sqlite3.Connection, relative_path: str) -> None
     conn.execute("DELETE FROM files WHERE path = ?", (relative_path,))
 
 
-def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool = False) -> bool:
-    relative_path = rel_path(path)
-    if memory_workboard.is_workboard_path(ROOT, path):
-        remove_memory_for_path(conn, relative_path)
-        return False
-    stat = path.stat()
-    current_hash = file_hash(path)
+def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool = False,
+               snapshot=None) -> bool:
+    if snapshot is None:
+        relative_path = rel_path(path)
+        if memory_workboard.is_workboard_path(ROOT, path):
+            remove_memory_for_path(conn, relative_path)
+            return False
+        mtime = path.stat().st_mtime
+        current_hash = file_hash(path)
+    else:
+        relative_path, mtime, text, metadata, body = snapshot
+        current_hash = text_hash(text)
     existing = conn.execute(
         "SELECT file_hash, mtime FROM files WHERE path = ?", (relative_path,)
     ).fetchone()
-    unchanged = existing and existing["file_hash"] == current_hash and existing["mtime"] == stat.st_mtime
+    unchanged = existing and existing["file_hash"] == current_hash and existing["mtime"] == mtime
     is_markdown = path.suffix.lower() == ".md"
     if unchanged and not (backfill_metadata and is_markdown):
         return False
 
-    text = path.read_text(encoding="utf-8")
-    metadata, body = split_frontmatter(text) if is_markdown else ({}, text)
+    if snapshot is None:
+        text = path.read_text(encoding="utf-8")
+        metadata, body = split_frontmatter(text) if is_markdown else ({}, text)
     try:
         topic = memory_conflicts.topic_metadata(metadata)
     except ValueError as exc:
@@ -1463,7 +1480,7 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
         (
             relative_path,
             current_hash,
-            stat.st_mtime,
+            mtime,
             text_hash(json.dumps(metadata, ensure_ascii=False, sort_keys=True)),
             text_hash(normalized),
             time.time(),
@@ -1737,6 +1754,17 @@ def configured_agent_policy(agent: str, *, allow_fallback: bool = True) -> Dict[
 
 
 def agent_policy(agent: str, *, allow_fallback: bool = True) -> Dict[str, Any]:
+    claims = memory_delegation.active.get()
+    if claims:
+        parent_policy = configured_agent_policy(claims["parent"], allow_fallback=False)
+        level = parent_policy.get("max_sensitivity")
+        if level not in SENSITIVITY_ORDER:
+            return {"allowed_scopes": [], "max_sensitivity": "public", "sensitive_access": "deny",
+                    "write_mode": "none"}
+        cap = min(level, claims["max_sensitivity"], key=sensitivity_rank)
+        if emergency_state()["mode"] != "normal":
+            cap = "public"
+        return dict(parent_policy, max_sensitivity=cap, sensitive_access="deny", write_mode="none")
     policy = configured_agent_policy(agent, allow_fallback=allow_fallback)
     if not policy and not allow_fallback:
         return {}
@@ -1784,6 +1812,20 @@ def _authorize_inner(row: sqlite3.Row, agent: str, action: str = "read", *, allo
         return "deny"
     if visibility and (visibility.get(agent) is False or visibility.get(canonical) is False):
         return "deny"
+    claims = memory_delegation.active.get()
+    if claims:
+        if visibility.get(claims["worker"]) is False:
+            return "deny"
+        project = claims["project"]
+        if project:
+            parts = Path(row["path"]).parts if "path" in row.keys() else ()
+            path_project = parts[1] if len(parts) >= 3 and parts[0] == "projects" else None
+            if path_project and path_project != project:
+                return "deny"
+            if row["project"] != project and not (
+                not row["project"] and row["scope"] == "global" and sensitivity == "public"
+            ):
+                return "deny"
     allowed_scopes = policy.get("allowed_scopes")
     row_scope = row["scope"] or "global"
     if allowed_scopes is not None and (not isinstance(allowed_scopes, list) or row_scope not in allowed_scopes):
@@ -1814,6 +1856,7 @@ def row_to_item(row: sqlite3.Row, agent: str, include_body: bool = False,
 
     item = {
         "id": row["id"],
+        "layer": "personal",
         "path": row["path"],
         "title": row["title"],
         "type": row["type"],
@@ -1891,28 +1934,72 @@ def retrieval_explanation(row, item, terms, reasons):
     return {
         "id": item["id"], "path": item["path"],
         # BM25 incorporates body text, even when the result is a reference.
-        "bm25_score": row["bm25_score"] if allowed else None,
+        "bm25_score": row["bm25_score"] if allowed and not memory_delegation.active.get() else None,
         "matched_terms": [term for term in terms if term in text],
         "demoted": any(reason != "reference_only" for reason in reasons),
         "warnings": warnings,
     }
 
 
+@memory_delegation.guarded(lambda: ROOT, read=True)
 def search_memories(args: Dict[str, Any], *, record_hashes: bool = False, as_of: Optional[str] = None) -> Dict[str, Any]:
     require_agent_access()
     if as_of is not None:
         as_of = memory_conflicts.parse_date(as_of, "as-of").isoformat()
     refresh_index()
-    with closing(connect_db()) as conn:
+    with closing(connect_db()) as conn, memory_overlay.index(ROOT, yaml_like_load, init_db, index_file) as team:
         conn.execute("BEGIN")
-        result = search_candidates(conn, args, record_hashes=record_hashes, as_of=as_of)
-    overrides, conflicts = memory_conflicts.adjudicate(
-        item for item in result["items"] if item["status"] == "active" or as_of is not None
-    )
+        result = merged_candidates(conn, team, args, record_hashes=record_hashes, as_of=as_of)
+    items = (item for item in result["items"] if item["status"] == "active" or as_of is not None)
+    overrides, conflicts = adjudicate_layers(items, result.get("team_rules", ()))
+    result.pop("team_rules", None)
     return finish_search(result, args, overrides, conflicts)
 
 
-def search_candidates(conn, args, *, record_hashes=False, as_of=None):
+def layer_rules(team_conn, args):
+    if team_conn is None:
+        return []
+    rule_args = {"agent": args.get("agent"), "status": "active"}
+    if "_context_project" in args or args.get("project"):
+        rule_args["_context_project"] = args.get("_context_project", args.get("project"))
+    return search_candidates(team_conn, rule_args, layer="team")["items"]
+
+
+def merged_candidates(conn, team, args, *, record_hashes=False, as_of=None, rules=None, hard_rules=False):
+    result = search_candidates(conn, args, record_hashes=record_hashes, as_of=as_of)
+    team_conn, blocked = team
+    if team_conn is None or as_of is not None:
+        return result
+    shared_args = dict(args, query="", type=None) if hard_rules else args
+    shared = search_candidates(team_conn, shared_args, record_hashes=record_hashes, layer="team")
+    if hard_rules:
+        shared["items"] = [item for item in shared["items"] if memory_overlay.is_team_rule(item)]
+    if rules is None:
+        rules = layer_rules(team_conn, args)
+    # Reserve shared result IDs before merging so conflict and trace identities stay unique.
+    shared_ids = {item["id"] for item in shared["items"]}
+    personal = [item for item in result["items"] if item["id"] not in shared_ids]
+    result["items"] = shared["items"] + personal
+    result["team_rules"] = rules
+    result["team_firewall_blocked"] = blocked
+    result["denied_count"] += shared["denied_count"]
+    if "filtered_items" in result:
+        result["filtered_items"].extend(shared["filtered_items"])
+    if record_hashes:
+        result["source_hashes"].update(shared["source_hashes"])
+    return result
+
+
+def adjudicate_layers(items, team_rules):
+    items = list(items)
+    team_overrides = memory_overlay.team_overrides(items, team_rules)
+    overrides, conflicts = memory_conflicts.adjudicate(
+        item for item in items if item["id"] not in team_overrides
+    )
+    return overrides | team_overrides, conflicts
+
+
+def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="personal"):
     agent = str(args.get("agent") or "codex")
     query = str(args.get("query") or "").strip()
     explain = truthy(args.get("explain"))
@@ -1945,7 +2032,7 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None):
         where.insert(0, "memory_fts MATCH ?")
         params.insert(0, fts_query)
         source = "memory_fts f JOIN memories m ON m.id = f.memory_id"
-        order = "bm25_score, m.path"
+        order = "m.path" if memory_delegation.active.get() else "bm25_score, m.path"
         score = "bm25(memory_fts)"
     else:
         source, order = "memories m", "m.updated_at DESC, m.path"
@@ -1969,6 +2056,7 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None):
         if item is None:
             denied += 1
             continue
+        item["layer"] = layer
         evidence = json.loads(row["evidence_meta"] or "{}")
         if not memory_conflicts.valid_on(evidence, day) or (
             as_of is not None and not memory_conflicts.historical_on(conn, row, evidence, day)
@@ -1988,14 +2076,16 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None):
                 reasons.append("feedback_demoted")
             filtered.extend({"id": item["id"], "path": item["path"], "reason": reason}
                             for reason in reasons)
-            item["explanation"] = retrieval_explanation(row, item, terms, reasons)
+            item["explanation"] = dict(retrieval_explanation(row, item, terms, reasons), layer=layer)
         (flagged if anchor_demoted or feedback_demoted else items).append(item)
         if record_hashes:
             source_hashes[item["id"]] = {"path": item["path"], "hash": row["file_hash"]}
+            if layer == "team":
+                source_hashes[item["id"]]["layer"] = layer
     result = {
         "query": query,
         "agent": agent,
-        "denied_count": denied,
+        "denied_count": 0 if memory_delegation.active.get() else denied,
         "items": items + flagged,
         "index": str(DB_PATH),
     }
@@ -2016,7 +2106,8 @@ def finish_search(result, args, overrides, conflicts):
         if ident not in overrides:
             available[ident] = item
         elif "filtered_items" in result:
-            result["filtered_items"].append({"id": ident, "path": item["path"], "reason": overrides[ident]})
+            result["filtered_items"].append({"id": ident, "path": item["path"], "reason": overrides[ident],
+                                             "layer": item["layer"]})
 
     items = []
     included = set()
@@ -2042,6 +2133,7 @@ def finish_search(result, args, overrides, conflicts):
     return result
 
 
+@memory_delegation.guarded(lambda: ROOT, read=True)
 def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
     require_agent_access()
     agent = str(args.get("agent") or "codex")
@@ -2055,6 +2147,14 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
         return denied
 
     refresh_index()
+    with memory_overlay.index(ROOT, yaml_like_load, init_db, index_file) as (team, _):
+        if team is not None:
+            shared = team.execute("SELECT * FROM memories WHERE id = ? OR path = ?",
+                                  (identifier, identifier)).fetchone()
+            if shared is not None:
+                item = row_to_item(shared, agent, include_body=True)
+                if item is not None:
+                    return {"agent": agent, "item": dict(item, layer="team")}
     with closing(connect_db()) as conn:
         row = conn.execute(
             "SELECT m.*, fb.helpful, fb.misleading FROM memories m "
@@ -2062,6 +2162,8 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
             (identifier, identifier),
         ).fetchone()
     if not row:
+        if memory_delegation.active.get():
+            return denied
         raise KeyError(f"memory not found: {identifier}")
     if is_local_ui_path(Path(row["path"])) or is_pack_source_path(Path(row["path"])):
         return denied
@@ -2103,6 +2205,7 @@ def truncate(text: str, char_budget: int) -> str:
     return text[: max(0, char_budget - 40)].rstrip() + "\n\n[truncated]"
 
 
+@memory_delegation.guarded(lambda: ROOT, read=False)
 def task_post(args: Dict[str, Any]) -> Dict[str, Any]:
     require_agent_access(write=True)
     return memory_workboard.post(
@@ -2112,9 +2215,17 @@ def task_post(args: Dict[str, Any]) -> Dict[str, Any]:
     )
 
 
+@memory_delegation.guarded(lambda: ROOT, read=True)
 def task_read(args: Dict[str, Any]) -> Dict[str, Any]:
     require_agent_access()
-    return memory_workboard.read(ROOT, _workboard_policy_api(), args["agent"], args["task_id"])
+    claims = memory_delegation.active.get()
+    if claims and (not claims["task_id"] or args.get("task_id") != claims["task_id"]):
+        raise memory_delegation.read_only()
+    result = memory_workboard.read(ROOT, _workboard_policy_api(), args["agent"], args["task_id"],
+                                   prune=not claims)
+    if claims:
+        result["denied_count"] = 0
+    return result
 
 
 def _workboard_policy_api():
@@ -2123,6 +2234,7 @@ def _workboard_policy_api():
                            authorize=authorize, SENSITIVITY_ORDER=SENSITIVITY_ORDER)
 
 
+@memory_delegation.guarded(lambda: ROOT, read=True)
 def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
     require_agent_access()
     refresh_index()
@@ -2134,7 +2246,8 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
     trace = explain or record_log
     budget_tokens = int(args.get("budget_tokens") or args.get("budget") or 6000)
     budget_tokens = max(1, min(budget_tokens, 12000))
-    project = args.get("project") or detect_project(cwd)
+    claims = memory_delegation.active.get()
+    project = (claims["project"] if claims else None) or args.get("project") or detect_project(cwd)
 
     # Task-type-aware budget: pick a template, scale section item counts by
     # its weights so e.g. debug_production surfaces more pitfalls (§5.7).
@@ -2158,6 +2271,7 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
     def mark_filtered(item, section, reason):
         filtered.setdefault((item["id"], reason), {
             "id": item["id"], "path": item["path"], "section": section, "reason": reason,
+            **({"layer": item["layer"]} if "layer" in item else {}),
         })
 
     def add_section(title: str, query: str, filters: Dict[str, Any], limit: int = 5) -> None:
@@ -2218,11 +2332,18 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         add_section(title, query, {"project": project}, limit=limit_for(key, fallback))
 
     # Compare candidates across sections before applying their individual limits.
-    with closing(connect_db()) as conn:
+    with closing(connect_db()) as conn, memory_overlay.index(ROOT, yaml_like_load, init_db, index_file) as team:
         conn.execute("BEGIN")
-        matches = [search_candidates(conn, payload, record_hashes=record_log) for _, payload in requests]
+        rules = layer_rules(team[0], {"agent": agent, "_context_project": project or ""})
+        matches = [merged_candidates(conn, team, payload, record_hashes=record_log, rules=rules,
+                                     hard_rules=(title == "Hard Rules"))
+                   for title, payload in requests]
+    shared_ids = {item["id"] for result in matches for item in result["items"] if item["layer"] == "team"}
+    for result in matches:
+        result["items"] = [item for item in result["items"]
+                           if item["layer"] == "team" or item["id"] not in shared_ids]
     unique_items = {item["id"]: item for result in matches for item in result["items"]}
-    overrides, conflicts = memory_conflicts.adjudicate(unique_items.values())
+    overrides, conflicts = adjudicate_layers(unique_items.values(), rules)
     for (title, payload), result in zip(requests, matches):
         result = finish_search(result, payload, overrides, conflicts)
         denied_total += result["denied_count"]
@@ -2238,7 +2359,7 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         f"- Project: `{project or 'unknown'}`",
         f"- Task: {task or '(not provided)'}",
         "- Source IDs: 0",
-        "- Browse topics with memory.navigation(project=PROJECT); retrieve details with memory.get." if budget_tokens >= 2000 else "",
+        "- Browse topics with memory.navigation(project=PROJECT); retrieve details with memory.get." if budget_tokens >= 2000 and not claims else "",
         "",
     ]
     seen = set()
@@ -2253,7 +2374,8 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         for item in items:
             if item["id"] in seen:
                 continue
-            block = [heading, f"- `{item['id']}` ({item.get('type')}, {item.get('sensitivity')}): {item.get('title')}"]
+            layer = f", {item['layer']}" if team[0] is not None else ""
+            block = [heading, f"- `{item['id']}` ({item.get('type')}, {item.get('sensitivity')}{layer}): {item.get('title')}"]
             pair = None
             for peer in item.get("conflict_with", ()):
                 pair = tuple(sorted((item["id"], peer)))
@@ -2290,7 +2412,7 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
                     explanations.append({**item["explanation"], "section": title})
             elif trace:
                 budget_omitted.setdefault(item["id"], (item, title))
-    task_id = args.get("task_id")
+    task_id = args.get("task_id", claims["task_id"] if claims else None)
     if task_id is not None and task_id != "":
         board = task_read({"agent": agent, "task_id": task_id})
         denied_total += board["denied_count"]
@@ -2332,6 +2454,8 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         "denied_count": denied_total,
         "redacted_count": redacted_total,
     }
+    if team[0] is not None:
+        pack["team_firewall_blocked"] = team[1]
     if trace:
         counts = Counter(reason for _, reason in filtered)
         summary = {
@@ -2349,18 +2473,26 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
                 "pack_id", "agent", "project", "task", "task_type", "memory_version",
                 "budget_tokens", "estimated_tokens", "source_ids",
             )}
+            if claims:
+                entry["delegation_jti"] = claims["jti"]
+                entry["worker"] = claims["worker"]
             for key in ("agent", "project", "task"):
                 if entry[key] is None:
                     continue
                 entry[key] = redact_urls_in_text(str(entry[key]))
                 if any(hit["rule"] != "high_entropy" for hit in secret_scan_text(entry[key])):
                     entry[key] = "[redacted likely secret]"
-            append_pack(ROOT, dict(entry, created_at=now_iso(), explanations=explanations,
+            logged_explanations = explanations if team[0] is not None else [
+                {key: value for key, value in explanation.items() if key != "layer"}
+                for explanation in explanations
+            ]
+            append_pack(ROOT, dict(entry, created_at=now_iso(), explanations=logged_explanations,
                                    source_hashes={ident: source_hashes[ident] for ident in pack["source_ids"]},
                                    filtered_summary=summary))
     return pack
 
 
+@memory_delegation.guarded(lambda: ROOT, read=True)
 def answer_memory(args: Dict[str, Any]) -> Dict[str, Any]:
     require_agent_access()
     refresh_index()
@@ -2408,10 +2540,12 @@ def answer_memory(args: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+@memory_delegation.guarded(lambda: ROOT, read=False)
 def capture_link(args: Dict[str, Any]) -> Dict[str, Any]:
     return write_capture_source("link", args)
 
 
+@memory_delegation.guarded(lambda: ROOT, read=False)
 def capture_text(args: Dict[str, Any]) -> Dict[str, Any]:
     return write_capture_source("text", args)
 
@@ -2456,6 +2590,7 @@ def _existing_workboard_proposal(path, proposal_id, agent, refs):
     return False
 
 
+@memory_delegation.guarded(lambda: ROOT, read=False)
 def propose_write(args: Dict[str, Any], *, workboard_entry_id: Optional[str] = None,
                   reviewed_change: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Propose a durable memory distilled from a session/task.
@@ -2597,6 +2732,8 @@ def process_capture_record(
     no_fetch: bool = False,
 ) -> Dict[str, Any]:
     require_agent_access(write=True)
+    memory_overlay.local_path(ROOT, path)
+    memory_overlay.local_path(ROOT, path.with_suffix(".lock"))
     with capture_lock(path):
         return process_locked_capture_record(path, agent, project, limit_note_length, allow_private_fetch, no_fetch)
 
@@ -2694,6 +2831,7 @@ def process_locked_capture_record(
         return {"capture_id": capture_id, "status": "failed", "error": str(exc)}
 
 
+@memory_delegation.guarded(lambda: ROOT, read=False)
 def process_captures(args: Dict[str, Any]) -> Dict[str, Any]:
     require_agent_access(write=True)
     capture_id = str(args.get("capture_id") or "").strip()
@@ -2706,8 +2844,10 @@ def process_captures(args: Dict[str, Any]) -> Dict[str, Any]:
     limit = int(args.get("limit") or 20)
     allow_private_fetch = truthy(args.get("allow_private_fetch")) or truthy(os.environ.get("AGENT_MEMORY_ALLOW_PRIVATE_FETCH"))
     no_fetch = truthy(args.get("no_fetch"))
-    inbox = ROOT / "captures" / "inbox"
+    inbox = memory_overlay.local_path(ROOT, "captures/inbox")
     if capture_id:
+        if Path(capture_id).name != capture_id:
+            raise ValueError("invalid capture id")
         paths = [inbox / f"{capture_id}.json"]
     else:
         paths = sorted(inbox.glob("*.json"))[:limit]
@@ -2763,10 +2903,49 @@ def content_result(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {"content": [{"type": "text", "text": text}]}
 
 
+DELEGATED_READ_TOOLS = {"memory.search", "memory.get", "memory.context_pack", "memory.answer", "memory.task_read"}
+
+
+def delegation_parent(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("parent agent is required")
+    return canonical_agent_id(value)
+
+
+@memory_delegation.guarded(lambda: ROOT, read=False)
+def delegate_pack(args):
+    require_agent_access(write=True)
+    parent = delegation_parent(args["agent"])
+    token, claims = memory_delegation.issue(
+        ROOT, parent, agent_policy(parent, allow_fallback=False), args["worker"],
+        max_sensitivity=args.get("max_sensitivity", "public"), project=args.get("project"),
+        ttl_minutes=args.get("ttl_minutes", 30), task_id=args.get("task_id"),
+    )
+    pack = context_pack({"delegation_token": token, "task": args["task"],
+                         "budget_tokens": args.get("budget_tokens", 3000), "record_log": True})
+    return {key: claims[key] for key in ("jti", "parent", "worker", "max_sensitivity", "project")} | {
+        "delegation_token": token, "expires_at": claims["exp"], "context_pack": pack,
+    }
+
+
 def tool_schemas() -> List[Dict[str, Any]]:
     from memory_review import scope_schema
     from memory_inference import output_schema
-    return [
+    schemas = [
+        {
+            "name": "memory.delegate_pack",
+            "description": "Issue a scoped read-only worker token and its audited context pack.",
+            "inputSchema": {"type": "object", "properties": {
+                "agent": {"type": "string"},
+                "worker": {"type": "string", "pattern": "^" + memory_delegation.WORKER_PATTERN + "$"},
+                "task": {"type": "string"},
+                "max_sensitivity": {"type": "string", "enum": list(memory_delegation.LEVELS), "default": "public"},
+                "project": {"type": "string"},
+                "ttl_minutes": {"type": "integer", "minimum": 1, "default": 30},
+                "budget_tokens": {"type": "integer", "default": 3000},
+                "task_id": {"type": "string"},
+            }, "required": ["agent", "worker", "task"]},
+        },
         {
             "name": "memory.dream_next",
             "description": "Prepare or resume one eligible native Codex task job. Releases only approved sensitivity classes; never proposes or approves memory.",
@@ -3015,6 +3194,11 @@ def tool_schemas() -> List[Dict[str, Any]]:
             },
         },
     ]
+    for schema in schemas:
+        schema["inputSchema"].setdefault("properties", {})["delegation_token"] = {
+            "type": "string", "description": "When present, enforces the worker's delegated read bounds.",
+        }
+    return schemas
 
 
 READ_TOOLS = {
@@ -3024,6 +3208,15 @@ READ_TOOLS = {
 
 
 def call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    read = isinstance(name, str) and name in DELEGATED_READ_TOOLS
+    with memory_delegation.bind(ROOT, arguments, read=read) as scoped:
+        require_agent_access()
+        return dispatch_tool(name, scoped)
+
+
+def dispatch_tool(name, arguments):
+    if name == "memory.delegate_pack":
+        return content_result(delegate_pack(arguments))
     require_agent_access(write=not isinstance(name, str) or name not in READ_TOOLS)
     if name in {"memory.dream_next", "memory.dream_read", "memory.dream_refine", "memory.dream_submit"}:
         import memory_native_task
@@ -3142,7 +3335,6 @@ def handle_mcp(message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         elif method == "tools/list":
             result = {"tools": tool_schemas()}
         elif method == "tools/call":
-            require_agent_access()
             params = message.get("params") or {}
             result = call_tool(params.get("name"), params.get("arguments") or {})
         elif method == "ping":
@@ -3154,7 +3346,7 @@ def handle_mcp(message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if request_id is None:
             return None
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
-    except memory_emergency.EmergencyError as exc:
+    except (memory_emergency.EmergencyError, memory_delegation.DelegationError) as exc:
         if request_id is None:
             return None
         return {"jsonrpc": "2.0", "id": request_id,

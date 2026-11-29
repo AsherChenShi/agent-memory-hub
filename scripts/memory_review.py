@@ -194,7 +194,8 @@ def active_pool(conn, mcp, project, agent, remote_sensitivities=None):
         yield {"id": row["id"], "path": row["path"], "title": row["title"],
                "type": row["type"], "project": row["project"], "scope": row["scope"],
                "summary": row["summary"], "review_scope": evidence.get("review_scope"),
-               "file_hash": row["file_hash"]}
+               "file_hash": row["file_hash"],
+               **{key: evidence[key] for key in ("topic_key", "valid_from", "valid_until") if key in evidence}}
 
 
 def fts_matches(conn, mcp, queries, eligible_ids):
@@ -213,13 +214,13 @@ def fts_matches(conn, mcp, queries, eligible_ids):
     return hits
 
 
-def rank_candidates(conn, mcp, pool, queries, source=None, limit=10, *, expand=True):
+def rank_candidates(conn, mcp, pool, queries, source=None, limit=10, *, expand=True, min_score=0):
     source = describe_scope(source or {})
     # Bound work per call and keep different evidence events separate for ranking.
     queries = [query[:1600] for query in queries if query.strip()]
     inputs = [_features(query, 1600) for query in queries]
     titles = {_normalize(query).strip() for query in queries}
-    hits = fts_matches(conn, mcp, queries, {item["id"] for item in pool})
+    hits = fts_matches(conn, mcp, queries, {item["id"] for item in pool}) if conn is not None else set()
     query_topics = {topic for query in queries for topic in topic_hints(query)} if expand else set()
     source_subject = _normalize(source.get("subject", ""))
     if expand and source_subject in REVIEW_TOPICS:
@@ -267,6 +268,8 @@ def rank_candidates(conn, mcp, pool, queries, source=None, limit=10, *, expand=T
         relation, overlap = relationship(source, scope, same_subject)
         if overlap == "overlap":
             text_score += 0.15
+        if text_score < min_score:
+            continue
         candidate = {
             "id": item["id"], "path": item["path"], "type": item["type"],
             "title": item["title"], "scope": scope, "relation": relation,

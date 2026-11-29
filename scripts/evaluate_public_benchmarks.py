@@ -6,6 +6,7 @@ from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -33,16 +34,97 @@ AS_OF = re.compile(
     r"\b(?:as of|through|before)\s+(\d{4}-\d{2}-\d{2}|\d{1,2} [A-Za-z]+,? \d{4})\b",
     re.I,
 )
-# Only slots that are assumed to have one current value per speaker. Past,
-# hypothetical, negated and compound statements do not establish replacements.
-SLOTS = {
-    "residence": r"(?:(?:now|currently) )?(?:live|lives|am living|is living) in|(?:just )?moved to",
-    "employer": r"(?:(?:now|currently) )?(?:work|works|am working|is working) (?:at|for)",
-    "job-title": r"(?:my|their|his|her) (?:current |new )?job title is",
-    "project-name": r"(?:my|their|his|her) (?:current |new )?project name is",
-}
-VALUE = r"(?P<value>[\w][\w '&-]{0,63})[.!]?"
-COMPOUND = re.compile(r"\b(?:and|or|but|also|because|when|until|before|after|since|while|if|used|not)\b", re.I)
+SENTENCE_BOUNDARY = re.compile(r"(?<=[!?;])\s*|(?<=\.)\s+|\n+")
+TRANSITION = re.compile(r"(?:\b(?:and|but|so)\s+)?\b(?:by the way|actually),\s*|\s+[-–—]\s+", re.I)
+COORDINATION = re.compile(
+    r"(?:,?\s+(?:and|but|so)\s+|,\s+)(?=(?:I\b|[Mm]y\b|[A-Z][a-z]+\s+(?:is|lives|works|moved|has)\b))",
+)
+HYPOTHETICAL = re.compile(r"^\s*(?:(?:and|but|so),?\s+)?(?:if|unless|suppose|imagine|what if)\b", re.I)
+NONFACT = re.compile(
+    r"\b(?:if|unless|used to|back when|at the time|no longer|not|never|"
+    r"hop(?:e|ing) to|wish(?:ed)?|want(?:ed)? to|plan(?:ning)? to|going to|"
+    r"think(?:ing)? (?:of|about)|consider(?:ing)?|might|maybe|would|could)\b|n't\b",
+    re.I,
+)
+RELATIONS = {"mother": "mom", "father": "dad", "mom": "mom", "dad": "dad",
+             "husband": "husband", "wife": "wife", "partner": "partner",
+             "brother": "brother", "sister": "sister", "son": "son", "daughter": "daughter",
+             "grandmother": "grandmother", "grandfather": "grandfather"}
+RELATION = re.compile(rf"(?i:my ({'|'.join((*RELATIONS, 'friend', 'colleague', 'coworker', 'neighbor', 'neighbour'))})\b)"
+                      r"(?: ([A-Z][a-z]+(?:[-'][A-Z]?[a-z]+)*))?(?:'s)?\s+")
+NAMED_PERSON = re.compile(r"([A-Z][a-z]+(?:[-'][A-Z]?[a-z]+)*)(?:'s)?\s+")
+MODIFIERS = re.compile(r"\b(?:actually|also|currently|now|recently|just|already|finally)\s+", re.I)
+VALUE_TAIL = re.compile(
+    r",\s+(?:which|where|with|and|but|so|since)\b|\s+(?:because|but|although|"
+    r"since|while|which|for the past|as of|these days|last (?:week|month|year|weekend)|"
+    r"this (?:week|month|year|weekend)|\d+ (?:days?|weeks?|months?|years?) ago)\b",
+    re.I,
+)
+NUMBER_WORDS = dict(zip(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+    "seventeen eighteen nineteen twenty".split(), range(21),
+))
+NUMBER = rf"(?:[0-9]+(?:,[0-9]{{3}})*|{'|'.join(NUMBER_WORDS)})"
+NUMBER_WORDS.update(once=1, twice=2)
+MONEY = r"\$\s*(?P<value>(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)(?![.,][0-9])\b"
+DURATION = (r"(?:\d{1,3}:\d{2}(?::\d{2})?|"
+            r"(?:\d+(?:\.\d+)?\s*(?:hours?|hrs?|minutes?|mins?|seconds?|secs?)"
+            r"(?:\s+and\s+|\s+)?){1,3})")
+EVENT = r"(?:\d+(?:\.\d+)?\s*(?:k(?:m)?|miles?)\b|half[- ]marathon\b|marathon\b)"
+COUNT_END = r"(?=\s+(?:right now|so far|to date|in total|recently|since|last (?:week|month|year))\b|[,!;.]|$)"
+COUNT_CONTEXT = re.compile(
+    r"\b(?:tried|visited|recommend|suggest)\s+(?:any |some )?(?:good |new |different )?"
+    r"(?P<category>[\w '-]{1,48}?)(?=\s+(?:in|near|around|lately|recently)\b|[?.!,;]|$)", re.I,
+)
+READING_CONTEXT = re.compile(
+    r'\b(?:am|is|have been|has been|finished) reading\s+(?:about\s+[^"]*?\s+in\s+)?"([^"]{1,80})"', re.I,
+)
+READING_PAGE = re.compile(r"(?:am|is) (?:on|at) page\s+([0-9]+)\b", re.I)
+ADOPTION = r"(?:(?:am|is|(?:have|has) been|been|started) )?(?:using|switched to|adopted|uses?)\s+"
+
+# These patterns run on the predicate after subject resolution. Qualifiers
+# keep unrelated activities, counts, events and tool purposes in separate slots.
+STATE_RULES = tuple((slot, re.compile(pattern, re.I), normalizer) for slot, pattern, normalizer in (
+    ("residence", r"(?:lives? in|(?:(?:have|has) been|am|is) living in|(?:have |has )?(?:moved|relocated)"
+                  r" (?:back )?to)\s+(?P<value>.+)", "text"),
+    ("employer", r"(?:works?|(?:am|is|been) working|(?:have |has )?started working) (?:at|for)"
+                 r"\s+(?P<value>.+)", "text"),
+    ("job-title", r"(?:(?:current |new )?(?:job title|role) is(?: as)?|(?:was |got |been |have been |has been )?"
+                  r"promoted to|(?:am|is) working as|works? as)\s+(?P<value>.+)", "text"),
+    ("project-name", r"(?:current |active |new )?project(?: name)? is\s+(?P<value>.+)", "text"),
+    ("project-name", r"(?:am|is) working on (?:my |the )?(?:current |main )?project"
+                     r"(?: called| named)?[ :,]+\s*(?P<value>.+)", "text"),
+    ("favorite", r"(?:favorite|favourite)\s+(?P<qualifier>[\w -]{1,40}?)\s+is\s+(?P<value>.+)", "text"),
+    ("frequency", rf"(?:(?:(?:have|has) been|am|is|been) )?(?:do|doing|practi[cs](?:e|ing)|"
+                  rf"play(?:ing)?|tak(?:e|ing)|attend(?:ing)?)\s+(?P<qualifier>[\w '-]{{1,40}}?)"
+                  rf"(?:,\s+which is)?\s+(?P<value>{NUMBER}|once|twice)"
+                  r"(?: times?)? (?:a|per|each) week\b", "count"),
+    ("cumulative-count", rf"(?:(?:have|has) )?(?P<verb>tried|visited|added)\s+(?:out\s+)?(?P<value>{NUMBER})"
+                         rf"\s+(?:different |new )?(?P<qualifier>[\w '-]{{1,48}}?){COUNT_END}", "count"),
+    ("current-count", rf"(?:have(?: got)?|has(?: got)?|owns?|reached|(?:am|is) at)\s+"
+                      rf"(?:a total of\s+)?(?P<value>{NUMBER})\s+(?P<qualifier>[\w '-]{{1,48}}?){COUNT_END}", "count"),
+    ("team-size", rf"(?:lead|leads|manage|manages) a team of\s+(?P<value>{NUMBER})"
+                  r"\s+(?P<qualifier>[\w -]{1,40}?)(?=\s+(?:in|as|at)\b|[,.!;]|$)", "count"),
+    ("loan-preapproval", rf"(?:(?:have|has) )?(?:am |is |was |got |been |(?:have |has )been )?"
+                         rf"pre[- ]?approved\s+(?:for\s+)?(?:(?:a |an |the )?"
+                         r"(?:(?P<qualifier>auto|car|personal|student) )?(?:mortgage|loan)"
+                         rf"\s*(?:of |for |up to |at )?)?{MONEY}", "money"),
+    ("budget", rf"(?:current )?(?:(?P<qualifier>[\w -]{{1,30}}) )?budget "
+               rf"(?:is|was set at|of)\s+{MONEY}", "money"),
+    ("adopted-tool", ADOPTION + r"(?:an? |the |this )?(?:new |same )?"
+                     r"(?P<qualifier>[\w -]{0,35}?\b(?:app|tool|method|software))"
+                     r"(?:\s+called\s+|,\s+)(?P<value>[\w][\w '&-]*?)"
+                     r"(?=,|\s+(?:to|for|on)\s|$)", "text"),
+    ("adopted-tool", ADOPTION + r"(?P<value>[\w][\w '&-]{0,40}?)"
+                     r"\s+as (?:my |our |the |an? )?(?P<qualifier>[\w -]{0,35}?"
+                     r"\b(?:app|tool|method|software))\b", "text"),
+    ("adopted-tool", ADOPTION + r"(?P<value>[\w][\w '&-]{0,40}?)"
+                     r"\s+for (?P<qualifier>[\w -]{1,35}?)(?=\s+(?:now|these days)\b|[,;.!]|$)", "text"),
+))
+PERFORMANCE = re.compile(
+    r"\b(?P<kind>personal (?:best|record)|(?:target|goal) time)\b"
+    r"(?P<detail>[^;!?]{0,100})", re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -182,32 +264,156 @@ def locomo_questions(row, dialogs, recorded):
             yield Question(category, text, question_cutoff(text, recorded), gold)
 
 
-def state_fact(doc):
-    if not doc.speaker:
-        return None
-    for slot, verbs in SLOTS.items():
-        # First-person possessives are already the subject. Named observations
-        # need the dataset's speaker label to resolve the subject.
-        subject = re.escape(doc.speaker) + r"\s+" if slot in ("residence", "employer") else ""
-        if doc.speaker != "I" and not subject:
+def state_subject(clause, speaker):
+    clause = re.sub(r"^(?:(?:and|but|so|yes|oh|well|anyway)[, ]+\s*)+", "", clause, flags=re.I)
+    clause = re.sub(r"^speaking of [\w '-]+,\s*", "", clause, flags=re.I)
+    clause = re.sub(r"\bI'm\b", "I am", clause, flags=re.I)
+    clause = re.sub(r"\bI've\b", "I have", clause, flags=re.I)
+    clause = re.sub(r"^I am (?:happy|excited|pleased) to (?:say|report) that\s+", "", clause, flags=re.I)
+    if match := RELATION.match(clause):
+        relation, name = match.groups()
+        if name or relation.casefold() in RELATIONS:
+            owner = "name:" + name.casefold() if name else "relation:" + RELATIONS[relation.casefold()]
+            return owner, clause[match.end():]
+        return None, ""
+    if match := re.match(rf"(?:I|my|{re.escape(speaker)})(?:'s)?\s+", clause, re.I):
+        return "self", clause[match.end():]
+    if (match := NAMED_PERSON.match(clause)) and match[1].casefold() not in {
+        "he", "she", "they", "we", "it", "you", "who", "what", "where", "when", "how",
+    }:
+        return "name:" + match[1].casefold(), clause[match.end():]
+    return None, ""
+
+
+def text_value(value):
+    value = VALUE_TAIL.split(value, maxsplit=1)[0].strip(" \"'.,!-")
+    value = re.sub(r"^(?:the|an?)\s+", "", value, flags=re.I)
+    value = re.sub(r"\s+(?:right now|again|now|today|yesterday)$", "", value, flags=re.I)
+    # A list of alternatives or an unnamed replacement is not a single value.
+    if not 0 < len(value) <= 80 or re.search(
+        r"\bor\b|^(?:same|another|something|somewhere|it|them|this|that)\b", value, re.I,
+    ):
+        return ""
+    return " ".join(value.casefold().split())
+
+
+def count_category(value):
+    if not re.fullmatch(r"(?:[\w'-]+ ){0,4}[\w'-]+", value) or re.search(
+        r"\b(?:and|or|at|on|in|with|for|to|before|after|left|until|days?|weeks?|months?|years?)\b", value,
+    ):
+        return ""
+    if value in {"one", "ones", "them", "another", "of them"}:
+        return ""
+    # Handle common singular/plural variants without a lexical dependency.
+    return re.sub(r"(?<![sxu])s$", "", value)
+
+
+def duration_seconds(value):
+    if ":" in value:
+        seconds = 0
+        for unit in value.split(":"):
+            seconds = seconds * 60 + int(unit)
+        return str(seconds)
+    units = re.findall(r"(\d+(?:\.\d+)?)\s*([hms])", value, re.I)
+    total = sum(Decimal(amount) * {"h": 3600, "m": 60, "s": 1}[unit.lower()] for amount, unit in units)
+    return format(total.normalize(), "f")
+
+
+def predicate_facts(predicate, count_context="", reading_title=""):
+    predicate = MODIFIERS.sub("", predicate)
+    if nested := re.search(r"\b(?:where|that) I ((?:lead|manage) a team of\b.*)", predicate, re.I):
+        predicate = nested[1]
+    for slot, pattern, normalizer in STATE_RULES:
+        match = pattern.match(predicate)
+        if not match:
             continue
-        match = re.fullmatch(rf"{subject}(?:{verbs})\s+{VALUE}", doc.body.strip(), re.I)
-        if match and not COMPOUND.search(match["value"]):
-            speaker = sha256(doc.speaker.casefold().encode()).hexdigest()[:12]
-            return f"{slot}:{speaker}", match["value"].strip().casefold()
-    return None
+        fields = match.groupdict()
+        value = fields["value"]
+        qualifier = text_value(fields.get("qualifier") or "")
+        if normalizer == "count":
+            number = value.replace(",", "")
+            value = str(int(number)) if number.isdecimal() else str(NUMBER_WORDS[number.casefold()])
+            if slot in ("current-count", "cumulative-count", "team-size"):
+                if slot == "cumulative-count" and qualifier in {"one", "ones", "them", "of them"}:
+                    qualifier = count_context
+                qualifier = count_category(qualifier)
+                if not qualifier:
+                    continue
+                if slot == "cumulative-count":
+                    qualifier = fields["verb"].casefold() + ":" + qualifier
+        elif normalizer == "money":
+            value = format(Decimal(value.replace(",", "")).normalize(), "f")
+        else:
+            value = text_value(value)
+        if value:
+            yield slot, qualifier, value
+    if reading_title and (page := READING_PAGE.match(predicate)):
+        yield "reading-page", reading_title, str(int(page[1]))
+    if match := PERFORMANCE.search(predicate):
+        # Prefer the nearby event, including when the event precedes the time.
+        event = re.search(EVENT, match["detail"], re.I)
+        if not event:
+            event = next(reversed(list(re.finditer(EVENT, predicate[:match.start()], re.I))), None)
+        time = re.search(DURATION, match["detail"], re.I)
+        if event and time:
+            qualifier = re.sub(r"[\s-]+", "", event[0].casefold())
+            qualifier = re.sub(r"km$", "k", qualifier)
+            kind = "personal-best" if match["kind"].lower().startswith("personal") else "target-time"
+            yield kind, qualifier, duration_seconds(time[0])
+
+
+def state_facts(doc):
+    """Extract state from one attributed document with no access to scoring data."""
+    if not doc.speaker:
+        return frozenset()
+    facts = set()
+    count_context = reading_title = ""
+    for sentence in SENTENCE_BOUNDARY.split(doc.body.replace("’", "'")):
+        if sentence.rstrip().endswith("?"):
+            # A nearby explicit category can resolve "ones" in an assertion.
+            # The question itself never emits a fact.
+            if match := COUNT_CONTEXT.search(sentence):
+                count_context = match["category"].casefold()
+            continue
+        for part in TRANSITION.split(sentence):
+            if HYPOTHETICAL.match(part):
+                continue
+            for clause in COORDINATION.split(part):
+                clause = clause.strip(" ,.!;\t")
+                if NONFACT.search(clause):
+                    continue
+                owner, predicate = state_subject(clause, doc.speaker)
+                if owner is None:
+                    continue
+                if owner == "self" and (match := READING_CONTEXT.search(predicate)):
+                    reading_title = text_value(match[1])
+                for slot, qualifier, value in predicate_facts(
+                    predicate, count_context if owner == "self" else "", reading_title if owner == "self" else "",
+                ):
+                    identity = "\0".join((doc.speaker.casefold(), owner, qualifier))
+                    topic = f"{slot}:{sha256(identity.encode()).hexdigest()[:16]}"
+                    facts.add((topic, value))
+    return frozenset(facts)
 
 
 def governed_metadata(documents):
     metadata = {doc.id: {"valid_from": day(doc.recorded)} for doc in documents}
     slots = defaultdict(list)
+    document_facts = {}
     for doc in documents:
-        fact = state_fact(doc)
-        if fact:
-            topic, value = fact
-            metadata[doc.id]["topic_key"] = topic
+        facts = state_facts(doc)
+        if not facts:
+            continue
+        document_facts[doc.id] = facts
+        topics = sorted({topic for topic, _ in facts})
+        if len(topics) == 1:
+            metadata[doc.id]["topic_key"] = topics[0]
+        else:
+            metadata[doc.id]["topic_keys"] = topics
+        for topic, value in sorted(facts):
             slots[topic].append((doc, value))
-    for versions in slots.values():
+    replacements = defaultdict(dict)
+    for topic, versions in slots.items():
         previous = []
         by_day = defaultdict(list)
         for doc, value in sorted(versions, key=lambda pair: (pair[0].recorded, pair[0].id)):
@@ -218,20 +424,28 @@ def governed_metadata(documents):
             if len(values) != 1:
                 previous.extend(observed)
                 continue
-            successor, value = observed[-1]
+            value = next(iter(values))
             retained = []
             for old, old_value in previous:
-                if old_value == value:
+                successor = next((doc for doc, _ in reversed(observed) if doc.session != old.session), None)
+                if old_value == value or successor is None:
                     retained.append((old, old_value))
                     continue
-                metadata[old.id].update(
-                    status="superseded",
-                    superseded_by=successor.id,
-                    superseded_at=date.isoformat(),
-                    valid_until=(date - timedelta(days=1)).isoformat(),
-                )
-                metadata[successor.id].setdefault("supersedes", []).append(old.id)
+                replacements[old.id][topic, old_value] = (date, successor.id)
             previous = retained + observed
+    # A turn stays retrievable while any of its recognized states is current.
+    for ident, retired in replacements.items():
+        if retired.keys() != document_facts[ident]:
+            continue
+        date, successor = max(retired.values())
+        metadata[ident].update(
+            status="superseded",
+            superseded_by=successor,
+            superseded_at=date.isoformat(),
+            valid_until=(date - timedelta(days=1)).isoformat(),
+        )
+        metadata[successor]["approved_at"] = date.isoformat()
+        metadata[successor].setdefault("supersedes", []).append(ident)
     return metadata
 
 
@@ -243,8 +457,10 @@ def vault_rankings(documents, queries, *, metadata=None):
         with closing(mcp.connect_db()) as conn:
             mcp.init_db(conn)
             for doc in documents:
+                fields = {key: value for key, value in (metadata or {}).get(doc.id, {}).items()
+                          if key != "topic_keys"}
                 write_note(mcp, "wiki/decisions", doc.id, "Conversation evidence", doc.body,
-                           type="knowledge_node", **(metadata or {}).get(doc.id, {}))
+                           type="knowledge_node", **fields)
                 path = mcp.ROOT / "wiki/decisions" / f"{doc.id}.md"
                 mcp.index_file(conn, path)
             conn.commit()
@@ -304,7 +520,7 @@ def evaluate(groups):
         metadata = governed_metadata(documents)
         latest = max(day(doc.recorded) for doc in documents)
         coverage["documents"] += len(documents)
-        coverage["topic_tagged"] += sum("topic_key" in item for item in metadata.values())
+        coverage["topic_tagged"] += sum("topic_key" in item or "topic_keys" in item for item in metadata.values())
         coverage["superseded"] += sum(item.get("status") == "superseded" for item in metadata.values())
         coverage["scored_earlier_cutoffs"] += sum(cutoff < latest for _, cutoff in queries)
         for variant, overlay in (("baseline", None), ("governed", metadata)):

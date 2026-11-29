@@ -41,6 +41,9 @@ import secret_backend as sb  # noqa: E402
 import memory_changes
 import memory_conflicts
 import memory_emergency
+import memory_delegation
+import memory_overlay
+import memory_team_pr
 import memory_tiers
 from memory_episodes import vault_lock
 
@@ -855,9 +858,75 @@ def session_resume(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def add_overlay_delegation_parsers(groups):
+    overlay = groups.add_parser("overlay", help="Manage a read-only team vault")
+    actions = overlay.add_subparsers(dest="action", required=True)
+    for name in ("status", "attach", "detach"):
+        action = actions.add_parser(name)
+        action.add_argument("--json", action="store_true")
+        if name == "attach":
+            action.add_argument("team_vault_path")
+
+    delegation = groups.add_parser("delegation", help="Manage scoped worker tokens")
+    actions = delegation.add_subparsers(dest="action", required=True)
+    issue = actions.add_parser("issue")
+    issue.add_argument("--parent", required=True)
+    issue.add_argument("--worker", required=True)
+    issue.add_argument("--max-sensitivity", choices=memory_delegation.LEVELS, default="public")
+    issue.add_argument("--project")
+    issue.add_argument("--ttl-minutes", type=int, default=30)
+    issue.add_argument("--task-id")
+    verify = actions.add_parser("verify")
+    verify.add_argument("token")
+    revoke = actions.add_parser("revoke")
+    revoke.add_argument("identifier", metavar="jti_or_token")
+    revoke.add_argument("--reason", default="")
+    for action in (issue, verify, revoke):
+        action.add_argument("--json", action="store_true")
+
+
+def overlay_delegation_command(args):
+    mcp = _mcp()
+    try:
+        if args.group == "overlay":
+            if args.action == "status":
+                result = memory_overlay.status(ROOT, mcp.yaml_like_load)
+            else:
+                result = memory_overlay.configure(ROOT, mcp.yaml_like_load,
+                                                  getattr(args, "team_vault_path", None))
+        elif args.action == "issue":
+            mcp.require_agent_access(write=True)
+            parent = mcp.delegation_parent(args.parent)
+            token, claims = memory_delegation.issue(
+                ROOT, parent, mcp.agent_policy(parent, allow_fallback=False), args.worker,
+                max_sensitivity=args.max_sensitivity, project=args.project,
+                ttl_minutes=args.ttl_minutes, task_id=args.task_id,
+            )
+            result = dict(claims, delegation_token=token)
+        elif args.action == "verify":
+            result = memory_delegation.verify(ROOT, args.token)
+        else:
+            result = memory_delegation.revoke(ROOT, args.identifier, args.reason)
+    except (OSError, PermissionError, ValueError, RuntimeError) as exc:
+        if args.json:
+            _print({"error": getattr(exc, "code", "INVALID_ARGUMENT"), "message": str(exc)})
+        else:
+            print(str(exc), file=sys.stderr)
+        return 1
+    if args.json:
+        _print(result)
+    elif "delegation_token" in result:
+        print(result["delegation_token"])
+    else:
+        print(" ".join(f"{key}={value}" for key, value in result.items()))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-memory-cli")
     groups = parser.add_subparsers(dest="group", required=True)
+    add_overlay_delegation_parsers(groups)
+    memory_team_pr.add_parser(groups)
 
     secrets = groups.add_parser("secrets", help="Manage Keychain-backed secrets")
     sub = secrets.add_subparsers(dest="action", required=True)
@@ -1014,6 +1083,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.group in {"overlay", "delegation"}:
+        return overlay_delegation_command(args)
+    if args.group == "team":
+        return memory_team_pr.command(ROOT, _mcp(), args)
     if args.group == "emergency":
         return emergency_command(args)
     if args.group == "memory":

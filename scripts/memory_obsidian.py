@@ -13,6 +13,8 @@ import re
 import subprocess
 import time
 
+import memory_delegation
+import memory_overlay
 from memory_conflicts import active_canonical, conflict_groups
 from memory_episodes import private_write, vault_lock
 from memory_review import active_pool, rank_candidates
@@ -585,6 +587,24 @@ def data(root, mcp, resolve_approval_target, *, repo=None):
             return data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root)
 
 
+def overlay_snapshot(root, mcp):
+    settings = memory_overlay.status(root, mcp.yaml_like_load)
+    path = settings["team_vault_path"] or None
+    with memory_overlay.index(root, mcp.yaml_like_load, mcp.init_db, mcp.index_file) as (conn, blocked):
+        items = [] if conn is None else [
+            {**dict(row), "layer": "team", "stale_warning": None, "flagged": False,
+             "topic_key": json.loads(row["evidence_meta"] or "{}").get("topic_key")}
+            for row in conn.execute(f"""
+                SELECT {", ".join(NOTE_FIELDS)}, authority_level, updated_at, last_validated_at,
+                       summary, evidence_meta FROM memories WHERE status = 'active' ORDER BY path
+            """)
+        ]
+    for item in items:
+        del item["evidence_meta"]
+    return {"attached": settings["enabled"], "team_vault_path": path,
+            "team_memory_count": len(items), "team_firewall_blocked": blocked}, items
+
+
 def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root):
     rows_by_path = {row["path"]: row for row in conn.execute(
         """SELECT id, path, title, type, project, sensitivity, status, scope, agent_visibility,
@@ -600,12 +620,14 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root):
     active = [
         {**{field: row[field] for field in NOTE_FIELDS},
          **{field: row[field] for field in ("authority_level", "updated_at", "last_validated_at", "summary")},
-         "pack_id": active_by_path[row["path"]].meta.get("pack_id"),
+         "layer": "personal", "pack_id": active_by_path[row["path"]].meta.get("pack_id"),
          "topic_key": json.loads(row["evidence_meta"] or "{}").get("topic_key"),
          "recall_count": recalled[row["id"]], "last_recalled_at": last_recalled.get(row["id"]),
          **hygiene[row["path"]]}
         for row in active_rows
     ]
+    overlay, team_items = overlay_snapshot(root, mcp)
+    active.extend(team_items)
     levels = Counter(item["sensitivity"] for item in active)
     agents = agents_data(root, mcp)
     exposure = {}
@@ -655,7 +677,7 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root):
             "pending_by_tier": {tier: tiers[tier] for tier in ("L1", "L2", "L3")},
             "conflicts_count": len(conflicts), "flagged_count": flagged, "emergency_mode": emergency["mode"],
         },
-        "vault_status": status(root, mcp, notes),
+        "vault_status": status(root, mcp, notes), "overlay": overlay,
         "counts": {
             "active": len(active), "proposals": len(proposals), "captures": len(captures),
             "stale": sum(bool(item["stale_warning"]) for item in active),
@@ -669,10 +691,26 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root):
 
 
 def simulate_pack(mcp, args):
-    return mcp.context_pack({
+    request = {
         "agent": args.agent, "task": args.task, "project": args.project, "cwd": args.cwd,
         "budget_tokens": args.budget, "task_id": args.task_id, "explain": True, "record_log": False,
-    })
+    }
+    if args.delegation_sensitivity is None:
+        return mcp.context_pack(request)
+    project = args.project or mcp.detect_project(args.cwd or "")
+    worker = "obsidian-preview"
+    memory_delegation.validate_scope(worker, project or None, args.task_id)
+    preview = {
+        "parent": mcp.delegation_parent(args.agent), "worker": worker,
+        "max_sensitivity": args.delegation_sensitivity, "project": project or None,
+        "task_id": args.task_id, "write_mode": "none",
+    }
+    # Bind local, request-scoped claims without signing or issuing a token.
+    state = memory_delegation.active.set(preview)
+    try:
+        return mcp.context_pack(request)
+    finally:
+        memory_delegation.active.reset(state)
 
 
 def inspect_note(root, mcp, resolve_approval_target, id_or_path, *, repo=None):
@@ -796,6 +834,7 @@ def add_parser(groups):
     simulate.add_argument("--cwd")
     simulate.add_argument("--budget", type=int, default=6000)
     simulate.add_argument("--task-id")
+    simulate.add_argument("--delegation-sensitivity", choices=memory_delegation.LEVELS)
     simulate.add_argument("--json", action="store_true")
     inspect = sub.add_parser("inspect", help="Report a memory or proposal's governance metadata as JSON")
     inspect.add_argument("id_or_path")

@@ -59,14 +59,14 @@ def _save(path, entries):
         path.unlink(missing_ok=True)
 
 
-def _active_entries(path, now):
+def _active_entries(path, now, *, prune=True):
     try:
         entries = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return [], 0
     active = [entry for entry in entries if dt.datetime.fromisoformat(entry["expires_at"]) > now]
     expired = len(entries) - len(active)
-    if expired or not active:
+    if prune and (expired or not active):
         _save(path, active)
     return active, expired
 
@@ -133,16 +133,17 @@ def post(root, mcp, agent, task_id, note, sensitivity=None, ttl_hours=DEFAULT_TT
     return entry
 
 
-def read(root, mcp, agent, task_id, *, now=None):
+def read(root, mcp, agent, task_id, *, now=None, prune=True):
     _agent_policy(mcp, agent)
     path = _task_path(root, task_id)
     with vault_lock(root):
-        entries, _ = _active_entries(path, now if now is not None else _now())
+        entries, _ = _active_entries(path, now if now is not None else _now(), prune=prune)
     visible = []
     denied_count = 0
     for entry in entries:
         access = mcp.authorize({
             "scope": "project" if entry["project"] else "global",
+            "project": entry["project"],
             "status": "active",
             "sensitivity": entry["sensitivity"],
             "agent_visibility": None,

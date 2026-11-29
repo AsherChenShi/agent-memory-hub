@@ -171,7 +171,7 @@ function fixture() {
                     state.calls.push({ program, args: Array.from(args), options });
                     const reply = result => queueMicrotask(() => callback(null, JSON.stringify(result), ""));
                     if (args[1] === "obsidian" && args[2] === "simulate-pack") {
-                        reply(state.pack);
+                        reply(args.includes("--delegation-sensitivity") ? state.delegatedPack : state.pack);
                         return;
                     }
                     if (args[1] === "obsidian" && args[2] === "inspect") {
@@ -198,7 +198,7 @@ function fixture() {
                         state.counts.proposals = state.proposals.length;
                     }
                     const { counts, agents, exposure_by_agent, active_memories, proposals, captures,
-                        lineage, generated_at, vault_status, emergency, conflicts, timeline } = state;
+                        lineage, generated_at, vault_status, emergency, conflicts, timeline, overlay } = state;
                     const action_summary = {
                         pending_by_tier: Object.fromEntries(["L1", "L2", "L3"].map(
                             tier => [tier, proposals.filter(item => item.tier === tier).length])),
@@ -207,7 +207,7 @@ function fixture() {
                     };
                     reply({
                         counts, agents, exposure_by_agent, active_memories, proposals, captures,
-                        lineage, generated_at, vault_status, emergency, action_summary, conflicts, timeline,
+                        lineage, generated_at, vault_status, emergency, action_summary, conflicts, timeline, overlay,
                     });
                 } },
             };
@@ -500,6 +500,49 @@ test("recall debugger simulates with separate CLI arguments and renders explanat
     assert.match(root.textContent, /引用脱敏 2.*锚点降权 1.*超出预算 1/);
     assert.match(root.textContent, /omitted · Known Pitfalls · budget_exceeded/);
     assert.equal(root.find(node => node.tag === "script"), undefined);
+});
+
+test("active memories show an overlay chip and a read-only team badge", async () => {
+    const { root } = await openConsole(state => {
+        state.overlay = { attached: true, team_memory_count: 1, team_firewall_blocked: 2 };
+        state.active_memories = [{ ...privateNote, layer: "personal" }, {
+            id: "team-note", path: privateNote.path, title: "<b>团队记忆</b>",
+            type: "decision", sensitivity: "project-public", layer: "team",
+        }];
+    });
+    assert.match(root.find(el => el.cls === "amh-overlay").text, /Team overlay · 1 条 · 拦截 2 条/);
+    root.click("正式记忆巡检");
+    const teamRow = root.find(el => el.cls === "amh-row amh-team-row");
+    assert.match(teamRow.textContent, /<b>团队记忆<\/b>.*team/);
+    assert.equal(teamRow.find(el => el.tag === "b"), undefined);
+    assert.equal(teamRow.find(el => el.tag === "button"), undefined);
+    assert.equal(root.find(el => el.cls === "amh-badge" && el.text === "personal").text, "personal");
+});
+
+test("recall debugger compares baseline and capped delegation results in one run", async () => {
+    const { state, root } = await openConsole(state => {
+        state.pack = { content: "Agent results", budget_tokens: 6000, estimated_tokens: 300,
+            explanations: [], filtered_items: [], filtered_summary: {} };
+        state.delegatedPack = { ...state.pack, content: "Worker results", estimated_tokens: 200 };
+    });
+    root.click("召回调试台");
+    const task = root.find(el => el.tag === "textarea");
+    task.value = "Review the release";
+    task.dispatch("input");
+    const choice = root.find(el => el.tag === "label" && el.text === "委托降权模拟").firstElementChild;
+    assert.deepEqual(choice.children.map(option => [option.value, option.text]), [
+        ["", "无"], ["public", "委托卡: public"], ["project-public", "委托卡: project-public"],
+    ]);
+    choice.value = "project-public";
+    choice.dispatch("change");
+    root.click("模拟召回");
+    await turn();
+    assert.equal(state.calls.length, 3);
+    assert.deepEqual(state.calls[2].args.slice(-3), ["--delegation-sensitivity", "project-public", "--json"]);
+    assert.deepEqual(state.calls[1].args.slice(0, -1), state.calls[2].args.slice(0, -3));
+    const comparison = root.find(el => el.cls === "amh-comparison");
+    assert.match(comparison.children[0].textContent, /Agent 权限.*Agent results/);
+    assert.match(comparison.children[1].textContent, /委托卡: project-public.*Worker results/);
 });
 
 test("each conflict action requires confirmation and creates a proposal through conflicts resolve", async () => {

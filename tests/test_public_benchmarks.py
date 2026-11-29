@@ -1,5 +1,6 @@
 """Offline adapter, retrieval, cache and CLI regressions for the public benchmark."""
 
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime
 from io import BytesIO
@@ -14,6 +15,24 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import evaluate_public_benchmarks as benchmark
+
+
+class IndexSource(Mapping):
+    """Fail if an indexing adapter reaches for anything outside its source fields."""
+
+    def __init__(self, **fields):
+        self.fields = fields
+
+    def __getitem__(self, key):
+        if key not in self.fields:
+            raise AssertionError(f"Unexpected indexing input field {key!r}")
+        return self.fields[key]
+
+    def __iter__(self):
+        return iter(self.fields)
+
+    def __len__(self):
+        return len(self.fields)
 
 
 class PublicBenchmarksTest(unittest.TestCase):
@@ -77,6 +96,93 @@ class PublicBenchmarksTest(unittest.TestCase):
         meta = benchmark.governed_metadata(same_day)
         self.assertEqual(meta[docs[0].id]["topic_key"], meta[docs[1].id]["topic_key"])
         self.assertTrue(all("status" not in item for item in meta.values()))
+
+    def test_indexing_and_multiclause_chain_work_with_only_source_fields(self):
+        texts = (
+            "I've been unpacking and meeting neighbors. By the way, I live in Cedar Bay; it's quiet.",
+            "What if I moved to Pines? Actually, I moved to Birch Point, and I like it here.",
+            "By the way, I now live in Maple Hill. I'm hoping to move to Oak Bay one day.",
+        )
+        row = IndexSource(
+            haystack_dates=[f"2024/01/0{date} (Mon) 09:00" for date in (1, 3, 5)],
+            haystack_session_ids=["early", "middle", "late"],
+            haystack_sessions=[[IndexSource(role="user", content=text)] for text in texts],
+        )
+        docs = benchmark.longmemeval_documents(row)
+        meta = benchmark.governed_metadata(list(reversed(docs)))
+        self.assertEqual(len({item["topic_key"] for item in meta.values()}), 1)
+        old, middle, current = (meta[doc.id] for doc in docs)
+        self.assertEqual([old["status"], middle["status"]], ["superseded", "superseded"])
+        self.assertEqual([old["superseded_by"], middle["superseded_by"]], [docs[1].id, docs[2].id])
+        self.assertEqual([middle["supersedes"], current["supersedes"]], [[docs[0].id], [docs[1].id]])
+        self.assertEqual([old["valid_until"], middle["valid_until"]], ["2024-01-02", "2024-01-04"])
+        self.assertEqual([middle["approved_at"], current["approved_at"]], ["2024-01-03", "2024-01-05"])
+        self.assertNotIn("status", current)
+        rankings = benchmark.vault_rankings(docs, [
+            ("live moved", "2024-01-02"), ("live moved", "2024-01-03"), ("live moved", "2024-01-06"),
+        ], metadata=meta)
+        self.assertEqual(rankings, [[doc.id] for doc in docs])
+        same_session = benchmark.governed_metadata([docs[0], replace(docs[1], session=docs[0].session)])
+        self.assertTrue(all("status" not in item for item in same_session.values()))
+
+    def test_state_domains_normalize_values_and_keep_distinct_subjects(self):
+        def facts(body, speaker="I"):
+            return dict(benchmark.state_facts(benchmark.Document("example", "session", datetime(2024, 1, 1),
+                                                                  body, speaker)))
+
+        for texts, slot, values in (
+            (("I live in Cedar Bay.", "I moved to Birch Point."), "residence", ["cedar bay", "birch point"]),
+            (("My neighbor Rachel moved to Cedar Bay.", "Rachel lives in Birch Point."),
+             "residence", ["cedar bay", "birch point"]),
+            (("My mother moved back to Cedar Bay.", "My mom is living in Birch Point."),
+             "residence", ["cedar bay", "birch point"]),
+            (("I work at Cedar Labs.", "I started working for Birch Works."), "employer", ["cedar labs", "birch works"]),
+            (("My job title is Engineer.", "I got promoted to Team Lead."), "job-title", ["engineer", "team lead"]),
+            (("I set a personal best time in a 5K run with a time of 27:12.",
+              "I finished a 5 km run with a personal best of 26 minutes and 30 seconds."),
+             "personal-best", ["1632", "1590"]),
+            (("My target time for the 10K is 50:00.", "My goal time for the 10K is 49 minutes."),
+             "target-time", ["3000", "2940"]),
+            (("I've been doing yoga twice a week.", "I practice yoga three times per week."), "frequency", ["2", "3"]),
+            (("I've tried four different cafes so far.", "I've tried 5 cafes so far."), "cumulative-count", ["4", "5"]),
+            (("I've visited 12 museums.", "I visited thirteen museums."), "cumulative-count", ["12", "13"]),
+            (("I got pre-approved for $350,000.", "I'm pre-approved for a mortgage up to $400,000.00."),
+             "loan-preapproval", ["350000", "400000"]),
+            (("My budget is $300.", "My current budget is $400."), "budget", ["300", "400"]),
+            (("I'm using a new grocery list app called Meal Map.", "I switched to List Pad as my grocery list app."),
+             "adopted-tool", ["meal map", "list pad"]),
+            (("My active project is Beacon.", "My new project name is Relay."), "project-name", ["beacon", "relay"]),
+            (("My favorite tea is Earl Grey.", "My favourite tea is mint."), "favorite", ["earl grey", "mint"]),
+            (("I have 1,400 followers.", "I now have 1500 followers."), "current-count", ["1400", "1500"]),
+        ):
+            with self.subTest(slot=slot, old=texts[0]):
+                old, new = (facts(text) for text in texts)
+                self.assertEqual(old.keys(), new.keys())
+                self.assertEqual(len(old), 1)
+                self.assertTrue(next(iter(old)).startswith(slot + ":"))
+                self.assertEqual([*old.values(), *new.values()], values)
+        owners = ("I live in Cedar Bay.", "My mom lives in Cedar Bay.", "My friend Rachel lives in Cedar Bay.")
+        self.assertEqual(len(set().union(*(facts(text) for text in owners))), 3)
+        self.assertEqual(len(set(facts(owners[0])) | set(facts(owners[0], "Speaker A"))), 2)
+        self.assertEqual(facts("If I move to Cedar Bay, I work at Cedar Labs. Where do I live? "
+                               "I'm not working for Birch Works. I'm hoping to do yoga twice a week. "
+                               "She moved to Cedar Bay. My mom is using the same grocery list app as me."), {})
+
+    def test_mixed_turn_remains_available_until_all_extracted_states_are_replaced(self):
+        docs = [
+            benchmark.Document("old", "first", datetime(2024, 1, 1),
+                               "I live in Cedar Bay, and I do yoga twice a week.", "I"),
+            benchmark.Document("move", "second", datetime(2024, 1, 3), "I moved to Birch Point.", "I"),
+            benchmark.Document("exercise", "third", datetime(2024, 1, 5), "I do yoga three times a week.", "I"),
+        ]
+        meta = benchmark.governed_metadata(docs)
+        self.assertEqual(len(meta["old"]["topic_keys"]), 2)
+        self.assertEqual(meta["old"]["valid_until"], "2024-01-04")
+        self.assertEqual(meta["old"]["superseded_by"], "exercise")
+        self.assertEqual(meta["exercise"]["supersedes"], ["old"])
+        self.assertEqual(benchmark.vault_rankings(docs, [
+            ("yoga times", "2024-01-04"), ("yoga times", "2024-01-05"),
+        ], metadata=meta), [["old"], ["exercise"]])
 
     def test_cli_emits_json_without_accessing_cache(self):
         with TemporaryDirectory() as directory:

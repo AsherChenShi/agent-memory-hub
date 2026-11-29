@@ -3,6 +3,7 @@
 # Runtime indexes are derived from Markdown and can be rebuilt.
 indexes/*.sqlite
 indexes/*.sqlite-*
+indexes/*.key
 indexes/source-index.json
 indexes/vectors/*
 !indexes/vectors/.gitkeep

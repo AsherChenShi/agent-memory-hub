@@ -2,11 +2,13 @@ import contextlib
 from datetime import datetime
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -214,6 +216,75 @@ class ObsidianTests(unittest.TestCase):
         self.assertGreater(limited["filtered_summary"]["budget_omitted_count"], 0)
         self.assertEqual("", limited["content"])
         self.assertEqual(before, log.read_bytes())
+
+    def test_cli_data_reports_runtime_and_environment_team_overlay(self):
+        self.install_cli()
+        self.memory("personal")
+        empty = {"attached": False, "team_vault_path": None, "team_memory_count": 0,
+                 "team_firewall_blocked": 0}
+        with mock.patch.dict(os.environ, {"AGENT_MEMORY_TEAM_VAULT": ""}):
+            self.assertEqual(empty, self.command("obsidian", "data")["overlay"])
+            with tempfile.TemporaryDirectory() as folder:
+                team = Path(folder).resolve()
+                (team / "wiki/nodes").mkdir(parents=True)
+                for ident, sensitivity, status in (
+                    ("shared", "project-public", "active"),
+                    ("private-team", "local-private", "active"),
+                    ("proposed-team", "public", "proposed"),
+                ):
+                    (team / "wiki/nodes" / f"{ident}.md").write_text(self.m.markdown_with_frontmatter(
+                        dict(id=ident, title=ident, type="decision", sensitivity=sensitivity, status=status),
+                        "Team note",
+                    ))
+                before = sorted((path.relative_to(team), path.read_bytes()) for path in team.rglob("*.md"))
+                expected = {"attached": True, "team_vault_path": str(team), "team_memory_count": 1,
+                            "team_firewall_blocked": 1}
+                with mock.patch.dict(os.environ, {"AGENT_MEMORY_TEAM_VAULT": str(team)}):
+                    data = self.command("obsidian", "data")
+                self.assertEqual(expected, data["overlay"])
+                self.assertEqual({"agents_registry": "personal", "personal": "personal", "shared": "team"},
+                                 {item["id"]: item["layer"] for item in data["active_memories"]})
+                self.assertEqual(3, data["counts"]["active"])
+                self.command("overlay", "attach", str(team), "--json")
+                self.assertEqual(expected, self.command("obsidian", "data")["overlay"])
+                self.assertEqual(before, sorted((p.relative_to(team), p.read_bytes()) for p in team.rglob("*.md")))
+                self.command("overlay", "detach", "--json")
+                self.assertEqual(empty, self.command("obsidian", "data")["overlay"])
+
+    def test_cli_delegation_preview_caps_personal_and_team_recall_without_issuing_token(self):
+        self.install_cli()
+        self.memory("public", "ours", "project")
+        self.memory("shared", "ours", "project", sensitivity="project-public")
+        self.memory("personal-private", "ours", "project", sensitivity="local-private")
+        self.memory("foreign", "other", "project")
+        args = ("obsidian", "simulate-pack", "--agent", "codex", "--task", "memory overview sharedneedle",
+                "--project", "ours", "--json")
+        with tempfile.TemporaryDirectory() as folder:
+            team = Path(folder).resolve()
+            note = team / "wiki/nodes/team-public.md"
+            note.parent.mkdir(parents=True)
+            note.write_text(self.m.markdown_with_frontmatter(
+                dict(id="team-public", title="memory overview sharedneedle", sensitivity="public",
+                     scope="global", type="decision"), "Team note",
+            ))
+            with mock.patch.dict(os.environ, {"AGENT_MEMORY_TEAM_VAULT": str(team)}):
+                full = self.command(*args)
+                public = self.command(*args, "--delegation-sensitivity", "public")
+                project = self.command(*args, "--delegation-sensitivity", "project-public")
+                parent_capped = self.command(
+                    *args[:3], "chatgpt", *args[4:], "--delegation-sensitivity", "project-public",
+                )
+        fixtures = {"public", "shared", "personal-private", "team-public", "foreign"}
+        self.assertEqual(fixtures - {"foreign"}, fixtures.intersection(full["source_ids"]))
+        self.assertEqual({"public", "team-public"}, fixtures.intersection(public["source_ids"]))
+        self.assertEqual({"public", "shared", "team-public"}, fixtures.intersection(project["source_ids"]))
+        self.assertEqual({"team-public": "team", "public": "personal"},
+                         {item["id"]: item["layer"] for item in public["explanations"] if item["id"] in fixtures})
+        self.assertNotIn("shared", parent_capped["source_ids"])
+        self.assertNotIn("personal-private", json.dumps(project))
+        self.assertFalse((self.root / "logs/packs.ndjson").exists())
+        self.assertFalse((self.root / "logs/delegation-revoked.json").exists())
+        self.assertEqual([], list((self.root / "indexes").glob("*.key")))
 
     def test_cli_inspect_reports_policy_recalls_feedback_anchors_and_lineage(self):
         self.install_cli()

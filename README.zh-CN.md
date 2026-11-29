@@ -199,6 +199,8 @@ bin/agent-memory-cli init --yes --with-packs all
 
 ---
 
+需要通过 Pull Request 审核团队记忆时，请参阅[一小时团队接入指南](docs/team-onboarding-1h.md)。
+
 ## 仓库目录结构
 
 ```text

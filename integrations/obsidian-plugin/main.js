@@ -251,7 +251,7 @@ class GovernanceView extends ItemView {
         this.activeFilters = noteFilters();
         this.agent = "codex";
         this.access = "";
-        this.debugFields = { task: "", agent: "codex", project: "", cwd: "", budget: "6000" };
+        this.debugFields = { task: "", agent: "codex", project: "", cwd: "", budget: "6000", delegation: "" };
         this.debugResult = null;
         this.debugError = "";
         this.debugBusy = false;
@@ -334,6 +334,10 @@ class GovernanceView extends ItemView {
             ? `Vault ${data.vault_status.views_synced ? "已生成总览" : "待同步"} · ${new Date(data.generated_at).toLocaleString()}`
             : "本地治理数据暂不可用";
         header.createDiv({ cls: "amh-muted", text: subtitle, attr: { role: "status" } });
+        if (data?.overlay?.attached) {
+            const { team_memory_count: count, team_firewall_blocked: blocked } = data.overlay;
+            header.createDiv({ cls: "amh-overlay", text: `Team overlay · ${count} 条 · 拦截 ${blocked} 条` });
+        }
         const actions = header.createDiv({ cls: "amh-actions" });
         button(actions, "🔄 刷新数据", () => this.reload(true), "amh-button mod-cta").disabled = this.busy;
         this.graphButton(actions, "🕸️ 打开 6 色关系图谱");
@@ -546,15 +550,28 @@ class GovernanceView extends ItemView {
             });
             input.addEventListener("input", () => { this.debugFields[key] = input.value; });
         }
+        const delegation = controls.createEl("label", { text: "委托降权模拟" }).createEl("select");
+        for (const [value, text] of [["", "无"], ["public", "委托卡: public"],
+            ["project-public", "委托卡: project-public"]]) {
+            delegation.createEl("option", { value, text });
+        }
+        delegation.value = this.debugFields.delegation;
+        delegation.addEventListener("change", () => { this.debugFields.delegation = delegation.value; });
         button(parent, this.debugBusy ? "正在模拟…" : "▶ 模拟召回", () => this.simulateRecall(),
             "amh-button mod-cta").disabled = this.debugBusy || !agent.value;
         if (this.debugError) parent.createDiv({ cls: "amh-error", text: this.debugError, attr: { role: "alert" } });
-        if (this.debugResult) this.renderPack(parent, this.debugResult);
+        if (this.debugResult?.delegated) {
+            const comparison = parent.createDiv({ cls: "amh-comparison" });
+            this.renderPack(comparison.createDiv(), this.debugResult.full, "Agent 权限");
+            this.renderPack(comparison.createDiv(), this.debugResult.delegated, `委托卡: ${this.debugResult.cap}`);
+        } else if (this.debugResult) {
+            this.renderPack(parent, this.debugResult.full);
+        }
     }
 
     async simulateRecall() {
         if (this.debugBusy) return;
-        const { agent, task, project, cwd, budget } = this.debugFields;
+        const { agent, task, project, cwd, budget, delegation } = this.debugFields;
         this.debugResult = null;
         if (!task.trim() || !Number.isInteger(Number(budget)) || Number(budget) < 1 || Number(budget) > 12000) {
             this.debugError = "请填写任务，并输入 1 到 12000 的整数预算。";
@@ -569,7 +586,11 @@ class GovernanceView extends ItemView {
                 "--budget", String(Number(budget))];
             if (project.trim()) args.push(`--project=${project.trim()}`);
             if (cwd.trim()) args.push(`--cwd=${cwd.trim()}`);
-            this.debugResult = await this.plugin.cli(...args, "--json");
+            const full = await this.plugin.cli(...args, "--json");
+            const delegated = delegation
+                ? await this.plugin.cli(...args, "--delegation-sensitivity", delegation, "--json")
+                : null;
+            this.debugResult = { full, delegated, cap: delegation };
         } catch (error) {
             this.debugError = error.message;
         } finally {
@@ -578,10 +599,10 @@ class GovernanceView extends ItemView {
         }
     }
 
-    renderPack(parent, pack) {
+    renderPack(parent, pack, title = "Context Pack") {
         const { budget_tokens: limit, estimated_tokens: used } = pack;
         const usage = `预算用量 ${used} / ${limit}`;
-        parent.createEl("h2", { text: "Context Pack" });
+        parent.createEl("h2", { text: title });
         parent.createDiv({ cls: "amh-muted", text: usage });
         parent.createEl("progress", { cls: "amh-budget", attr: {
             "aria-label": usage, max: String(limit), value: String(used),
@@ -712,9 +733,17 @@ class GovernanceView extends ItemView {
         this.filterNotes(parent, this.data.active_memories, this.activeFilters, (list, notes) => {
             for (const item of notes) {
                 const card = list.createEl("article", { cls: "amh-card amh-active-card" });
-                const row = button(card, "", () => this.openNote(item.path), "amh-row");
+                const team = item.layer === "team";
+                const row = team ? card.createDiv({ cls: "amh-row amh-team-row" })
+                    : button(card, "", () => this.openNote(item.path), "amh-row");
                 row.createEl("span", { cls: "amh-row-title", text: item.title });
                 const labels = this.noteBadges(row, item);
+                badge(labels, team ? "team" : "personal", team ? "project" : "");
+                if (team) {
+                    badge(labels, item.path);
+                    if (item.topic_key) badge(labels, item.topic_key);
+                    continue;
+                }
                 if (item.pack_id) badge(labels, `pack:${item.pack_id}`);
                 badge(labels, `召回 ${item.recall_count ?? 0} 次`);
                 if (item.topic_key) badge(labels, item.topic_key);

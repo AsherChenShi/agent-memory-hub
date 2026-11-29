@@ -199,6 +199,8 @@ Use a comma-separated list of IDs with `init --with-packs` to select packs. Use 
 
 ---
 
+For a shared vault with pull request review, follow the [one-hour team onboarding](docs/team-onboarding-1h.md).
+
 ## Repository Layout
 
 ```text
