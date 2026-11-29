@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import html
 import json
 from pathlib import Path
@@ -29,7 +30,16 @@ COLORS = (
     ('path:"projects" OR path:"wiki/decisions"', 0x34D399),
     ('path:"wiki" OR path:"profile" OR path:"agents"', 0x38BDF8),
 )
-CONFIG_PROBES = (".obsidian/graph.json", ".obsidian/bookmarks.json", ".trash/removed.md")
+PLUGIN_ID = "agent-memory-hub"
+PLUGIN_FILES = ("manifest.json", "main.js", "styles.css")
+PLUGIN_DIR = Path("plugins") / PLUGIN_ID
+COMMUNITY_PLUGINS = "community-plugins.json"
+CONFIG_PROBES = (
+    ".obsidian/graph.json", ".obsidian/bookmarks.json", ".trash/removed.md",
+    f".obsidian/{COMMUNITY_PLUGINS}", *(f".obsidian/{PLUGIN_DIR}/{name}" for name in PLUGIN_FILES),
+)
+NOTE_FIELDS = ("id", "path", "title", "type", "project", "sensitivity")
+AGENT_FIELDS = ("role", "max_sensitivity", "sensitive_access", "write_mode", "cloud_processing")
 
 
 @dataclass
@@ -65,7 +75,8 @@ def pending_notes(notes, folder):
 
 
 def active_notes(notes):
-    return [note for note in notes if note.meta.get("status") == "active"]
+    return [note for note in notes if note.meta.get("status") == "active"
+            and note.path.parts[0] in {"wiki", "profile", "agents", "projects"}]
 
 
 def plain(value):
@@ -87,21 +98,46 @@ def roster_roles(root, mcp):
     return roles
 
 
-def exposure_matrix(root, mcp, active):
+def agents_data(root, mcp):
     roles = roster_roles(root, mcp)
-    fields = ("role", "max_sensitivity", "sensitive_access", "write_mode", "cloud_processing")
+    return [
+        {"id": agent, **{field: policy.get(field) for field in AGENT_FIELDS},
+         "role": policy.get("role") or roles.get(agent)}
+        for agent, policy in sorted(mcp.load_policy().get("agents", {}).items())
+    ]
+
+
+def exposure_matrix(root, mcp, active):
     lines = [
         "## Agent Exposure & Trust Matrix", "",
         "| Agent | Role | Max sensitivity | Sensitive access | Write mode | Cloud processing |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
-    for agent, policy in sorted(mcp.load_policy().get("agents", {}).items()):
-        values = {**policy, "role": policy.get("role") or roles.get(agent)}
-        lines.append("| " + " | ".join([plain(agent), *(plain(values.get(field)) for field in fields)]) + " |")
+    for agent in agents_data(root, mcp):
+        lines.append("| " + " | ".join(plain(agent[field]) for field in ("id", *AGENT_FIELDS)) + " |")
     counts = Counter(note.meta.get("sensitivity") or "confidential" for note in active)
     lines.extend(["", "| Sensitivity | Active memories |", "| --- | --- |"])
     lines.extend(f"| {level} | {counts[level]} |" for level in mcp.SENSITIVITY_ORDER)
     return lines
+
+
+def similar_memories(conn, mcp, note, active_paths, pools):
+    meta = note.meta
+    project = str(meta.get("project") or "")
+    agent = str(meta.get("proposed_by") or meta.get("captured_by") or "codex")
+    key = (project, agent)
+    if key not in pools:
+        pools[key] = [item for item in active_pool(conn, mcp, project, agent) if item["path"] in active_paths]
+    candidates = rank_candidates(conn, mcp, pools[key], [note.title, note.review_text], source=meta, limit=3)
+    return [{field: item[field] for field in ("id", "path", "type")} for item in candidates]
+
+
+def stale_warning(mcp, meta):
+    return mcp.compute_stale_warning(
+        meta.get("type") or "source",
+        meta.get("authority_level") or meta.get("authority") or "trusted_source",
+        meta.get("last_validated_at"), meta.get("updated_at"),
+    )
 
 
 def dashboard(root, mcp, conn, active, proposals, captures):
@@ -121,12 +157,7 @@ def dashboard(root, mcp, conn, active, proposals, captures):
             lines.append("None pending.")
         for note in queue:
             meta = note.meta
-            project = str(meta.get("project") or "")
-            agent = str(meta.get("proposed_by") or meta.get("captured_by") or "codex")
-            key = (project, agent)
-            if key not in pools:
-                pools[key] = [item for item in active_pool(conn, mcp, project, agent) if item["path"] in active_paths]
-            candidates = rank_candidates(conn, mcp, pools[key], [note.title, note.review_text], source=meta, limit=3)
+            candidates = similar_memories(conn, mcp, note, active_paths, pools)
             similar = ", ".join(mcp.obsidian_wikilink(item["path"], item["id"]) for item in candidates)
             link = mcp.obsidian_wikilink(note.path.as_posix(), note.title)
             details = " · ".join(f"{name} {plain(meta.get(name))}" for name in ("type", "project", "sensitivity"))
@@ -139,11 +170,7 @@ def dashboard(root, mcp, conn, active, proposals, captures):
     stale = []
     for note in active:
         meta = note.meta
-        warning = mcp.compute_stale_warning(
-            meta.get("type") or "source",
-            meta.get("authority_level") or meta.get("authority") or "trusted_source",
-            meta.get("last_validated_at"), meta.get("updated_at"),
-        )
+        warning = stale_warning(mcp, meta)
         if warning:
             stale.append((warning["days_since"], warning["threshold_days"], note))
     for days, threshold, note in sorted(stale, key=lambda entry: (-entry[0], entry[2].path)):
@@ -165,9 +192,31 @@ def lineage_graph(mcp, notes, active):
     if not groups:
         lines.extend(["", "No active memories."])
 
-    def link(note):
-        return mcp.obsidian_wikilink(note.path.as_posix(), note.id)
+    lineage = lineage_data(mcp, notes)
+    lines.extend(["", "## Supersession and recall", ""])
+    lines.extend(
+        f"- {mcp.obsidian_wikilink(edge['new_path'], edge['new_id'])} -> "
+        f"{mcp.obsidian_wikilink(edge['old_path'], edge['old_id'])}"
+        for edge in lineage["supersessions"]
+    )
+    if not lineage["supersessions"]:
+        lines.append("No recorded supersession or recall links.")
+    lines.extend(["", "## Captured evidence", ""])
+    lines.extend(
+        f"- {mcp.obsidian_wikilink(edge['node_path'], edge['node_id'])} -> "
+        f"{mcp.obsidian_wikilink(edge['source_path'], edge['source_id'])}"
+        for edge in lineage["evidence"]
+    )
+    if not lineage["evidence"]:
+        lines.append("No captured evidence links.")
+    return "\n".join(lines) + "\n"
 
+
+def endpoints(prefix, note):
+    return {f"{prefix}_id": note.id, f"{prefix}_path": note.path.as_posix(), f"{prefix}_title": note.title}
+
+
+def lineage_data(mcp, notes):
     by_id = {note.id: note for note in notes}
     edges = set()
     for note in notes:
@@ -176,16 +225,15 @@ def lineage_graph(mcp, notes, active):
             supersedes = [supersedes]
         for ident in supersedes if isinstance(supersedes, list) else []:
             if str(ident) in by_id:
-                edges.add((link(note), link(by_id[str(ident)])))
+                edges.add((note.id, str(ident)))
         successor = str(note.meta.get("superseded_by") or "")
         if successor in by_id:
-            edges.add((link(by_id[successor]), link(note)))
-    lines.extend(["", "## Supersession and recall", ""])
-    lines.extend(f"- {new} -> {old}" for new, old in sorted(edges))
-    if not edges:
-        lines.append("No recorded supersession or recall links.")
+            edges.add((successor, note.id))
+    supersessions = [
+        {**endpoints("new", by_id[new]), **endpoints("old", by_id[old]), "status": by_id[old].meta.get("status")}
+        for new, old in sorted(edges)
+    ]
 
-    lines.extend(["", "## Captured evidence", ""])
     index = mcp.read_source_index()
     sources = {note.path.as_posix(): note for note in notes if note.path.parts[0] == "sources"}
     source_ids = {note.id: note for note in sources.values()}
@@ -197,9 +245,8 @@ def lineage_graph(mcp, notes, active):
         indexed_path = index["sources"].get(source_id, {}).get("path")
         source = sources.get(indexed_path) or source_ids.get(source_id)
         if source:
-            evidence.append(f"- {link(node)} -> {link(source)}")
-    lines.extend(evidence or ["No captured evidence links."])
-    return "\n".join(lines) + "\n"
+            evidence.append({**endpoints("node", node), **endpoints("source", source)})
+    return {"supersessions": supersessions, "evidence": evidence}
 
 
 def bases_view(status, title, columns):
@@ -230,7 +277,10 @@ def read_config(path, default):
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return default
-    if not isinstance(data, dict):
+    if isinstance(default, list):
+        if not isinstance(data, list) or not all(isinstance(value, str) for value in data):
+            raise ValueError(f"Obsidian settings must be a JSON array of plugin IDs: {path.name}")
+    elif not isinstance(data, dict):
         raise ValueError(f"Obsidian settings must be a JSON object: {path.name}")
     return data
 
@@ -244,12 +294,28 @@ def bookmark_paths(group):
     return {str(item.get("path")) for item in group["items"] if isinstance(item, dict) and item.get("type") == "file"}
 
 
+def install_plugin(root, directory, enabled):
+    source = root / "integrations/obsidian-plugin"
+    assets = {name: (source / name).read_text(encoding="utf-8") for name in PLUGIN_FILES}
+    plugin_dir = private_directory(private_directory(directory / PLUGIN_DIR.parent) / PLUGIN_ID)
+    for name, content in assets.items():
+        destination = plugin_dir / name
+        if destination.is_symlink():
+            raise ValueError(f"Obsidian plugin file cannot be a symbolic link: {name}")
+        if not destination.is_file() or destination.read_text(encoding="utf-8") != content:
+            private_write(destination, content)
+    if PLUGIN_ID not in enabled:
+        enabled.append(PLUGIN_ID)
+        private_write(directory / COMMUNITY_PLUGINS, json.dumps(enabled, ensure_ascii=False, indent=2) + "\n")
+
+
 def configure(root, force_colors):
     directory = private_directory(root / ".obsidian")
     graph_path = directory / "graph.json"
     bookmarks_path = directory / "bookmarks.json"
     graph = read_config(graph_path, {})
     bookmarks = read_config(bookmarks_path, {"items": []})
+    enabled = read_config(directory / COMMUNITY_PLUGINS, [])
     items = bookmarks.setdefault("items", [])
     if not isinstance(items, list):
         raise ValueError("Obsidian bookmark items must be a list")
@@ -270,6 +336,8 @@ def configure(root, force_colors):
         if graph.get("colorGroups") != groups:
             graph["colorGroups"] = groups
             private_write(graph_path, json.dumps(graph, ensure_ascii=False, indent=2) + "\n")
+
+    install_plugin(root, directory, enabled)
 
 
 def gitignore_protected(root):
@@ -299,16 +367,119 @@ def status(root, mcp, notes=None):
                          and {f"obsidian/{name}" for name in VIEWS} <= bookmark_paths(group))
     except (ValueError, OSError):
         bookmarks = False
+    try:
+        plugin_enabled = PLUGIN_ID in read_config(directory / COMMUNITY_PLUGINS, [])
+    except (ValueError, OSError):
+        plugin_enabled = False
+    plugin_dir = directory / PLUGIN_DIR
+    plugin_installed = (
+        not any(path.is_symlink() for path in (directory, plugin_dir.parent, plugin_dir))
+        and all((plugin_dir / name).is_file() and not (plugin_dir / name).is_symlink() for name in PLUGIN_FILES)
+    )
     views = root / "obsidian"
     return {
         "obsidian_dir_present": directory.is_dir(),
         "views_synced": not views.is_symlink() and all((views / name).is_file() for name in VIEWS),
         "graph_color_groups": len(colors) if isinstance(colors, list) else 0,
         "bookmarks_configured": bookmarks,
+        "plugin_installed": plugin_installed,
+        "plugin_enabled_in_config": plugin_enabled,
         "active_count": len(active_notes(notes)),
         "pending_proposals_count": len(pending_notes(notes, "proposals")),
         "needs_review_count": len(pending_notes(notes, "needs-review")),
         "gitignore_protected": gitignore_protected(root),
+    }
+
+
+def review_data(conn, mcp, note, rows_by_path, active_paths, pools):
+    meta = note.meta
+    path = note.path.as_posix()
+    row = rows_by_path.get(path)
+    return {
+        "id": note.id, "path": path, "title": note.title,
+        "type": meta.get("type") or "source", "project": str(meta.get("project") or ""),
+        "sensitivity": meta.get("sensitivity") or "confidential",
+        "summary": row["summary"] if row else "",
+        "similar": similar_memories(conn, mcp, note, active_paths, pools) if row else [],
+    }
+
+
+def data(root, mcp, resolve_approval_target):
+    """Local human snapshot. The per-agent list describes policy decisions."""
+    root = Path(root).resolve()
+    with vault_lock(root):
+        mcp.refresh_index()
+        notes = vault_notes(root, mcp)
+        with closing(mcp.connect_db()) as conn:
+            return data_snapshot(root, mcp, conn, notes, resolve_approval_target)
+
+
+def data_snapshot(root, mcp, conn, notes, resolve_approval_target):
+    rows_by_path = {row["path"]: row for row in conn.execute(
+        """SELECT id, path, title, type, project, sensitivity, status, scope, agent_visibility,
+                  authority_level, updated_at, last_validated_at, summary FROM memories"""
+    )}
+    active_paths = {note.path.as_posix() for note in active_notes(notes)}
+    active_rows = [rows_by_path[path] for path in sorted(active_paths & rows_by_path.keys())
+                   if rows_by_path[path]["status"] == "active"]
+    active = [
+        {**{field: row[field] for field in NOTE_FIELDS},
+         **{field: row[field] for field in ("authority_level", "updated_at", "last_validated_at", "summary")},
+         "stale_warning": mcp.compute_stale_warning(
+             row["type"], row["authority_level"], row["last_validated_at"], row["updated_at"],
+         )}
+        for row in active_rows
+    ]
+    levels = Counter(item["sensitivity"] for item in active)
+    agents = agents_data(root, mcp)
+    exposure = {}
+    for agent in agents:
+        items = [{**{field: row[field] for field in NOTE_FIELDS}, "access": mcp.authorize(row, agent["id"])}
+                 for row in active_rows]
+        decisions = Counter(item["access"] for item in items)
+        exposure[agent["id"]] = {
+            **{f"{access}_count": decisions[access] for access in ("allow", "reference", "deny")},
+            "items": items,
+        }
+
+    pools = {}
+    proposals = []
+    for note in pending_notes(notes, "proposals"):
+        entry = review_data(conn, mcp, note, rows_by_path, active_paths, pools)
+        meta = note.meta
+        try:
+            target = resolve_approval_target(None, str(meta.get("type") or "knowledge_node"))
+            target = (target.relative_to(root) / note.path.name).as_posix()
+        except ValueError:
+            target = None
+        proposals.append({
+            **entry, "proposal_key": note.path.stem, "approval_target": target,
+            "authority_level": meta.get("authority_level") or meta.get("authority") or "trusted_source",
+            "proposed_by": meta.get("proposed_by"), "created_at": meta.get("created_at"),
+        })
+
+    lineage = lineage_data(mcp, notes)
+    sources = {edge["node_path"]: edge for edge in lineage["evidence"]}
+    captures = []
+    for note in pending_notes(notes, "needs-review"):
+        entry = review_data(conn, mcp, note, rows_by_path, active_paths, pools)
+        source = sources.get(entry["path"], {})
+        captures.append({
+            **entry, "captured_by": note.meta.get("captured_by"), "captured_at": note.meta.get("captured_at"),
+            "source_id": source.get("source_id") or note.meta.get("source_id"),
+            "source_path": source.get("source_path"),
+        })
+
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "vault_status": status(root, mcp, notes),
+        "counts": {
+            "active": len(active), "proposals": len(proposals), "captures": len(captures),
+            "stale": sum(bool(item["stale_warning"]) for item in active),
+            "by_sensitivity": {level: levels[level] for level in dict.fromkeys([*mcp.SENSITIVITY_ORDER, *levels])},
+        },
+        "agents": agents, "exposure_by_agent": exposure,
+        "proposals": proposals, "captures": captures, "active_memories": active, "lineage": lineage,
     }
 
 
@@ -340,6 +511,7 @@ def add_parser(groups):
     obsidian = groups.add_parser("obsidian", help="Build and inspect local Obsidian governance views")
     sub = obsidian.add_subparsers(dest="action", required=True)
     sync = sub.add_parser("sync", help="Rebuild the gitignored Obsidian views")
-    sync.add_argument("--configure-vault", action="store_true", help="Add graph colors and Hub bookmarks")
+    sync.add_argument("--configure-vault", action="store_true", help="Install the desktop plugin and add graph colors and Hub bookmarks")
     sync.add_argument("--force-colors", action="store_true", help="Replace graph colors when configuring the vault")
     sub.add_parser("status", help="Report view, vault configuration, and inbox status as JSON")
+    sub.add_parser("data", help="Emit the local desktop governance console data as JSON")

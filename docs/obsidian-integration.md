@@ -1,22 +1,18 @@
 # Obsidian integration
 
-Open the Agent Memory Hub repository as a local Obsidian vault. Enable the Bases core plugin in Obsidian 1.9 or later for the two table views.
-
-```sh
-bin/agent-memory-cli obsidian sync
-bin/agent-memory-cli obsidian status
-```
-
-Open `obsidian/Dashboard.md` to see agent permissions, sensitivity counts, pending reviews, and staleness alerts. The dashboard links to the active memories and review queue tables, plus a lineage hub that connects project notes, superseded memories, and captured evidence.
-
-Use the dashboard’s copy-ready CLI commands to approve or reject a proposal. Captured review nodes link to their evidence. Review the capture and create a proposal when it contains a durable memory. Approved changes refresh an existing dashboard. Run `obsidian sync` again after captures, rejections, or manual vault edits. The JSON status reports whether the four view files exist and gives current inventory counts.
-
-Add the **Agent Memory Hub** bookmark group and graph color groups with this command.
+Open the Agent Memory Hub repository as a local vault in **Obsidian Desktop 1.5+**. From the repository root, run:
 
 ```sh
 bin/agent-memory-cli obsidian sync --configure-vault
+bin/agent-memory-cli obsidian status
 ```
 
-Existing graph settings, color groups, and bookmarks are preserved. To replace the color groups, include both `--configure-vault` and `--force-colors`.
+Reload Obsidian, then go to **Settings → Community plugins → Turn on community plugins** and check that **Agent Memory Hub** is enabled. The installer copies the plugin into the vault, preserves existing community plugin entries, and adds the Hub bookmark group and graph colors. Use `--configure-vault --force-colors` to replace existing graph colors with the six Hub groups. The status command reports whether the plugin files are installed and whether the ID is listed in the vault’s config.
 
-The dashboard is a local human review surface. Its links and counts can reveal the existence of private memories. Git ignores `obsidian/`, `.obsidian/`, and `.trash/`, and the MCP index and direct memory reads exclude them. Keep the vault and its generated views within the same trusted local environment.
+The console opens on the first load. Reopen it from the shield ribbon icon, the **打开可视化治理台** command, or `obsidian://agent-memory-hub`. Add `?graph=1` to the URI to open the global graph beside the console. The four tabs cover proposal and capture review, per-Agent access, active memory hygiene, and supersession and evidence links.
+
+Approving or rejecting a proposal takes a separate confirmation in the console. Python applies the change through the existing CLI, and approvals record `obsidian_ui` in the audit metadata. The exposure simulator shows the Python authorization result for every active canonical memory, including entries the selected Agent would be denied. Keep the console and `obsidian data` output within the trusted local vault environment.
+
+The console links to the Markdown overview in `obsidian/Dashboard.md`. That file also links to the lineage hub and two optional table views. Enable the Bases core plugin in Obsidian 1.9+ to use the tables. **刷新数据** regenerates these views and refreshes the console. For a terminal-only refresh, run `bin/agent-memory-cli obsidian sync`.
+
+Git ignores `obsidian/`, `.obsidian/`, and `.trash/`. MCP indexing and direct reads exclude those paths and the tracked plugin source in `integrations/`.

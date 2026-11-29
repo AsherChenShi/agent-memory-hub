@@ -1,4 +1,5 @@
 import contextlib
+from datetime import datetime
 import io
 import json
 from pathlib import Path
@@ -43,6 +44,7 @@ class ObsidianTests(unittest.TestCase):
         repo = foundation.ROOT
         shutil.copytree(repo / "bin", self.root / "bin")
         shutil.copytree(repo / "scripts", self.root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(repo / "integrations/obsidian-plugin", self.root / "integrations/obsidian-plugin")
         self.run_git("init", "-q")
 
     def command(self, *args):
@@ -56,7 +58,7 @@ class ObsidianTests(unittest.TestCase):
     def test_index_and_get_exclude_obsidian_artifacts_including_legacy_rows(self):
         artifacts = [
             ".obsidian/settings.md", ".trash/removed.md", "obsidian/Dashboard.md",
-            "2026-11-29.md", "Untitled.md",
+            "2026-11-29.md", "Untitled.md", "integrations/obsidian-plugin/internal.md",
         ]
         with contextlib.closing(self.m.connect_db()) as conn:
             self.m.init_db(conn)
@@ -67,6 +69,8 @@ class ObsidianTests(unittest.TestCase):
                 self.assertTrue(self.m.index_file(conn, note))
             conn.commit()
 
+        self.assertEqual("deny", self.m.get_memory({"id_or_path": artifacts[-1]})["access"])
+        (self.root / "integration-alias.md").symlink_to(self.root / artifacts[-1])
         (self.root / "root-alias.md").symlink_to(self.root / "obsidian/Dashboard.md")
         for relative in ("Untitled.canvas", "Untitled.base"):
             self.write(relative, "Obsidian scaffold")
@@ -76,10 +80,11 @@ class ObsidianTests(unittest.TestCase):
         with contextlib.closing(self.m.connect_db()) as conn:
             indexed = {row["path"] for row in conn.execute("SELECT path FROM files")}
         self.assertIn(keep.relative_to(self.root).as_posix(), indexed)
-        self.assertTrue(indexed.isdisjoint(artifacts + ["root-alias.md", "Untitled.canvas", "Untitled.base"]))
+        self.assertTrue(indexed.isdisjoint(artifacts + ["integration-alias.md", "root-alias.md", "Untitled.canvas", "Untitled.base"]))
         for relative in artifacts + [
             str(self.root / ".obsidian/settings.md"), "projects/../.trash/removed.md", "root-alias.md",
-            ".obsidian", ".trash", "obsidian",
+            ".obsidian", ".trash", "obsidian", "integrations", "integration-alias.md",
+            str(self.root / artifacts[-1]), "projects/../" + artifacts[-1],
         ]:
             with self.subTest(relative=relative):
                 self.assertEqual("deny", self.m.get_memory({"id_or_path": relative})["access"])
@@ -117,6 +122,8 @@ class ObsidianTests(unittest.TestCase):
             "views_synced": True,
             "graph_color_groups": 0,
             "bookmarks_configured": False,
+            "plugin_installed": False,
+            "plugin_enabled_in_config": False,
             "active_count": 4,
             "pending_proposals_count": 1,
             "needs_review_count": 1,
@@ -159,6 +166,105 @@ class ObsidianTests(unittest.TestCase):
             self.assertIn(f"{last_column}]", content)
         self.assertEqual(before, {path: path.read_bytes() for path in (old, current)})
 
+    def test_cli_data_uses_engine_policy_and_reports_reviews_and_lineage(self):
+        self.install_cli()
+        self.memory("private", sensitivity="local-private", title="本地私有记忆")
+        self.memory("public", title="Shared review process")
+        self.memory("legacy", status="superseded", superseded_by="public")
+        self.memory("restricted", "ours", "project", sensitivity="project-public",
+                    agent_visibility={"codex": False}, updated_at="")
+        self.write("sources/web/active.md", self.m.markdown_with_frontmatter(
+            {"id": "raw_source", "title": "Raw source", "status": "active"}, "Zone B.",
+        ))
+        proposal = self.m.propose_write({
+            "type": "decision", "title": "Shared review process", "project": "ours",
+            "body": "Shared review process update.",
+        })
+        capture = self.m.write_capture_source("text", {
+            "text": "Shared review process and supporting evidence.", "project": "ours",
+        })
+        snapshot = self.command("obsidian", "data")
+        self.assertIsNotNone(datetime.fromisoformat(snapshot["generated_at"]).tzinfo)
+        self.assertFalse(snapshot["vault_status"]["views_synced"])
+        self.assertEqual({"private", "public", "restricted", "agents_registry"},
+                         {item["id"] for item in snapshot["active_memories"]})
+        self.assertEqual(4, snapshot["counts"]["active"])
+        self.assertEqual(1, snapshot["counts"]["proposals"])
+        self.assertEqual(1, snapshot["counts"]["captures"])
+        self.assertGreater(snapshot["counts"]["stale"], 0)
+        self.assertEqual(1, snapshot["counts"]["by_sensitivity"]["local-private"])
+        self.assertEqual(4, sum(snapshot["counts"]["by_sensitivity"].values()))
+        memory = next(item for item in snapshot["active_memories"] if item["id"] == "private")
+        self.assertEqual("本地私有记忆", memory["title"])
+        self.assertIn("中文经验", memory["summary"])
+        self.assertGreater(memory["stale_warning"]["days_since"], 0)
+        roster = {agent["id"]: agent for agent in snapshot["agents"]}
+        self.assertIn("code review", roster["codex"]["role"])
+        self.assertEqual("proposal_only", roster["codex"]["write_mode"])
+        self.assertIs(roster["codex"]["cloud_processing"], True)
+        self.assertEqual(set(roster), set(snapshot["exposure_by_agent"]))
+        for agent in roster:
+            exposure = snapshot["exposure_by_agent"][agent]
+            self.assertEqual(4, sum(exposure[access + "_count"] for access in ("allow", "reference", "deny")))
+            self.assertEqual(4, len(exposure["items"]))
+        for agent, expected in (("chatgpt", "deny"), ("codex", "reference"), ("antigravity", "reference")):
+            items = {item["id"]: item for item in snapshot["exposure_by_agent"][agent]["items"]}
+            self.assertEqual(expected, items["private"]["access"])
+            self.assertEqual("allow", items["public"]["access"])
+            if agent == "codex":
+                self.assertEqual("deny", items["restricted"]["access"])
+            self.assertNotIn("summary", items["private"])
+
+        entry, = snapshot["proposals"]
+        self.assertEqual(proposal["proposal_id"], entry["id"])
+        self.assertEqual(proposal["path"], entry["path"])
+        self.assertEqual("codex", entry["proposed_by"])
+        self.assertIn("Shared review process update.", entry["summary"])
+        self.assertEqual({"id": "public", "path": "wiki/nodes/public.md", "type": "pitfall"}, entry["similar"][0])
+        self.assertEqual(f"wiki/decisions/{entry['proposal_key']}.md", entry["approval_target"])
+        node, = snapshot["captures"]
+        self.assertEqual(capture["source_id"], node["source_id"])
+        self.assertEqual(capture["source_path"], node["source_path"])
+        self.assertEqual(capture["node_paths"][0], node["path"])
+        self.assertEqual("codex", node["captured_by"])
+        self.assertIn("supporting evidence", node["summary"])
+        replaced, = snapshot["lineage"]["supersessions"]
+        self.assertEqual(("public", "legacy", "superseded"),
+                         (replaced["new_id"], replaced["old_id"], replaced["status"]))
+        edge, = snapshot["lineage"]["evidence"]
+        self.assertEqual(node["id"], edge["node_id"])
+        self.assertEqual(capture["source_path"], edge["source_path"])
+
+    def test_cli_console_review_uses_exact_pending_filename_and_safe_reason(self):
+        self.install_cli()
+        approve = self.m.propose_write({"title": "Approve me", "body": "A reviewed memory."})
+        reject = self.m.propose_write({"title": "Reject me", "body": "A rejected memory."})
+        canonical, rejected = approve["proposal_id"], reject["proposal_id"]
+        for action, extra in (("approve", ("--by", "obsidian_ui")), ("reject", ("--reason=example",))):
+            proc = subprocess.run(
+                [sys.executable, str(self.root / "bin/agent-memory-cli"), "proposals",
+                 action, canonical[:-1], "--exact", *extra], cwd=self.root, capture_output=True, text=True,
+            )
+            self.assertEqual(1, proc.returncode, proc.stderr)
+            self.assertEqual("not_found", json.loads(proc.stdout)["error"])
+        result = self.command("proposals", "approve", canonical, "--by", "obsidian_ui", "--exact")
+        meta, _ = self.m.split_frontmatter((self.root / result["to"]).read_text(encoding="utf-8"))
+        self.assertEqual("obsidian_ui", meta["approved_by"])
+        reason = "--reviewer note with spaces and quotes"
+        result = self.command("proposals", "reject", rejected, "--exact", f"--reason={reason}")
+        self.assertEqual(reason, result["reason"])
+        snapshot = self.command("obsidian", "data")
+        self.assertFalse(snapshot["proposals"])
+        self.assertIn(canonical, {item["id"] for item in snapshot["active_memories"]})
+        self.assertNotIn(rejected, {item["id"] for item in snapshot["active_memories"]})
+
+    def test_plugin_javascript_and_interactions(self):
+        subprocess.run(["node", "--check", "integrations/obsidian-plugin/main.js"],
+                       cwd=foundation.ROOT, check=True)
+        result = subprocess.run(["node", "--test", "tests/test_obsidian_plugin.cjs"],
+                                cwd=foundation.ROOT, capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
     def test_cli_vault_configuration_preserves_user_settings_and_is_idempotent(self):
         self.install_cli()
         custom = [{"query": "example", "color": {"a": 0.5, "rgb": 123}}]
@@ -168,11 +274,25 @@ class ObsidianTests(unittest.TestCase):
         existing = {"type": "file", "path": "obsidian/Dashboard.md", "ctime": 102, "title": "My dashboard"}
         group = {"type": "group", "title": "Agent Memory Hub", "ctime": 100, "items": [existing, user_file]}
         bookmarks = self.write(".obsidian/bookmarks.json", json.dumps({"custom": True, "items": [user_file, group]}))
+        plugins = self.write(".obsidian/community-plugins.json", '["existing-plugin", "another-plugin"]')
         initial_graph = graph.read_bytes()
         status = self.command("obsidian", "sync", "--configure-vault")
         self.assertEqual(initial_graph, graph.read_bytes())
         self.assertTrue(status["obsidian_dir_present"])
         self.assertTrue(status["bookmarks_configured"])
+        self.assertTrue(status["plugin_installed"])
+        self.assertTrue(status["plugin_enabled_in_config"])
+        self.assertEqual(status, self.command("obsidian", "status"))
+        self.assertEqual(["existing-plugin", "another-plugin", "agent-memory-hub"], json.loads(plugins.read_text()))
+        installed = self.root / ".obsidian/plugins/agent-memory-hub"
+        source = foundation.ROOT / "integrations/obsidian-plugin"
+        self.assertEqual(set(memory_obsidian.PLUGIN_FILES), {path.name for path in installed.iterdir()})
+        for name in memory_obsidian.PLUGIN_FILES:
+            self.assertEqual((source / name).read_bytes(), (installed / name).read_bytes())
+        manifest = json.loads((installed / "manifest.json").read_text())
+        self.assertEqual("agent-memory-hub", manifest["id"])
+        self.assertEqual("1.5.0", manifest["minAppVersion"])
+        self.assertIs(manifest["isDesktopOnly"], True)
         self.assertEqual(1, status["graph_color_groups"])
         configured = json.loads(bookmarks.read_text())
         self.assertTrue(configured["custom"])
@@ -183,8 +303,10 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(5, len(hub["items"]))
         self.assertTrue({f"obsidian/{name}" for name in memory_obsidian.VIEWS} <= memory_obsidian.bookmark_paths(hub))
         before = bookmarks.read_bytes()
+        plugins_before = plugins.read_bytes()
         self.command("obsidian", "sync", "--configure-vault")
         self.assertEqual(before, bookmarks.read_bytes())
+        self.assertEqual(plugins_before, plugins.read_bytes())
         status = self.command("obsidian", "sync", "--configure-vault", "--force-colors")
         result = json.loads(graph.read_text())
         self.assertEqual(6, status["graph_color_groups"])
@@ -192,6 +314,24 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual([10980346, 6583435, 16096779, 16478597, 3462041, 3718648],
                          [group["color"]["rgb"] for group in result["colorGroups"]])
         self.assertEqual(before, bookmarks.read_bytes())
+
+    def test_cli_plugin_configuration_defaults_to_array_and_rejects_invalid_config(self):
+        self.install_cli()
+        self.command("obsidian", "sync", "--configure-vault")
+        plugins = self.root / ".obsidian/community-plugins.json"
+        self.assertEqual(["agent-memory-hub"], json.loads(plugins.read_text()))
+        invalid = '{"existing-plugin":true}'
+        plugins.write_text(invalid, encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(self.root / "bin/agent-memory-cli"), "obsidian", "sync", "--configure-vault"],
+            cwd=self.root, capture_output=True, text=True,
+        )
+        self.assertNotEqual(0, proc.returncode)
+        self.assertIn("must be a JSON array of plugin IDs", proc.stderr)
+        self.assertEqual(invalid, plugins.read_text())
+        status = self.command("obsidian", "status")
+        self.assertTrue(status["plugin_installed"])
+        self.assertFalse(status["plugin_enabled_in_config"])
 
     def test_capture_propose_and_supersede_keep_markers_and_link_both_ways(self):
         self.install_cli()

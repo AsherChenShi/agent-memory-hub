@@ -116,7 +116,7 @@ See [`docs/secret-manager-recipes.md`](docs/secret-manager-recipes.md).
 
 See [`docs/local-memory-upgrade.md`](docs/local-memory-upgrade.md).
 
-Open the vault in Obsidian to review agent permissions, pending proposals, and memory lineage. See the [Obsidian integration guide](docs/obsidian-integration.md).
+Open the repository in Obsidian Desktop and run `bin/agent-memory-cli obsidian sync --configure-vault` to install the interactive governance console. Reload Obsidian and go to **Settings → Community plugins → Turn on community plugins**, then make sure **Agent Memory Hub** is enabled. Use the console to review proposals, simulate agent access, and explore memory lineage. [Obsidian integration guide](docs/obsidian-integration.md)
 
 ---
 

@@ -1,0 +1,271 @@
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
+const { test } = require("node:test");
+const { runInNewContext } = require("node:vm");
+
+const viewType = "agent-memory-hub-console";
+const source = readFileSync(path.join(__dirname, "../integrations/obsidian-plugin/main.js"), "utf8");
+const turn = () => new Promise(resolve => setImmediate(resolve));
+
+class Element {
+    constructor(tag = "div", options = {}) {
+        this.tag = tag;
+        this.text = options.text ?? "";
+        this.value = options.value ?? "";
+        this.attr = { ...options.attr };
+        this.children = [];
+        this.listeners = {};
+        this.dataset = {};
+        this.style = {};
+    }
+
+    createEl(tag, options) {
+        const child = new Element(tag, options);
+        this.children.push(child);
+        return child;
+    }
+
+    createDiv(options) { return this.createEl("div", options); }
+    addClass() {}
+    focus() { this.focused = true; }
+    setCustomValidity(message) { this.invalid = message; }
+    reportValidity() {}
+    empty() { this.children.length = 0; }
+    setAttribute(key, value) { this.attr[key] = value; }
+    addEventListener(event, callback) { this.listeners[event] = callback; }
+    dispatch(event) { if (!this.disabled) this.listeners[event](); }
+    get firstElementChild() { return this.children[0]; }
+    get textContent() { return this.text + this.children.map(child => child.textContent).join(" "); }
+
+    find(predicate) {
+        if (predicate(this)) return this;
+        for (const child of this.children) {
+            const match = child.find(predicate);
+            if (match) return match;
+        }
+    }
+
+    click(label) {
+        const button = this.find(node => node.tag === "button" && node.textContent.includes(label));
+        assert.ok(button, label);
+        button.dispatch("click");
+    }
+}
+
+const privateNote = {
+    id: "private", title: "私有记忆", path: "wiki/nodes/private.md", project: "test",
+    sensitivity: "local-private", type: "knowledge_node", stale_warning: { days_since: 100, threshold_days: 90 },
+};
+const proposal = {
+    id: "proposal", proposal_key: "proposal", title: "<b>评审标题</b>", path: "inbox/proposals/proposal.md",
+    project: "test", sensitivity: "project-public", type: "decision", approval_target: "wiki/decisions/proposal.md",
+    proposed_by: "codex", summary: "<em>摘要文本</em>", similar: [privateNote],
+};
+const capture = {
+    id: "capture", title: "采集标题", path: "inbox/needs-review/capture.md", project: "other",
+    sensitivity: "public", type: "knowledge_node", similar: [], source_id: "evidence", source_path: "sources/evidence.md",
+};
+
+function fixture() {
+    const state = {
+        calls: [], notices: [], links: [],
+        counts: { active: 1, proposals: 1, captures: 1, stale: 1, by_sensitivity: { "local-private": 1 } },
+        agents: [
+            { id: "codex", max_sensitivity: "local-private", write_mode: "proposal_only" },
+            { id: "chatgpt", max_sensitivity: "public", write_mode: "none" },
+        ],
+        exposure_by_agent: {
+            codex: { allow_count: 0, reference_count: 1, deny_count: 0, items: [{ ...privateNote, access: "reference" }] },
+            chatgpt: { allow_count: 0, reference_count: 0, deny_count: 1, items: [{ ...privateNote, access: "deny" }] },
+        },
+        active_memories: [privateNote], proposals: [proposal], captures: [capture],
+        lineage: { supersessions: [], evidence: [{
+            node_path: capture.path, node_title: capture.title, source_path: capture.source_path, source_title: "原始证据",
+        }] },
+        generated_at: "2026-01-01T00:00:00Z", vault_status: { views_synced: true },
+    };
+    class Plugin {
+        registerView(type, build) { assert.equal(type, viewType); state.build = build; }
+        addRibbonIcon(icon, title, open) { state.ribbon = open; }
+        addCommand(command) { state.command = command; }
+        registerObsidianProtocolHandler(action, handler) {
+            assert.equal(action, "agent-memory-hub");
+            state.protocol = handler;
+        }
+    }
+    class ItemView {
+        constructor(leaf) { this.leaf = leaf; this.app = app; this.contentEl = new Element(); }
+    }
+    class Modal {
+        constructor() { this.contentEl = new Element(); }
+        setTitle(title) { this.title = title; }
+        open() { state.modal = this; this.onOpen(); }
+        close() { state.modal = null; this.onClose(); }
+    }
+    class Notice {
+        constructor(message) { state.notices.push(message); }
+    }
+    const leaves = [];
+    const workspace = {
+        onLayoutReady: callback => { state.ready = callback; },
+        getLeavesOfType: type => leaves.filter(leaf => leaf.type === type),
+        getLeaf: where => {
+            const leaf = {
+                where,
+                getViewState: () => ({ type: leaf.type }),
+                setViewState: async ({ type }) => {
+                    leaf.type = type;
+                    if (type === viewType) {
+                        state.view = state.build(leaf);
+                        await state.view.onOpen();
+                    }
+                },
+            };
+            leaves.push(leaf);
+            return leaf;
+        },
+        setActiveLeaf: leaf => { state.activeLeaf = leaf; },
+        revealLeaf: async leaf => { state.activeLeaf = leaf; },
+        openLinkText: async (...args) => { state.links.push(args); },
+    };
+    const app = {
+        vault: { adapter: { getBasePath: () => "/vault with spaces" }, getAbstractFileByPath: file => ({ path: file }) },
+        workspace,
+        commands: { executeCommandById: command => {
+            assert.equal(command, "graph:open");
+            state.activeLeaf.type = "graph";
+        } },
+    };
+    let module = { exports: {} };
+    runInNewContext(source, {
+        module, process,
+        require: name => {
+            const modules = {
+                obsidian: { Plugin, ItemView, Modal, Notice },
+                fs: { accessSync() {}, constants: { X_OK: 1 } },
+                path,
+                child_process: { execFile: (program, args, options, callback) => {
+                    state.calls.push({ program, args: Array.from(args), options });
+                    if (args[1] === "proposals") {
+                        state.proposals = [];
+                        state.counts.proposals = 0;
+                    }
+                    const { counts, agents, exposure_by_agent, active_memories, proposals, captures,
+                        lineage, generated_at, vault_status } = state;
+                    const data = {
+                        counts, agents, exposure_by_agent, active_memories, proposals, captures,
+                        lineage, generated_at, vault_status,
+                    };
+                    queueMicrotask(() => callback(null, JSON.stringify(data), ""));
+                } },
+            };
+            assert.ok(name in modules, name);
+            return modules[name];
+        },
+    });
+    const plugin = new module.exports();
+    plugin.app = app;
+    return { state, plugin, workspace };
+}
+
+async function openConsole() {
+    const { state, plugin, workspace } = fixture();
+    await plugin.onload();
+    state.ready();
+    await turn();
+    return { state, root: state.view.contentEl, workspace };
+}
+
+test("loads a native console, opens notes in splits and renders vault markup as text", async () => {
+    const { state, root, workspace } = await openConsole();
+    assert.match(root.textContent, /可视化治理中心/);
+    assert.ok(root.find(node => node.tag === "h3" && node.text === proposal.title));
+    assert.ok(root.find(node => node.tag === "p" && node.text === proposal.summary));
+    assert.equal(root.find(node => node.tag === "b" || node.tag === "em"), undefined);
+    const [call] = state.calls;
+    assert.equal(call.program, "/usr/bin/python3");
+    assert.deepEqual(call.args, ["/vault with spaces/bin/agent-memory-cli", "obsidian", "data"]);
+    assert.equal(call.options.cwd, "/vault with spaces");
+    assert.ok(call.options.env.PATH.startsWith("/opt/homebrew/bin:/usr/local/bin:/usr/bin:"));
+    assert.equal(call.options.env.LC_ALL, "en_US.UTF-8");
+    assert.equal(call.options.shell, undefined);
+    root.click("查看原文件");
+    assert.deepEqual(state.links[0], [proposal.path, "", "split"]);
+    await state.ribbon();
+    await state.command.callback();
+    await state.protocol({ graph: "1" });
+    assert.equal(workspace.getLeavesOfType(viewType).length, 1);
+    assert.equal(workspace.getLeavesOfType("graph")[0].where, "split");
+    root.click("打开 6 色");
+    await turn();
+    assert.equal(workspace.getLeavesOfType("graph").length, 1);
+});
+
+test("filters proposals, switches Agent access, and follows evidence links", async () => {
+    const { state, root } = await openConsole();
+    const search = root.find(node => node.attr.type === "search");
+    search.value = "no matching content";
+    search.dispatch("input");
+    assert.doesNotMatch(root.textContent, /评审标题/);
+    search.value = "评审标题";
+    search.dispatch("input");
+    assert.match(root.textContent, /评审标题/);
+    root.click("local-private");
+    assert.doesNotMatch(root.textContent, /评审标题/);
+    root.click("全部");
+    search.value = "";
+    search.dispatch("input");
+    root.click("采集待阅 (Captures)");
+    root.click("打开原始来源");
+    assert.deepEqual(state.links[0], [capture.source_path, "", "split"]);
+    root.click("Agent 暴露面模拟器");
+    assert.match(root.textContent, /引用级保护/);
+    root.click("chatgpt");
+    assert.match(root.textContent, /已拦截隐身/);
+    root.click("仅引用保护");
+    assert.doesNotMatch(root.textContent, /私有记忆/);
+    root.click("超期预警 (Stale)");
+    assert.match(root.textContent, /超期 · 100 天/);
+    root.click("记忆血缘与演进");
+    root.click("原始证据");
+    assert.deepEqual(state.links[1], [capture.source_path, "", "split"]);
+});
+
+test("approves only after the second click and refreshes the proposal list", async () => {
+    const { state, root } = await openConsole();
+    root.click("批准入库");
+    assert.match(state.modal.contentEl.textContent, /wiki\/decisions\/proposal\.md/);
+    assert.equal(state.calls.length, 1);
+    state.modal.contentEl.click("取消");
+    assert.equal(state.calls.length, 1);
+    root.click("批准入库");
+    state.modal.contentEl.click("确认批准");
+    await turn();
+    assert.deepEqual(state.calls[1].args.slice(1), ["proposals", "approve", "proposal", "--by", "obsidian_ui", "--exact"]);
+    assert.deepEqual(state.calls[2].args.slice(1), ["obsidian", "data"]);
+    assert.doesNotMatch(root.textContent, /评审标题/);
+    assert.ok(state.notices.includes("已批准入库"));
+});
+
+test("rejects with an explicit reason and refreshes the Markdown and console views", async () => {
+    const { state, root } = await openConsole();
+    root.click("✕ 驳回");
+    const dialog = state.modal.contentEl;
+    const input = dialog.find(node => node.tag === "textarea");
+    input.value = "  ";
+    dialog.click("确认驳回");
+    assert.equal(state.calls.length, 1);
+    assert.ok(input.invalid);
+    const reason = '--review note with spaces and "quotes"';
+    input.value = reason;
+    input.dispatch("input");
+    dialog.click("确认驳回");
+    await turn();
+    assert.deepEqual(state.calls.slice(1).map(call => call.args.slice(1)), [
+        ["proposals", "reject", "proposal", `--reason=${reason}`, "--exact"],
+        ["obsidian", "sync"],
+        ["obsidian", "data"],
+    ]);
+    assert.doesNotMatch(root.textContent, /评审标题/);
+});

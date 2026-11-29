@@ -116,7 +116,7 @@ bin/agent-memory-cli secrets check
 
 详见 [`docs/local-memory-upgrade.md`](docs/local-memory-upgrade.md)。
 
-可以用 Obsidian 打开仓库，查看 Agent 权限、待审核提案与记忆演进关系。参见 [Obsidian 集成指南](docs/obsidian-integration.md)。
+用 Obsidian Desktop 打开仓库，运行 `bin/agent-memory-cli obsidian sync --configure-vault` 安装可视化治理台。重新加载 Obsidian 后，在 **设置 → 第三方插件 → 启用第三方插件** 中确认 **Agent Memory Hub** 已启用。治理台支持审核提案、模拟 Agent 访问权限和查看记忆演进关系。[Obsidian 集成指南](docs/obsidian-integration.md)
 
 ---
 

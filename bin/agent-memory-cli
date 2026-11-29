@@ -248,10 +248,17 @@ def _mcp():
     return _mcp_mod
 
 
-def _find_proposal(proposal_id: str) -> Optional[Path]:
+def _find_proposal(proposal_id: str, exact_only: bool = False) -> Optional[Path]:
+    if exact_only:
+        # Console cards refer to one pending file. A stale card must never
+        # fall back to a different proposal with the same filename prefix.
+        if not proposal_id or proposal_id.startswith("-") or Path(proposal_id).name != proposal_id:
+            return None
     exact = PROPOSALS_DIR / f"{proposal_id}.md"
-    if exact.is_file():
+    if exact.is_file() and (not exact_only or not exact.is_symlink()):
         return exact
+    if exact_only:
+        return None
     matches = sorted(PROPOSALS_DIR.glob(f"{proposal_id}*.md"))
     return matches[0] if matches else None
 
@@ -366,11 +373,14 @@ def proposals_approve(args: argparse.Namespace) -> int:
 
 def _proposals_approve(args: argparse.Namespace) -> int:
     mcp = _mcp()
-    path = _find_proposal(args.id)
+    path = _find_proposal(args.id, getattr(args, "exact", False))
     if not path:
         _print({"error": "not_found", "id": args.id})
         return 1
     meta, body = mcp.split_frontmatter(path.read_text(encoding="utf-8"))
+    if getattr(args, "exact", False) and meta.get("status") != "proposed":
+        _print({"error": "not_pending", "id": args.id})
+        return 1
     mem_type = str(meta.get("type") or "knowledge_node")
 
     # Dedup/conflict hint: what active memories does this resemble? Computed
@@ -398,12 +408,23 @@ def _proposals_approve(args: argparse.Namespace) -> int:
 
 
 def proposals_reject(args: argparse.Namespace) -> int:
+    from memory_episodes import vault_lock
+    from memory_changes import recover
+    with vault_lock(ROOT):
+        recover(ROOT)
+        return _proposals_reject(args)
+
+
+def _proposals_reject(args: argparse.Namespace) -> int:
     mcp = _mcp()
-    path = _find_proposal(args.id)
+    path = _find_proposal(args.id, getattr(args, "exact", False))
     if not path:
         _print({"error": "not_found", "id": args.id})
         return 1
     meta, body = mcp.split_frontmatter(path.read_text(encoding="utf-8"))
+    if getattr(args, "exact", False) and meta.get("status") != "proposed":
+        _print({"error": "not_pending", "id": args.id})
+        return 1
     today = dt.date.today().isoformat()
     meta["status"] = "rejected"
     meta["rejected_at"] = today
@@ -613,6 +634,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rej = psub.add_parser("reject", help="Reject a proposal (moves to inbox/rejected)")
     p_rej.add_argument("id")
     p_rej.add_argument("--reason", required=True)
+    for review in (p_app, p_rej):
+        review.add_argument("--exact", action="store_true", help="Require an exact pending proposal filename")
 
     hygiene = groups.add_parser("hygiene", help="Vault hygiene: surface stale memories for review")
     hsub = hygiene.add_subparsers(dest="action", required=True)
@@ -650,6 +673,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         import memory_obsidian
         if args.action == "sync":
             _print(memory_obsidian.sync_views(ROOT, _mcp(), args.configure_vault, args.force_colors))
+        elif args.action == "data":
+            _print(memory_obsidian.data(ROOT, _mcp(), _resolve_approval_target))
         else:
             _print(memory_obsidian.status(ROOT, _mcp()))
         return 0

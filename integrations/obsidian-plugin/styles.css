@@ -1,0 +1,284 @@
+.amh-view {
+    height: 100%;
+    overflow: auto;
+    padding: 0;
+    background: var(--background-primary);
+}
+
+.amh-console {
+    --amh-border: var(--background-modifier-border);
+    --amh-surface: var(--background-secondary);
+    --amh-neutral: var(--interactive-accent);
+    --amh-green: var(--color-green);
+    --amh-amber: var(--color-orange);
+    --amh-rose: var(--color-red);
+    --amh-sky: var(--color-blue);
+    --amh-violet: var(--color-purple);
+    --amh-pink: var(--color-pink);
+    max-width: 1160px;
+    margin: 0 auto;
+    padding: clamp(16px, 3vw, 38px);
+}
+
+.amh-console [data-tone="allow"],
+.amh-console [data-tone="public"] { --amh-tone: var(--amh-green); }
+.amh-console [data-tone="reference"],
+.amh-console [data-tone="confidential"] { --amh-tone: var(--amh-amber); }
+.amh-console [data-tone="deny"],
+.amh-console [data-tone="private"] { --amh-tone: var(--amh-rose); }
+.amh-console [data-tone="capture"] { --amh-tone: var(--amh-violet); }
+.amh-console [data-tone="project"] { --amh-tone: var(--amh-sky); }
+.amh-console [data-tone="secret"] { --amh-tone: var(--amh-pink); }
+
+.amh-header {
+    padding: clamp(16px, 3vw, 28px);
+    border: 1px solid var(--amh-border);
+    border-radius: 14px;
+    background: var(--amh-surface);
+    background: linear-gradient(130deg, var(--amh-surface) 40%, var(--background-modifier-hover));
+}
+
+.amh-header h1 {
+    margin: 0 0 8px;
+    font-size: clamp(1.25rem, 2.4vw, 1.8rem);
+    line-height: 1.25;
+    letter-spacing: -0.025em;
+}
+
+.amh-muted {
+    color: var(--text-muted);
+    font-size: var(--font-ui-small);
+    overflow-wrap: anywhere;
+}
+
+.amh-actions,
+.amh-pills,
+.amh-fields,
+.amh-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+}
+
+.amh-actions { margin-top: 12px; }
+
+.amh-console button,
+.amh-review-modal button {
+    height: auto;
+    min-height: 30px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+}
+
+.amh-console button:focus-visible,
+.amh-review-modal button:focus-visible {
+    outline: 2px solid var(--interactive-accent);
+    outline-offset: 2px;
+}
+
+.amh-console button:disabled { cursor: default; }
+
+.amh-kpis,
+.amh-agents {
+    display: grid;
+    gap: 10px;
+    grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr));
+}
+
+.amh-kpis { margin: 14px 0; }
+
+.amh-console button.amh-kpi,
+.amh-console button.amh-agent,
+.amh-console button.amh-row {
+    display: grid;
+    justify-content: stretch;
+    align-content: start;
+    gap: 6px;
+    padding: 12px;
+    text-align: start;
+    background: var(--background-primary);
+    color: var(--text-normal);
+    border: 1px solid var(--amh-border);
+    border-radius: 10px;
+    box-shadow: none;
+}
+
+.amh-console button.amh-kpi {
+    min-height: 93px;
+    border-top: 3px solid var(--amh-tone);
+}
+
+.amh-console button.amh-kpi:hover,
+.amh-console button.amh-row:hover,
+.amh-console button.amh-agent:hover,
+.amh-console button.amh-agent[aria-pressed="true"] {
+    border-color: var(--interactive-accent);
+    background: var(--background-modifier-hover);
+}
+
+.amh-kpi-label {
+    font-size: var(--font-ui-small);
+    color: var(--text-muted);
+}
+
+.amh-kpi-value {
+    font-size: 1.65rem;
+    line-height: 1;
+    font-weight: var(--font-semibold);
+    font-variant-numeric: tabular-nums;
+}
+
+.amh-level-bar {
+    display: flex;
+    height: 6px;
+    gap: 2px;
+    margin-top: 3px;
+    overflow: hidden;
+    border-radius: 8px;
+}
+
+.amh-level-bar span {
+    flex-basis: 0;
+    background: var(--amh-tone);
+}
+
+.amh-tabs {
+    gap: 4px;
+    padding: 4px;
+    border: 1px solid var(--amh-border);
+    border-radius: 10px;
+    background: var(--amh-surface);
+}
+
+.amh-console button.amh-tab,
+.amh-console button.amh-pill {
+    box-shadow: none;
+    border: 1px solid transparent;
+    color: var(--text-muted);
+    background: transparent;
+}
+
+.amh-console button.amh-tab { flex: 1 1 155px; }
+
+.amh-console button.amh-pill {
+    border-color: var(--amh-border);
+    border-radius: 99px;
+}
+
+.amh-console button.amh-tab:hover,
+.amh-console button.amh-pill:hover {
+    background: var(--background-modifier-hover);
+    color: var(--text-normal);
+}
+
+.amh-console button.amh-tab[aria-pressed="true"],
+.amh-console button.amh-pill[aria-pressed="true"] {
+    color: var(--text-on-accent);
+    border-color: var(--interactive-accent);
+    background: var(--interactive-accent);
+}
+
+.amh-panel { padding-top: 16px; }
+.amh-controls { margin: 12px 0; }
+.amh-fields { margin-bottom: 8px; }
+
+.amh-fields input {
+    flex: 1 1 170px;
+    min-width: 0;
+}
+
+.amh-fields select { max-width: 100%; }
+
+.amh-list {
+    display: grid;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.amh-card,
+.amh-edge {
+    padding: 12px;
+    border: 1px solid var(--amh-border);
+    border-radius: 10px;
+    background: var(--amh-surface);
+}
+
+.amh-card h3,
+.amh-agent-name,
+.amh-row-title {
+    margin: 0;
+    font-size: var(--font-ui-medium);
+    font-weight: var(--font-semibold);
+    overflow-wrap: anywhere;
+}
+
+.amh-card > .amh-muted { margin-top: 6px; }
+.amh-card > .amh-pills { margin-top: 8px; }
+
+.amh-badge {
+    display: inline-block;
+    padding: 2px 8px;
+    color: var(--text-muted);
+    background: var(--background-primary);
+    border: 1px solid var(--amh-tone, var(--amh-border));
+    border-radius: 99px;
+    font-size: var(--font-ui-small);
+    font-weight: var(--font-medium);
+    overflow-wrap: anywhere;
+}
+
+.amh-badge[data-tone] {
+    color: var(--text-normal);
+    background: color-mix(in srgb, var(--amh-tone) 12%, var(--background-primary));
+}
+
+.amh-summary {
+    margin: 9px 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.amh-console button.amh-reject { color: var(--text-error); }
+.amh-console button.amh-link { margin-top: 8px; color: var(--text-accent); }
+.amh-totals { margin: 13px 0; }
+
+.amh-edge {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.amh-console button.amh-edge-node {
+    flex: 1 0 min(130px, 100%);
+    color: var(--text-accent);
+}
+
+.amh-arrow { color: var(--text-muted); }
+
+.amh-empty,
+.amh-error {
+    padding: 12px;
+    color: var(--text-muted);
+    border: 1px dashed var(--amh-border);
+    border-radius: 8px;
+}
+
+.amh-error {
+    margin-top: 10px;
+    color: var(--text-error);
+    overflow-wrap: anywhere;
+}
+
+.amh-review-modal .amh-modal-title {
+    margin: 0 0 8px;
+    font-weight: var(--font-semibold);
+    overflow-wrap: anywhere;
+}
+
+.amh-review-modal code { overflow-wrap: anywhere; }
+.amh-review-modal label { display: block; margin-top: 12px; }
+.amh-review-modal textarea { display: block; width: 100%; margin-top: 6px; }
+.amh-review-modal .amh-actions { justify-content: flex-end; }

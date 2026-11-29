@@ -85,6 +85,7 @@ EXCLUDED_DIRS = OBSIDIAN_DIRS | {
     "writing",
     "secrets",
     "docs",
+    "integrations",
 }
 
 INDEX_EXTENSIONS = {".md", ".yaml", ".yml"}
@@ -240,24 +241,25 @@ def rel_path(path: Path) -> str:
     return str(path.relative_to(ROOT))
 
 
-def is_obsidian_artifact(relative: Path) -> bool:
-    return bool(OBSIDIAN_DIRS.intersection(part.casefold() for part in relative.parts)) or (
+def is_local_ui_artifact(relative: Path) -> bool:
+    excluded = OBSIDIAN_DIRS | {"integrations"}
+    return bool(excluded.intersection(part.casefold() for part in relative.parts)) or (
         len(relative.parts) == 1
         and (relative.name.startswith("Untitled")
              or re.fullmatch(r"\d{4}-\d{2}-\d{2}\.md", relative.name) is not None)
     )
 
 
-def is_obsidian_path(path: Path) -> bool:
+def is_local_ui_path(path: Path) -> bool:
     path = ROOT / path
-    if path.is_relative_to(ROOT) and is_obsidian_artifact(path.relative_to(ROOT)):
+    if path.is_relative_to(ROOT) and is_local_ui_artifact(path.relative_to(ROOT)):
         return True
     root = ROOT.resolve()
     try:
         resolved = path.resolve()
     except (OSError, RuntimeError, ValueError):
         return False
-    return resolved.is_relative_to(root) and is_obsidian_artifact(resolved.relative_to(root))
+    return resolved.is_relative_to(root) and is_local_ui_artifact(resolved.relative_to(root))
 
 
 def iter_indexable_files() -> Iterable[Path]:
@@ -265,9 +267,9 @@ def iter_indexable_files() -> Iterable[Path]:
         if not path.is_file() or path.suffix.lower() not in INDEX_EXTENSIONS:
             continue
         relative = path.relative_to(ROOT)
-        if EXCLUDED_DIRS.intersection(relative.parts) or is_obsidian_artifact(relative):
+        if EXCLUDED_DIRS.intersection(relative.parts) or is_local_ui_artifact(relative):
             continue
-        if path.is_symlink() and is_obsidian_path(path):
+        if path.is_symlink() and is_local_ui_path(path):
             continue
         yield path
 
@@ -776,7 +778,7 @@ def obsidian_project_link(project: str) -> Optional[str]:
     if not project or project in {".", ".."} or re.search(r"[\\/|#\[\]\r\n]", project):
         return None
     relative = f"projects/{project}/overview.md"
-    if (ROOT / relative).is_file() and not is_obsidian_path(Path(relative)):
+    if (ROOT / relative).is_file() and not is_local_ui_path(Path(relative)):
         return obsidian_wikilink(relative, project)
     return None
 
@@ -1658,7 +1660,7 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
     if not identifier:
         raise ValueError("id_or_path is required")
     denied = {"id_or_path": identifier, "agent": agent, "access": "deny"}
-    if is_obsidian_path(Path(identifier)):
+    if is_local_ui_path(Path(identifier)):
         return denied
 
     refresh_index()
@@ -1669,7 +1671,7 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
     conn.close()
     if not row:
         raise KeyError(f"memory not found: {identifier}")
-    if is_obsidian_path(Path(row["path"])):
+    if is_local_ui_path(Path(row["path"])):
         return denied
 
     item = row_to_item(row, agent, include_body=True)
