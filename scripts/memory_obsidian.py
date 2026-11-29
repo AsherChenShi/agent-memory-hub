@@ -419,12 +419,14 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target):
         """SELECT id, path, title, type, project, sensitivity, status, scope, agent_visibility,
                   authority_level, updated_at, last_validated_at, summary FROM memories"""
     )}
-    active_paths = {note.path.as_posix() for note in active_notes(notes)}
+    active_by_path = {note.path.as_posix(): note for note in active_notes(notes)}
+    active_paths = set(active_by_path)
     active_rows = [rows_by_path[path] for path in sorted(active_paths & rows_by_path.keys())
                    if rows_by_path[path]["status"] == "active"]
     active = [
         {**{field: row[field] for field in NOTE_FIELDS},
          **{field: row[field] for field in ("authority_level", "updated_at", "last_validated_at", "summary")},
+         "pack_id": active_by_path[row["path"]].meta.get("pack_id"),
          "stale_warning": mcp.compute_stale_warning(
              row["type"], row["authority_level"], row["last_validated_at"], row["updated_at"],
          )}
@@ -487,21 +489,31 @@ def sync_views(root, mcp, configure_vault=False, force_colors=False):
     root = Path(root).resolve()
     with vault_lock(root):
         directory = private_directory(root / "obsidian")
-        directory.chmod(0o700)
+        if directory.stat().st_mode & 0o777 != 0o700:
+            directory.chmod(0o700)
         mcp.refresh_index()
         notes = vault_notes(root, mcp)
         active = active_notes(notes)
         with closing(mcp.connect_db()) as conn:
-            private_write(directory / "Dashboard.md", dashboard(
+            dashboard_content = dashboard(
                 root, mcp, conn, active, pending_notes(notes, "proposals"), pending_notes(notes, "needs-review"),
-            ))
-        private_write(directory / "Lineage-Graph.md", lineage_graph(mcp, notes, active))
-        private_write(directory / "Active-Memories.base", bases_view(
-            "active", "Active Canonical Memories", "title project type sensitivity authority_level updated_at",
-        ))
-        private_write(directory / "Review-Inbox.base", bases_view(
-            "proposed", "Pending Review Queue", "title project type sensitivity proposed_by created_at",
-        ))
+            )
+        views = {
+            "Dashboard.md": dashboard_content,
+            "Lineage-Graph.md": lineage_graph(mcp, notes, active),
+            "Active-Memories.base": bases_view(
+                "active", "Active Canonical Memories", "title project type sensitivity authority_level updated_at",
+            ),
+            "Review-Inbox.base": bases_view(
+                "proposed", "Pending Review Queue", "title project type sensitivity proposed_by created_at",
+            ),
+        }
+        for name, content in views.items():
+            path = directory / name
+            if path.is_symlink():
+                raise ValueError(f"Obsidian view cannot be a symbolic link: {name}")
+            if not path.is_file() or path.read_text(encoding="utf-8") != content:
+                private_write(path, content)
         if configure_vault:
             configure(root, force_colors)
         return status(root, mcp, notes)

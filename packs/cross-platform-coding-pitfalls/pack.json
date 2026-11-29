@@ -1,0 +1,6 @@
+{
+  "id": "cross-platform-coding-pitfalls",
+  "version": "1.0.0",
+  "title": "Cross-Platform Agent & Runtime Pitfalls",
+  "description": "Battle-tested pitfalls across macOS/Linux desktop apps, SQLite FTS5 concurrency, YAML WikiLinks, SSRF Fake-IP ranges, and subprocess safety."
+}

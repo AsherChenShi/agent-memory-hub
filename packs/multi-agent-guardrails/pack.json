@@ -1,0 +1,6 @@
+{
+  "id": "multi-agent-guardrails",
+  "version": "1.0.0",
+  "title": "Multi-Agent Delegation & Safety Guardrails",
+  "description": "Core guardrails for orchestrator-worker delegation, read-only preflight checks, untracked config protection, and untrusted Zone B isolation."
+}

@@ -48,8 +48,8 @@ def each_memory_file
   # hook + scripts/secret_scan.py, which has fewer false positives.
   Dir.glob(File.join(ROOT, "**", "*.{md,yaml}")).sort.each do |path|
     rel = path.sub(/^#{Regexp.escape(ROOT)}\//, "")
-    # Skip developer files, session checkpoints, and local Obsidian artifacts.
-    next if rel.start_with?("docs/", "scripts/", "reports/sessions/", ".obsidian/", ".trash/", "obsidian/", "integrations/")
+    # Skip developer files, uninstalled pack templates, and local runtime artifacts.
+    next if rel.start_with?("docs/", "scripts/", "packs/", "reports/sessions/", ".obsidian/", ".trash/", "obsidian/", "integrations/")
     yield path
   end
 end

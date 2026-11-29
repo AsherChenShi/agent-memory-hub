@@ -664,11 +664,21 @@ def build_parser() -> argparse.ArgumentParser:
     memory_startup.add_parser(groups)
     import memory_obsidian
     memory_obsidian.add_parser(groups)
+    import memory_init
+    memory_init.add_parser(groups)
+    import memory_packs
+    memory_packs.add_parser(groups)
     return parser
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.group in ("init", "doctor"):
+        import memory_init
+        return memory_init.dispatch(args, ROOT, _mcp)
+    if args.group == "packs":
+        import memory_packs
+        return memory_packs.dispatch(args, ROOT, _mcp)
     if args.group == "obsidian":
         import memory_obsidian
         if args.action == "sync":

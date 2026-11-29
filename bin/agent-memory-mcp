@@ -86,7 +86,9 @@ EXCLUDED_DIRS = OBSIDIAN_DIRS | {
     "secrets",
     "docs",
     "integrations",
+    "packs",
 }
+NESTED_EXCLUDED_DIRS = EXCLUDED_DIRS - {"packs"}
 
 INDEX_EXTENSIONS = {".md", ".yaml", ".yml"}
 
@@ -140,7 +142,7 @@ def strip_comment(line: str) -> str:
     return line.rstrip()
 
 
-def yaml_like_load(text: str) -> Any:
+def yaml_like_load(text: str, *, strict: bool = False) -> Any:
     """Parse the small YAML subset used by this vault.
 
     Supports nested dictionaries and scalar lists by indentation. This is not a
@@ -155,13 +157,39 @@ def yaml_like_load(text: str) -> Any:
         if not cleaned.strip():
             continue
         indent = len(cleaned) - len(cleaned.lstrip(" "))
-        raw_lines.append((indent, cleaned.strip()))
+        line = cleaned.strip()
+        if strict and "\t" in cleaned[:len(cleaned) - len(cleaned.lstrip())]:
+            raise ValueError("unexpected tab in YAML indentation")
+        if strict and re.match(r"- [\w-]+:(?:\s|$)", line):
+            raw_lines.extend(((indent, "-"), (indent + 2, line[2:])))
+        else:
+            raw_lines.append((indent, line))
+
+    def scalar(value: str) -> Any:
+        if strict:
+            if value.startswith(("'", '"')) and (len(value) < 2 or value[-1] != value[0]):
+                raise ValueError("unclosed YAML string")
+            if value.startswith(("[", "{")):
+                visible = re.sub(r'''"(?:\\.|[^"\\])*"''' + r"|'(?:''|[^'])*'", "", value)
+                end = "]" if value.startswith("[") else "}"
+                if (not value.endswith(end) or '"' in visible or "'" in visible
+                        or visible.count("[") != visible.count("]") or visible.count("{") != visible.count("}")):
+                    raise ValueError("invalid YAML flow collection")
+                if value.startswith("{"):
+                    # The vault uses block mappings and empty or JSON-style flow mappings.
+                    return json.loads(value)
+            elif value and not value.startswith(("'", '"')) and re.search(r":(?:\s|$)", value):
+                raise ValueError("unexpected mapping separator in YAML scalar")
+        return parse_scalar(value)
+
+    def list_item(line: str) -> bool:
+        return line.startswith("- ") or (strict and line == "-")
 
     def parse_block(index: int, indent: int) -> Tuple[Any, int]:
         if index >= len(raw_lines):
             return {}, index
 
-        is_list = raw_lines[index][0] == indent and raw_lines[index][1].startswith("- ")
+        is_list = raw_lines[index][0] == indent and list_item(raw_lines[index][1])
         container: Any = [] if is_list else {}
 
         while index < len(raw_lines):
@@ -169,24 +197,34 @@ def yaml_like_load(text: str) -> Any:
             if line_indent < indent:
                 break
             if line_indent > indent:
+                if strict:
+                    raise ValueError("unexpected YAML indentation")
                 index += 1
                 continue
 
             if isinstance(container, list):
-                if not line.startswith("- "):
+                if not list_item(line):
                     break
-                container.append(parse_scalar(line[2:].strip()))
-                index += 1
+                if strict and line == "-" and index + 1 < len(raw_lines) and raw_lines[index + 1][0] > indent:
+                    child, index = parse_block(index + 1, raw_lines[index + 1][0])
+                    container.append(child)
+                else:
+                    container.append(scalar(line[2:].strip()))
+                    index += 1
                 continue
 
-            if ":" not in line:
+            if ":" not in line or (strict and list_item(line)):
+                if strict:
+                    raise ValueError("expected a YAML mapping entry")
                 index += 1
                 continue
             key, rest = line.split(":", 1)
             key = key.strip()
             rest = rest.strip()
+            if strict and (not key or key in container):
+                raise ValueError("empty or repeated YAML mapping key")
             if rest:
-                container[key] = parse_scalar(rest)
+                container[key] = scalar(rest)
                 index += 1
             else:
                 next_index = index + 1
@@ -199,7 +237,9 @@ def yaml_like_load(text: str) -> Any:
 
         return container, index
 
-    parsed, _ = parse_block(0, raw_lines[0][0] if raw_lines else 0)
+    parsed, consumed = parse_block(0, raw_lines[0][0] if raw_lines else 0)
+    if strict and consumed != len(raw_lines):
+        raise ValueError("mixed YAML mapping and sequence entries")
     return parsed
 
 
@@ -262,14 +302,30 @@ def is_local_ui_path(path: Path) -> bool:
     return resolved.is_relative_to(root) and is_local_ui_artifact(resolved.relative_to(root))
 
 
+def is_pack_source_path(path: Path) -> bool:
+    path = ROOT / path
+    if path.is_relative_to(ROOT) and path.relative_to(ROOT).parts[:1] == ("packs",):
+        return True
+    root = ROOT.resolve()
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return resolved.is_relative_to(root) and any(
+        part.casefold() == "packs" for part in resolved.relative_to(root).parts[:1]
+    )
+
+
 def iter_indexable_files() -> Iterable[Path]:
     for path in ROOT.rglob("*"):
         if not path.is_file() or path.suffix.lower() not in INDEX_EXTENSIONS:
             continue
         relative = path.relative_to(ROOT)
-        if EXCLUDED_DIRS.intersection(relative.parts) or is_local_ui_artifact(relative):
+        if (relative.parts[0].casefold() in EXCLUDED_DIRS
+                or NESTED_EXCLUDED_DIRS.intersection(relative.parts[1:])
+                or is_local_ui_artifact(relative)):
             continue
-        if path.is_symlink() and is_local_ui_path(path):
+        if path.is_symlink() and (is_local_ui_path(path) or is_pack_source_path(path)):
             continue
         yield path
 
@@ -1660,7 +1716,7 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
     if not identifier:
         raise ValueError("id_or_path is required")
     denied = {"id_or_path": identifier, "agent": agent, "access": "deny"}
-    if is_local_ui_path(Path(identifier)):
+    if is_local_ui_path(Path(identifier)) or is_pack_source_path(Path(identifier)):
         return denied
 
     refresh_index()
@@ -1671,7 +1727,7 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
     conn.close()
     if not row:
         raise KeyError(f"memory not found: {identifier}")
-    if is_local_ui_path(Path(row["path"])):
+    if is_local_ui_path(Path(row["path"])) or is_pack_source_path(Path(row["path"])):
         return denied
 
     item = row_to_item(row, agent, include_body=True)
@@ -2566,7 +2622,7 @@ def serve() -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Personal Agent Memory MCP server")
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(dest="command")
 
     subparsers.add_parser("index", help="Refresh the SQLite FTS index")
 
@@ -2680,7 +2736,7 @@ def main() -> int:
         json_response(process_captures(payload))
     elif args.command == "propose-write":
         json_response(propose_write(vars(args)))
-    elif args.command == "serve":
+    elif args.command in (None, "serve"):
         serve()
     return 0
 

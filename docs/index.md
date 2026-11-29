@@ -10,6 +10,7 @@ developer/reference docs and is the in-repo home for the directory layout.
 | `index.md` | this index + directory layout | — |
 | `implementation-map.md` | as-built: plan→file map, divergences, change log | verified |
 | `local-memory-upgrade.md` | local Dreaming implementation, CLI and acceptance | implemented |
+| [`live-benchmark-report.md`](live-benchmark-report.md) | reproducible A/B benchmark for recall and memory governance | verified |
 | `usage.md` | full command reference (index/query, gateway, capture) | verified |
 | `phone-gateway.md` | Telegram / Feishu connection setup | verified |
 | `security-hardening.md` | secret scanning, fail-closed, staleness, rate limits | verified |

@@ -146,16 +146,19 @@ bin/agent-memory-cli secrets check
 
 完整验收报告见 [`docs/memory-review-acceptance.md`](docs/memory-review-acceptance.md) 与 [`docs/memory-review-followup-acceptance.md`](docs/memory-review-followup-acceptance.md)。
 
+[20 场景 A/B 基准报告](docs/live-benchmark-report.md)覆盖避坑规则召回、跨 Agent 访问权限、Zone B 隔离和旧版记忆过滤。
+
 ---
 
 ## 快速开始
 
 ```bash
-# 1. 构建可重建的 SQLite FTS5 派生索引
-bin/agent-memory-mcp index
+# 1. 先预览，再刷新索引、安装 Git 钩子并配置客户端
+bin/agent-memory-cli init
+bin/agent-memory-cli init --yes
 
-# 2. 检查本机工具链并打印 4 大编码 Agent 的 MCP 注册配置片段
-scripts/doctor.sh
+# 2. 用 Python 检查记忆库和客户端配置
+bin/agent-memory-cli doctor
 
 # 3. 按任务构建上下文包（支持 codex, claude_code, antigravity, gemini_cli）
 bin/agent-memory-mcp context-pack --task "debug fixture timeout" \
@@ -169,19 +172,21 @@ bin/agent-memory-cli proposals list
 bin/agent-memory-cli proposals approve <proposal_id>
 ```
 
-### 一键多端接线
+`init` 会检测 Codex、Claude Code、Gemini CLI 和 Antigravity，未检测到客户端时默认选择全部四个。可用 `--agents codex,claude` 指定客户端。已有客户端文件发生变更时只备份一次。检测到 Obsidian 应用或库配置时会自动配置，可通过 `--with-obsidian` 或 `--no-obsidian` 手动指定。CI 中可用 `doctor --portable --json` 跳过本机客户端和 Git 钩子检查。
+
+### 入门护栏记忆包
+
+`multi-agent-guardrails` 涵盖安全委派、工具操作和结果复核。`cross-platform-coding-pitfalls` 涵盖桌面应用、数据库和运行时的常见陷阱。每个包包含六条记忆。安装会将 `packs/` 中的模板复制到 `wiki/packs/<id>/` 并刷新召回索引，Obsidian 治理台会为这些记忆显示 `pack:<id>` 徽标。
 
 ```bash
-# Antigravity（IDE / App / agy CLI）—— 安装全局插件包（MCP + 规则 + Skill + PreInvocation 自动召回钩子）
-bin/agent-memory-cli startup plugin-sync
-
-# Gemini CLI —— 同步 ~/.gemini/GEMINI.md 托管区块并无损合并 ~/.gemini/settings.json
-bin/agent-memory-cli startup sync --agent gemini
-bin/agent-memory-cli startup gemini-mcp-sync
-
-# Codex —— 仅同步 ~/.codex/AGENTS.md 中的托管区块，逐字保留其余私人规则
-bin/agent-memory-cli startup sync --agent codex
+bin/agent-memory-cli packs list --json
+bin/agent-memory-cli packs install multi-agent-guardrails
+bin/agent-memory-cli packs install all
+bin/agent-memory-cli packs remove multi-agent-guardrails
+bin/agent-memory-cli init --yes --with-packs all
 ```
+
+可用 `init --with-packs` 加逗号分隔的包 ID 选择安装项。重复安装会保留内容一致的文件。替换已修改的笔记，或卸载包含修改或额外文件的包时，需要显式传入 `--force`。
 
 ---
 

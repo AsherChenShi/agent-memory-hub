@@ -232,6 +232,20 @@ test("filters proposals, switches Agent access, and follows evidence links", asy
     assert.deepEqual(state.links[1], [capture.source_path, "", "split"]);
 });
 
+test("shows a starter pack badge only for active memories with a pack ID", async () => {
+    const { state, root } = await openConsole();
+    state.active_memories.push({
+        ...privateNote, id: "starter", title: "Starter guardrail", pack_id: "multi-agent-guardrails",
+    });
+    root.click("刷新数据");
+    await turn();
+    root.click("超期预警 (Stale)");
+    const starter = root.find(node => node.tag === "button" && node.textContent.includes("Starter guardrail"));
+    const ordinary = root.find(node => node.tag === "button" && node.textContent.includes(privateNote.title));
+    assert.equal(starter.find(node => node.text === "pack:multi-agent-guardrails").tag, "span");
+    assert.doesNotMatch(ordinary.textContent, /pack:/);
+});
+
 test("approves only after the second click and refreshes the proposal list", async () => {
     const { state, root } = await openConsole();
     root.click("批准入库");

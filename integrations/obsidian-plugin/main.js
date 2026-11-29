@@ -442,6 +442,7 @@ class GovernanceView extends ItemView {
                 const row = button(list, "", () => this.openNote(item.path), "amh-row");
                 row.createEl("span", { cls: "amh-row-title", text: item.title });
                 const labels = this.noteBadges(row, item);
+                if (item.pack_id) badge(labels, `pack:${item.pack_id}`);
                 if (item.stale_warning) {
                     badge(labels, `超期 · ${item.stale_warning.days_since} 天（阈值 ${item.stale_warning.threshold_days} 天）`, "deny");
                 }

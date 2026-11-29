@@ -146,16 +146,19 @@ All recall and safety checks run locally in isolated temporary vaults with zero 
 
 Full acceptance reports: [`docs/memory-review-acceptance.md`](docs/memory-review-acceptance.md) and [`docs/memory-review-followup-acceptance.md`](docs/memory-review-followup-acceptance.md).
 
+The [20-scenario A/B benchmark](docs/live-benchmark-report.md) covers guardrail recall, cross-agent access, Zone B isolation and superseded memories.
+
 ---
 
 ## Quickstart
 
 ```bash
-# 1. Build the derived SQLite FTS5 index
-bin/agent-memory-mcp index
+# 1. Preview setup, then refresh the index, install the hook, and wire the clients
+bin/agent-memory-cli init
+bin/agent-memory-cli init --yes
 
-# 2. Check environment & print MCP registration snippets for all 4 coding agents
-scripts/doctor.sh
+# 2. Check the vault and client wiring with Python
+bin/agent-memory-cli doctor
 
 # 3. Recall a task-scoped context pack (works with codex, claude_code, antigravity, gemini_cli)
 bin/agent-memory-mcp context-pack --task "debug fixture timeout" \
@@ -169,19 +172,21 @@ bin/agent-memory-cli proposals list
 bin/agent-memory-cli proposals approve <proposal_id>
 ```
 
-### One-Command Client Wiring
+`init` detects Codex, Claude Code, Gemini CLI, and Antigravity and selects all four if it finds none. Use `--agents codex,claude` to select specific clients. Existing client files are backed up once when they change. Obsidian setup is automatic when its vault settings or app are present. Use `--with-obsidian` or `--no-obsidian` to override detection. Run `doctor --portable --json` in CI to check the vault without local client or hook checks.
+
+### Starter guardrail packs
+
+`multi-agent-guardrails` covers safe delegation, tool use, and review. `cross-platform-coding-pitfalls` covers desktop, database, and runtime pitfalls. Each pack includes six memories. Installing a pack copies its templates from `packs/` into `wiki/packs/<id>/`, refreshes recall, and shows a `pack:<id>` badge in the Obsidian console.
 
 ```bash
-# Antigravity (IDE / App / agy CLI) — installs global plugin bundle (MCP + rules + skill + PreInvocation auto-recall hook)
-bin/agent-memory-cli startup plugin-sync
-
-# Gemini CLI — syncs managed section in ~/.gemini/GEMINI.md & merges ~/.gemini/settings.json
-bin/agent-memory-cli startup sync --agent gemini
-bin/agent-memory-cli startup gemini-mcp-sync
-
-# Codex — syncs managed section in ~/.codex/AGENTS.md (preserves all other user rules)
-bin/agent-memory-cli startup sync --agent codex
+bin/agent-memory-cli packs list --json
+bin/agent-memory-cli packs install multi-agent-guardrails
+bin/agent-memory-cli packs install all
+bin/agent-memory-cli packs remove multi-agent-guardrails
+bin/agent-memory-cli init --yes --with-packs all
 ```
+
+Use a comma-separated list of IDs with `init --with-packs` to select packs. Use `--force` on install only to replace a changed bundled note, or on remove to delete a pack directory with modified or additional files. Reinstalling unchanged notes leaves their files intact.
 
 ---
 
