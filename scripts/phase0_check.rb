@@ -49,7 +49,7 @@ def each_memory_file
   Dir.glob(File.join(ROOT, "**", "*.{md,yaml}")).sort.each do |path|
     rel = path.sub(/^#{Regexp.escape(ROOT)}\//, "")
     # Skip developer files, uninstalled pack templates, and local runtime artifacts.
-    next if rel.start_with?("docs/", "scripts/", "packs/", "reports/sessions/", ".obsidian/", ".trash/", "obsidian/", "integrations/")
+    next if rel.start_with?("docs/", "scripts/", "packs/", "reports/sessions/", ".obsidian/", ".trash/", "obsidian/", "integrations/", "evals/datasets/")
     yield path
   end
 end

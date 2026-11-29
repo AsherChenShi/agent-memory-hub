@@ -174,7 +174,9 @@ class MemoryWorkboardTests(unittest.TestCase):
         self.assertIn(replacement["entry_id"], ids)
 
     def test_context_pack_includes_only_whole_authorized_notes_within_budget(self):
-        search = patch.object(self.mcp, "search_memories", return_value={"items": []})
+        search = patch.object(self.mcp, "search_candidates", side_effect=lambda *args, **kwargs: {
+            "items": [], "denied_count": 0,
+        })
         search.start()
         self.addCleanup(search.stop)
         private = "private-detail-that-must-stay-hidden"

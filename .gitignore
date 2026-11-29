@@ -87,3 +87,6 @@ exports/*/*/
 
 # Synthetic real-provider acceptance is a local runtime report.
 reports/native-task-acceptance.json
+
+# Downloaded public benchmark datasets stay local.
+evals/datasets/cache/

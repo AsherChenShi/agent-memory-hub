@@ -4,20 +4,25 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from heapq import nlargest
 import html
+from itertools import combinations
 import json
 from pathlib import Path
 import re
 import subprocess
 import time
 
+from memory_conflicts import active_canonical, conflict_groups
 from memory_episodes import private_write, vault_lock
 from memory_review import active_pool, rank_candidates
 from memory_tiers import governance_pool, proposal_tier
+from memory_trace import pack_records, references
 
 
 VIEWS = (
-    "Dashboard.md", "Review-Inbox.base", "Active-Memories.base", "Lineage-Graph.md",
+    "Dashboard.md", "Review-Inbox.base", "Active-Memories.base", "Governance-Alerts.base",
+    "Lineage-Graph.md", "Lineage.canvas",
 )
 BANNER = (
     "> Derived, gitignored governance view. "
@@ -41,6 +46,8 @@ CONFIG_PROBES = (
 )
 NOTE_FIELDS = ("id", "path", "title", "type", "project", "sensitivity")
 AGENT_FIELDS = ("role", "max_sensitivity", "sensitive_access", "write_mode", "cloud_processing")
+CONFLICT_FIELDS = (*NOTE_FIELDS, "scope", "authority_level", "updated_at", "summary")
+BODY_PREVIEW_LENGTH = 480
 
 
 @dataclass
@@ -168,6 +175,8 @@ def dashboard(root, mcp, conn, active, proposals, captures, repo_root):
         "# Agent Memory Hub", "", BANNER, "",
         "- [[obsidian/Active-Memories.base|Active Canonical Memories Table]]",
         "- [[obsidian/Review-Inbox.base|Pending Review Inbox Table]]",
+        "- [[obsidian/Governance-Alerts.base|Governance Alerts]]",
+        "- [[obsidian/Lineage.canvas|Lineage Canvas]]",
         "- [[obsidian/Lineage-Graph|Memory Lineage & Graph Hub]]", "",
         *exposure_matrix(root, mcp, active),
         "", "## Pending Review Inbox (Zone B)",
@@ -265,17 +274,17 @@ def endpoints(prefix, note):
 
 def lineage_data(mcp, notes):
     by_id = {note.id: note for note in notes}
+    by_path = {note.path.as_posix(): note.id for note in notes}
     edges = set()
     for note in notes:
-        supersedes = note.meta.get("supersedes") or []
-        if isinstance(supersedes, str):
-            supersedes = [supersedes]
-        for ident in supersedes if isinstance(supersedes, list) else []:
-            if str(ident) in by_id:
-                edges.add((note.id, str(ident)))
-        successor = str(note.meta.get("superseded_by") or "")
-        if successor in by_id:
-            edges.add((successor, note.id))
+        for ref in references(note.meta.get("supersedes")):
+            ident = by_path.get(ref, ref)
+            if ident in by_id and ident != note.id:
+                edges.add((note.id, ident))
+        for ref in references(note.meta.get("superseded_by")):
+            successor = by_path.get(ref, ref)
+            if successor in by_id and successor != note.id:
+                edges.add((successor, note.id))
     supersessions = [
         {**endpoints("new", by_id[new]), **endpoints("old", by_id[old]), "status": by_id[old].meta.get("status")}
         for new, old in sorted(edges)
@@ -286,23 +295,57 @@ def lineage_data(mcp, notes):
     source_ids = {note.id: note for note in sources.values()}
     evidence = []
     for node in notes:
-        if node.path.parent != Path("inbox/needs-review"):
-            continue
         source_id = str(node.meta.get("source_id") or index["nodes"].get(node.id, {}).get("source_id") or "")
         indexed_path = index["sources"].get(source_id, {}).get("path")
-        source = sources.get(indexed_path) or source_ids.get(source_id)
-        if source:
+        declared_path = node.meta.get("source_path")
+        source = sources.get(declared_path) if isinstance(declared_path, str) else None
+        source = source or sources.get(indexed_path) or source_ids.get(source_id)
+        if source and source != node:
             evidence.append({**endpoints("node", node), **endpoints("source", source)})
     return {"supersessions": supersessions, "evidence": evidence}
 
 
-def bases_view(status, title, columns):
+def conflicts_data(conn):
+    groups = conflict_groups(active_canonical(conn))
+    for group in groups:
+        items = []
+        for item in group["items"]:
+            body = item["body"]
+            preview = body if len(body) <= BODY_PREVIEW_LENGTH else body[:BODY_PREVIEW_LENGTH - 1] + "…"
+            items.append({**{key: item[key] for key in CONFLICT_FIELDS}, "body_preview": preview})
+        group["items"] = items
+    return groups
+
+
+def lineage_canvas(lineage, conflicts):
+    links = [
+        *((edge["new_path"], edge["old_path"], "5", "Supersedes") for edge in lineage["supersessions"]),
+        *((edge["node_path"], edge["source_path"], "3", "Evidence") for edge in lineage["evidence"]),
+        *((left["path"], right["path"], "1", group["topic_key"])
+          for group in conflicts for left, right in combinations(group["items"], 2)),
+    ]
+    files = sorted({file for origin, target, _, _ in links for file in (origin, target)})
+    node_ids = {file: f"note-{index}" for index, file in enumerate(files)}
+    nodes = [
+        {"id": node_ids[file], "type": "file", "file": file,
+         "x": (index % 4) * 460, "y": (index // 4) * 320, "width": 340, "height": 220}
+        for index, file in enumerate(files)
+    ]
+    edges = [
+        {"id": f"edge-{index}", "fromNode": node_ids[origin], "toNode": node_ids[target],
+         "color": color, "label": label, "toEnd": "none" if color == "1" else "arrow"}
+        for index, (origin, target, color, label) in enumerate(links)
+    ]
+    return json.dumps({"nodes": nodes, "edges": edges}, ensure_ascii=False, indent=2) + "\n"
+
+
+def bases_view(filter_yaml, title, columns):
     order = ", ".join(["file.name", *(f"note.{column}" for column in columns.split())])
     return f"""filters:
   and:
     - not:
         - 'file.inFolder("obsidian")'
-    - 'status == "{status}"'
+{filter_yaml}
 views:
   - type: table
     name: "{title}"
@@ -426,7 +469,9 @@ def status(root, mcp, notes=None):
     views = root / "obsidian"
     return {
         "obsidian_dir_present": directory.is_dir(),
-        "views_synced": not views.is_symlink() and all((views / name).is_file() for name in VIEWS),
+        "views_synced": not views.is_symlink() and all(
+            (views / name).is_file() and not (views / name).is_symlink() for name in VIEWS
+        ),
         "graph_color_groups": len(colors) if isinstance(colors, list) else 0,
         "bookmarks_configured": bookmarks,
         "plugin_installed": plugin_installed,
@@ -451,6 +496,84 @@ def review_data(conn, mcp, note, rows_by_path, active_paths, pools):
     }
 
 
+def approval_path(root, resolve_approval_target, path, meta):
+    try:
+        if meta.get("conflict_resolution") is True and "retained_memory" in meta:
+            retained = json.loads(meta["retained_memory"])
+            return retained.get("path") if isinstance(retained, dict) else None
+        directory = resolve_approval_target(None, meta.get("type") or "knowledge_node")
+        return (directory.relative_to(root) / Path(path).name).as_posix()
+    except (TypeError, ValueError):
+        return None
+
+
+def event_time(value):
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+
+def recall_stats(root):
+    counts, latest, seen = Counter(), {}, set()
+    for pack in pack_records(root):
+        if pack["pack_id"] in seen:
+            continue
+        seen.add(pack["pack_id"])
+        timestamp = pack.get("created_at")
+        stamp = event_time(timestamp)
+        for ident in set(references(pack.get("source_ids"))):
+            counts[ident] += 1
+            if stamp is not None and (ident not in latest or stamp > latest[ident][0]):
+                latest[ident] = (stamp, timestamp)
+    return counts, {ident: timestamp for ident, (_, timestamp) in latest.items()}
+
+
+def feedback_events(mcp):
+    path = mcp.feedback_log_path()
+    if path.is_file():
+        with path.open("rb") as log:
+            for line in log:
+                try:
+                    event = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if (isinstance(event, dict) and isinstance(event.get("memory_id"), str)
+                        and event.get("signal") in ("helpful", "misleading")):
+                    yield event
+
+
+def timeline_data(mcp, rows_by_path, lineage):
+    metadata = {path: json.loads(row["evidence_meta"] or "{}") for path, row in rows_by_path.items()}
+    by_id = {row["id"]: row for row in rows_by_path.values()}
+
+    def event(row, timestamp, kind, detail=""):
+        return {**{field: row[field] for field in ("id", "path", "title", "project")},
+                "timestamp": timestamp, "kind": kind, "detail": detail}
+
+    def events():
+        for path, row in rows_by_path.items():
+            for kind in ("created", "approved", "recalled"):
+                if timestamp := metadata[path].get(f"{kind}_at"):
+                    yield event(row, timestamp, kind)
+            if row["updated_at"]:
+                yield event(row, row["updated_at"], "updated")
+        for edge in lineage["supersessions"]:
+            new_path, old_path = edge["new_path"], edge["old_path"]
+            if new_path in metadata and old_path in metadata:
+                row = rows_by_path[old_path]
+                timestamp = (metadata[old_path].get("superseded_at") or metadata[new_path].get("approved_at")
+                             or row["updated_at"])
+                yield event(row, timestamp, "superseded", edge["new_id"])
+        for feedback in feedback_events(mcp):
+            if (row := by_id.get(feedback["memory_id"])) is not None:
+                yield event(row, feedback.get("updated_at"), "feedback", feedback["signal"])
+
+    dated = ((stamp, item) for item in events() if (stamp := event_time(item["timestamp"])) is not None)
+    return [item for _, item in nlargest(100, dated, key=lambda entry: entry[0])]
+
+
 def data(root, mcp, resolve_approval_target, *, repo=None):
     """Local human snapshot. The per-agent list describes policy decisions."""
     root = Path(root).resolve()
@@ -465,17 +588,21 @@ def data(root, mcp, resolve_approval_target, *, repo=None):
 def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root):
     rows_by_path = {row["path"]: row for row in conn.execute(
         """SELECT id, path, title, type, project, sensitivity, status, scope, agent_visibility,
-                  authority_level, updated_at, last_validated_at, summary FROM memories"""
+                  authority_level, updated_at, last_validated_at, summary, evidence_meta FROM memories
+           ORDER BY path"""
     )}
     active_by_path = {note.path.as_posix(): note for note in active_notes(notes)}
     active_paths = set(active_by_path)
     active_rows = [rows_by_path[path] for path in sorted(active_paths & rows_by_path.keys())
                    if rows_by_path[path]["status"] == "active"]
     hygiene = active_hygiene(conn, mcp, (active_by_path[row["path"]] for row in active_rows), repo_root)
+    recalled, last_recalled = recall_stats(root)
     active = [
         {**{field: row[field] for field in NOTE_FIELDS},
          **{field: row[field] for field in ("authority_level", "updated_at", "last_validated_at", "summary")},
          "pack_id": active_by_path[row["path"]].meta.get("pack_id"),
+         "topic_key": json.loads(row["evidence_meta"] or "{}").get("topic_key"),
+         "recall_count": recalled[row["id"]], "last_recalled_at": last_recalled.get(row["id"]),
          **hygiene[row["path"]]}
         for row in active_rows
     ]
@@ -497,13 +624,9 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root):
     for note in pending_notes(notes, "proposals"):
         entry = review_data(conn, mcp, note, rows_by_path, active_paths, pools)
         meta = note.meta
-        try:
-            target = resolve_approval_target(None, str(meta.get("type") or "knowledge_node"))
-            target = (target.relative_to(root) / note.path.name).as_posix()
-        except ValueError:
-            target = None
         proposals.append({
-            **entry, "proposal_key": note.path.stem, "approval_target": target,
+            **entry, "proposal_key": note.path.stem,
+            "approval_target": approval_path(root, resolve_approval_target, note.path, meta),
             "tier": proposal_tier(conn, mcp, meta, note.review_text, tier_pool),
             "authority_level": meta.get("authority_level") or meta.get("authority") or "trusted_source",
             "proposed_by": meta.get("proposed_by"), "created_at": meta.get("created_at"),
@@ -521,19 +644,95 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root):
             "source_path": source.get("source_path"),
         })
 
+    conflicts = conflicts_data(conn)
+    tiers = Counter(item["tier"] for item in proposals)
+    emergency = mcp.emergency_state()
+    flagged = sum(item["flagged"] for item in active)
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "emergency": mcp.emergency_state(),
+        "emergency": emergency,
+        "action_summary": {
+            "pending_by_tier": {tier: tiers[tier] for tier in ("L1", "L2", "L3")},
+            "conflicts_count": len(conflicts), "flagged_count": flagged, "emergency_mode": emergency["mode"],
+        },
         "vault_status": status(root, mcp, notes),
         "counts": {
             "active": len(active), "proposals": len(proposals), "captures": len(captures),
             "stale": sum(bool(item["stale_warning"]) for item in active),
-            "flagged": sum(item["flagged"] for item in active),
+            "flagged": flagged,
             "by_sensitivity": {level: levels[level] for level in dict.fromkeys([*mcp.SENSITIVITY_ORDER, *levels])},
         },
         "agents": agents, "exposure_by_agent": exposure,
         "proposals": proposals, "captures": captures, "active_memories": active, "lineage": lineage,
+        "conflicts": conflicts, "timeline": timeline_data(mcp, rows_by_path, lineage),
     }
+
+
+def simulate_pack(mcp, args):
+    return mcp.context_pack({
+        "agent": args.agent, "task": args.task, "project": args.project, "cwd": args.cwd,
+        "budget_tokens": args.budget, "task_id": args.task_id, "explain": True, "record_log": False,
+    })
+
+
+def inspect_note(root, mcp, resolve_approval_target, id_or_path, *, repo=None):
+    root = Path(root).resolve()
+    supplied = Path(id_or_path)
+    if supplied.is_absolute():
+        if not supplied.is_relative_to(root):
+            return {"found": False}
+        supplied = supplied.relative_to(root)
+    with vault_lock(root):
+        mcp._refresh_index()
+        with closing(mcp.connect_db()) as conn:
+            row = conn.execute(
+                "SELECT * FROM memories WHERE path = ? OR id = ? ORDER BY path != ? LIMIT 1",
+                (supplied.as_posix(), id_or_path, supplied.as_posix()),
+            ).fetchone()
+            if row is None:
+                return {"found": False}
+
+            ident, path = row["id"], row["path"]
+            evidence = json.loads(row["evidence_meta"] or "{}")
+            repo_root = mcp.resolve_anchor_repo(repo, git_root=False) if repo is not None else root
+            anchors = mcp.probe_anchors(evidence, repo_root)
+            feedback = conn.execute(
+                "SELECT helpful, misleading FROM memory_feedback WHERE memory_id = ?", (ident,),
+            ).fetchone()
+            conflicts = [peer for group in conflict_groups(active_canonical(conn))
+                         if path in {item["path"] for item in group["items"]}
+                         for peer in group["items"] if peer["path"] != path]
+            notes = vault_notes(root, mcp)
+            lineage = lineage_data(mcp, notes)
+            recalled, last_recalled = recall_stats(root)
+            result = {
+                **{field: row[field] for field in NOTE_FIELDS}, "found": True, "status": row["status"],
+                "topic_key": evidence.get("topic_key"),
+                "agent_visibility": [{"agent": agent["id"], "role": agent["role"],
+                                      "access": mcp.authorize(row, agent["id"])}
+                                     for agent in agents_data(root, mcp)],
+                "recall_count": recalled[ident], "last_recalled_at": last_recalled.get(ident),
+                "feedback": mcp.feedback_metadata(*(feedback or (0, 0)))["feedback"],
+                "anchor_missing": anchors.get("anchor_missing", []),
+                "anchor_invalid": anchors.get("invalid_anchors", []),
+                "conflict_with": [{field: peer[field] for field in ("id", "path", "title")} for peer in conflicts],
+                "lineage": {
+                    "supersedes": lineage_neighbors(lineage, path, "new", "old"),
+                    "superseded_by": lineage_neighbors(lineage, path, "old", "new"),
+                    "source_path": next((edge["source_path"] for edge in lineage["evidence"]
+                                         if edge["node_path"] == path), None),
+                },
+            }
+            if row["status"] == "proposed" and Path(path).parent == Path("inbox/proposals"):
+                meta = next((note.meta for note in notes if note.path.as_posix() == path), {"type": row["type"]})
+                result["proposal_key"] = Path(path).stem
+                result["approval_target"] = approval_path(root, resolve_approval_target, path, meta)
+            return result
+
+
+def lineage_neighbors(lineage, path, origin, target):
+    return [{field: edge[f"{target}_{field}"] for field in ("id", "path", "title")}
+            for edge in lineage["supersessions"] if edge[f"{origin}_path"] == path]
 
 
 def sync_views(root, mcp, configure_vault=False, force_colors=False, *, repo=None):
@@ -551,14 +750,24 @@ def sync_views(root, mcp, configure_vault=False, force_colors=False, *, repo=Non
                 root, mcp, conn, active, pending_notes(notes, "proposals"), pending_notes(notes, "needs-review"),
                 repo_root,
             )
+            canvas_content = lineage_canvas(lineage_data(mcp, notes), conflicts_data(conn))
         views = {
             "Dashboard.md": dashboard_content,
             "Lineage-Graph.md": lineage_graph(mcp, notes, active),
+            "Lineage.canvas": canvas_content,
             "Active-Memories.base": bases_view(
-                "active", "Active Canonical Memories", "title project type sensitivity authority_level updated_at",
+                """    - 'status == "active"'""", "Active Canonical Memories",
+                "title project type sensitivity authority_level topic_key updated_at",
             ),
             "Review-Inbox.base": bases_view(
-                "proposed", "Pending Review Queue", "title project type sensitivity proposed_by created_at",
+                """    - 'status == "proposed"'""", "Pending Review Queue",
+                "title project type sensitivity proposed_by topic_key created_at",
+            ),
+            "Governance-Alerts.base": bases_view(
+                """    - or:
+        - 'status == "proposed"'
+        - 'topic_key != null'""", "Governance Alerts",
+                "title status project type sensitivity authority_level topic_key updated_at",
             ),
         }
         for name, content in views.items():
@@ -580,5 +789,16 @@ def add_parser(groups):
     sync.add_argument("--force-colors", action="store_true", help="Replace graph colors when configuring the vault")
     sub.add_parser("status", help="Report view, vault configuration, and inbox status as JSON")
     data_parser = sub.add_parser("data", help="Emit the local desktop governance console data as JSON")
-    for parser in (sync, data_parser):
+    simulate = sub.add_parser("simulate-pack", help="Explain a context pack without recording a recall")
+    simulate.add_argument("--agent", required=True)
+    simulate.add_argument("--task", required=True)
+    simulate.add_argument("--project")
+    simulate.add_argument("--cwd")
+    simulate.add_argument("--budget", type=int, default=6000)
+    simulate.add_argument("--task-id")
+    simulate.add_argument("--json", action="store_true")
+    inspect = sub.add_parser("inspect", help="Report a memory or proposal's governance metadata as JSON")
+    inspect.add_argument("id_or_path")
+    inspect.add_argument("--json", action="store_true")
+    for parser in (sync, data_parser, inspect):
         parser.add_argument("--repo", help="Repository directory for anchor checks (defaults to the vault)")

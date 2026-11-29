@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 
 from memory_episodes import LEVELS, identifier
+from memory_conflicts import active_canonical, governing_rule, topic_conflicts
 from memory_review import rank_candidates
 
 TIERS = ("L1", "L2", "L3")
@@ -31,9 +32,8 @@ def _strict_review_scope(value):
             or isinstance(value.get("projects"), list) and len(value["projects"]) > 1)
 
 
-def classify_proposal_tier(meta, similar, agent_policy):
-    if (meta.get("type") == "project_rule"
-            or any(meta.get(field) in ("hard_rule", "project_rule") for field in ("authority_level", "authority"))
+def classify_proposal_tier(meta, similar, agent_policy, *, conflicts=()):
+    if (governing_rule(meta) or any(governing_rule(item) for item in conflicts)
             or meta.get("source_trust") == "external"
             or _strict_scope(meta.get("scope"))
             or _strict_review_scope(meta.get("review_scope"))):
@@ -42,6 +42,7 @@ def classify_proposal_tier(meta, similar, agent_policy):
     proposer = meta.get("proposed_by")
     if (meta.get("type") == "preference" and meta.get("scope") in ("global", "personal")
             and isinstance(proposer, str) and proposer.strip() and not similar
+            and not conflicts and not meta.get("topic_conflicts")
             and isinstance(sensitivity, str) and LEVELS.get(sensitivity, float("inf")) <= LEVELS["local-private"]
             and agent_policy(proposer).get("write_mode") == "proposal_only"):
         return "L1"
@@ -81,15 +82,7 @@ def pending_proposals(root, mcp):
 
 def governance_pool(conn):
     """Use all active canonical notes for the eligibility check, including hidden conflicts."""
-    for row in conn.execute("""
-        SELECT id, path, type, title, project, scope, summary, evidence_meta FROM memories
-        WHERE status = 'active'
-          AND (path GLOB 'wiki/*' OR path GLOB 'profile/*'
-               OR path GLOB 'agents/*' OR path GLOB 'projects/*')
-    """):
-        item = dict(row)
-        item["review_scope"] = json.loads(item.pop("evidence_meta") or "{}").get("review_scope")
-        yield item
+    yield from active_canonical(conn)
 
 
 def proposal_text(meta, body):
@@ -99,11 +92,15 @@ def proposal_text(meta, body):
     return template.group(1).strip() if template else body.strip() or str(meta.get("summary") or "").strip()
 
 
-def proposal_tier(conn, mcp, meta, body, pool):
+def proposal_tier(conn, mcp, meta, body, pool, *, conflicts=None):
     def policy(agent):
         return mcp.configured_agent_policy(agent, allow_fallback=False)
 
-    tier = classify_proposal_tier(meta, (), policy)
+    try:
+        conflicts = topic_conflicts(meta, pool) if conflicts is None else conflicts
+    except ValueError:
+        return "L3"  # malformed hand-edited topic metadata requires individual review
+    tier = classify_proposal_tier(meta, (), policy, conflicts=conflicts)
     if tier != "L1":
         return tier
     # Targeted corrections change existing memories and need individual review.

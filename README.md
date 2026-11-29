@@ -116,7 +116,7 @@ See [`docs/secret-manager-recipes.md`](docs/secret-manager-recipes.md).
 
 See [`docs/local-memory-upgrade.md`](docs/local-memory-upgrade.md).
 
-Open the repository in Obsidian Desktop and run `bin/agent-memory-cli obsidian sync --configure-vault` to install the interactive governance console. Reload Obsidian and go to **Settings → Community plugins → Turn on community plugins**, then make sure **Agent Memory Hub** is enabled. Use the console to review proposals, simulate agent access, and explore memory lineage. [Obsidian integration guide](docs/obsidian-integration.md)
+Open the repository in Obsidian Desktop and run `bin/agent-memory-cli obsidian sync --configure-vault` to install Console 2.0. Reload Obsidian and go to **Settings → Community plugins → Turn on community plugins**, then make sure **Agent Memory Hub** is enabled. The console supports recall debugging, conflict review, active-note inspection, and a lineage timeline. [Obsidian integration guide](docs/obsidian-integration.md)
 
 ---
 
@@ -154,6 +154,8 @@ All recall and safety checks run locally in isolated temporary vaults with zero 
 Full acceptance reports: [`docs/memory-review-acceptance.md`](docs/memory-review-acceptance.md) and [`docs/memory-review-followup-acceptance.md`](docs/memory-review-followup-acceptance.md).
 
 The [20-scenario A/B benchmark](docs/live-benchmark-report.md) covers guardrail recall, cross-agent access, Zone B isolation and superseded memories.
+
+The [public dataset benchmark](docs/public-dataset-benchmark.md) compares append-only BM25 and governed retrieval on LongMemEval-Cleaned Oracle and LoCoMo.
 
 ---
 

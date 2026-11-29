@@ -5,6 +5,7 @@ const { test } = require("node:test");
 const { runInNewContext } = require("node:vm");
 
 const viewType = "agent-memory-hub-console";
+const inspectorType = "agent-memory-hub-inspector";
 const source = readFileSync(path.join(__dirname, "../integrations/obsidian-plugin/main.js"), "utf8");
 const turn = () => new Promise(resolve => setImmediate(resolve));
 
@@ -29,6 +30,7 @@ class Element {
 
     createDiv(options) { return this.createEl("div", options); }
     addClass() {}
+    setText(text) { this.text = text; this.empty(); }
     focus() { this.focused = true; }
     setCustomValidity(message) { this.invalid = message; }
     reportValidity() {}
@@ -71,7 +73,8 @@ const capture = {
 
 function fixture() {
     const state = {
-        calls: [], notices: [], links: [],
+        calls: [], notices: [], links: [], views: {}, commands: {}, events: {}, inspections: {},
+        conflicts: [], timeline: [],
         counts: { active: 1, proposals: 1, captures: 1, stale: 1, flagged: 1, by_sensitivity: { "local-private": 1 } },
         agents: [
             { id: "codex", max_sensitivity: "local-private", write_mode: "proposal_only" },
@@ -88,9 +91,11 @@ function fixture() {
         generated_at: "2026-01-01T00:00:00Z", vault_status: { views_synced: true },
     };
     class Plugin {
-        registerView(type, build) { assert.equal(type, viewType); state.build = build; }
+        registerView(type, build) { state.views[type] = build; }
         addRibbonIcon(icon, title, open) { state.ribbon = open; }
-        addCommand(command) { state.command = command; }
+        addCommand(command) { state.commands[command.id] = command; }
+        addStatusBarItem() { return state.status = new Element(); }
+        registerEvent(ref) { assert.ok(ref); }
         registerObsidianProtocolHandler(action, handler) {
             assert.equal(action, "agent-memory-hub");
             state.protocol = handler;
@@ -98,6 +103,9 @@ function fixture() {
     }
     class ItemView {
         constructor(leaf) { this.leaf = leaf; this.app = app; this.contentEl = new Element(); }
+    }
+    class MarkdownView {
+        constructor(file) { this.file = typeof file === "string" ? { path: file } : file; }
     }
     class Modal {
         constructor() { this.contentEl = new Element(); }
@@ -110,27 +118,39 @@ function fixture() {
     }
     const leaves = [];
     const workspace = {
+        on: (event, callback) => {
+            state.events[event] = callback;
+            return { event };
+        },
         onLayoutReady: callback => { state.ready = callback; },
+        getActiveViewOfType: type => state.activeLeaf?.view instanceof type ? state.activeLeaf.view : null,
         getLeavesOfType: type => leaves.filter(leaf => leaf.type === type),
+        getRightLeaf: () => workspace.getLeaf("right"),
         getLeaf: where => {
             const leaf = {
                 where,
                 getViewState: () => ({ type: leaf.type }),
                 setViewState: async ({ type }) => {
                     leaf.type = type;
-                    if (type === viewType) {
-                        state.view = state.build(leaf);
-                        await state.view.onOpen();
+                    if (state.views[type]) {
+                        leaf.view = state.views[type](leaf);
+                        if (type === viewType) state.view = leaf.view;
+                        if (type === inspectorType) state.inspector = leaf.view;
+                        await leaf.view.onOpen();
                     }
                 },
             };
             leaves.push(leaf);
             return leaf;
         },
-        setActiveLeaf: leaf => { state.activeLeaf = leaf; },
-        revealLeaf: async leaf => { state.activeLeaf = leaf; },
+        setActiveLeaf: leaf => {
+            state.activeLeaf = leaf;
+            return state.events["active-leaf-change"]?.(leaf);
+        },
+        revealLeaf: async leaf => workspace.setActiveLeaf(leaf),
         openLinkText: async (...args) => { state.links.push(args); },
     };
+    state.activateNote = file => workspace.setActiveLeaf({ view: new MarkdownView(file) });
     const app = {
         vault: { adapter: { getBasePath: () => "/vault with spaces" }, getAbstractFileByPath: file => ({ path: file }) },
         workspace,
@@ -144,16 +164,32 @@ function fixture() {
         module, process,
         require: name => {
             const modules = {
-                obsidian: { Plugin, ItemView, Modal, Notice },
+                obsidian: { Plugin, ItemView, MarkdownView, Modal, Notice },
                 fs: { accessSync() {}, constants: { X_OK: 1 } },
                 path,
                 child_process: { execFile: (program, args, options, callback) => {
                     state.calls.push({ program, args: Array.from(args), options });
+                    const reply = result => queueMicrotask(() => callback(null, JSON.stringify(result), ""));
+                    if (args[1] === "obsidian" && args[2] === "simulate-pack") {
+                        reply(state.pack);
+                        return;
+                    }
+                    if (args[1] === "obsidian" && args[2] === "inspect") {
+                        const result = state.inspections[args[3]] || { found: false };
+                        if (state.deferInspection) state.deferInspection(args[3], () => reply(result));
+                        else reply(result);
+                        return;
+                    }
+                    if (args[1] === "conflicts" && args[2] === "resolve") {
+                        state.proposals.push({ ...proposal, id: "resolution", title: "待审批的冲突裁决" });
+                        reply({ proposal_id: "resolution", path: "inbox/proposals/resolution.md" });
+                        return;
+                    }
                     if (args[1] === "hygiene" && args[2] === "feedback") {
                         const item = state.active_memories.find(entry => entry.id === args[3]);
                         item.feedback[args[5]]++;
                         const demoted = item.feedback.misleading >= 2;
-                        queueMicrotask(() => callback(null, JSON.stringify({ ok: true, id: item.id, ...item.feedback, demoted }), ""));
+                        reply({ ok: true, id: item.id, ...item.feedback, demoted });
                         return;
                     }
                     if (args[1] === "proposals") {
@@ -162,12 +198,17 @@ function fixture() {
                         state.counts.proposals = state.proposals.length;
                     }
                     const { counts, agents, exposure_by_agent, active_memories, proposals, captures,
-                        lineage, generated_at, vault_status, emergency } = state;
-                    const data = {
-                        counts, agents, exposure_by_agent, active_memories, proposals, captures,
-                        lineage, generated_at, vault_status, emergency,
+                        lineage, generated_at, vault_status, emergency, conflicts, timeline } = state;
+                    const action_summary = {
+                        pending_by_tier: Object.fromEntries(["L1", "L2", "L3"].map(
+                            tier => [tier, proposals.filter(item => item.tier === tier).length])),
+                        conflicts_count: conflicts.length, flagged_count: counts.flagged,
+                        emergency_mode: emergency?.mode || "normal",
                     };
-                    queueMicrotask(() => callback(null, JSON.stringify(data), ""));
+                    reply({
+                        counts, agents, exposure_by_agent, active_memories, proposals, captures,
+                        lineage, generated_at, vault_status, emergency, action_summary, conflicts, timeline,
+                    });
                 } },
             };
             assert.ok(name in modules, name);
@@ -204,7 +245,7 @@ test("loads a native console, opens notes in splits and renders vault markup as 
     root.click("查看原文件");
     assert.deepEqual(state.links[0], [proposal.path, "", "split"]);
     await state.ribbon();
-    await state.command.callback();
+    await state.commands["open-governance-console"].callback();
     await state.protocol({ graph: "1" });
     assert.equal(workspace.getLeavesOfType(viewType).length, 1);
     assert.equal(workspace.getLeavesOfType("graph")[0].where, "split");
@@ -227,7 +268,7 @@ test("filters proposals, switches Agent access, and follows evidence links", asy
     root.click("全部");
     search.value = "";
     search.dispatch("input");
-    root.click("采集待阅 (Captures)");
+    root.click("外部采集 Captures");
     root.click("打开原始来源");
     assert.deepEqual(state.links[0], [capture.source_path, "", "split"]);
     root.click("Agent 暴露面模拟器");
@@ -236,7 +277,8 @@ test("filters proposals, switches Agent access, and follows evidence links", asy
     assert.match(root.textContent, /已拦截隐身/);
     root.click("仅引用保护");
     assert.doesNotMatch(root.textContent, /私有记忆/);
-    root.click("超期预警 (Stale)");
+    root.click("正式记忆巡检");
+    root.click("仅看超期预警");
     assert.match(root.textContent, /超期 · 100 天/);
     root.click("记忆血缘与演进");
     root.click("原始证据");
@@ -250,7 +292,8 @@ test("shows a starter pack badge only for active memories with a pack ID", async
     });
     root.click("刷新数据");
     await turn();
-    root.click("超期预警 (Stale)");
+    root.click("正式记忆巡检");
+    root.click("仅看超期预警");
     const starter = root.find(node => node.tag === "button" && node.textContent.includes("Starter guardrail"));
     const ordinary = root.find(node => node.tag === "button" && node.textContent.includes(privateNote.title));
     assert.equal(starter.find(node => node.text === "pack:multi-agent-guardrails").tag, "span");
@@ -377,4 +420,242 @@ test("batch approval shows L1 IDs and calls the CLI only after explicit confirma
     assert.ok(state.notices.includes("L1 批量审批已完成"));
     assert.ok(root.find(node => node.tag === "button" && node.text.includes("批量批准 L1")).disabled);
     assert.deepEqual(state.proposals.map(item => item.tier), ["L2"]);
+});
+
+const leftPeer = {
+    id: "left", path: "wiki/nodes/left.md", title: "左侧条目", authority_level: "inferred",
+    updated_at: "2026-01-02", summary: "左侧摘要", body_preview: "<img src=example>",
+};
+const rightPeer = {
+    id: "right", path: "wiki/nodes/right.md", title: "右侧条目", authority_level: "inferred",
+    updated_at: "2026-01-03", summary: "右侧摘要", body_preview: "右侧正文",
+};
+const conflict = { topic_key: "review:defaults", scope: "project", project: "test", items: [leftPeer, rightPeer] };
+
+test("action cards show clear states and send review, conflicts and hygiene to their tabs", async () => {
+    const { state, root } = await openConsole(state => {
+        state.proposals = [];
+        state.counts.flagged = 0;
+    });
+    const card = label => root.find(node => node.cls === "amh-kpi" && node.textContent.includes(label));
+    for (const label of ["待审批", "冲突待裁决", "异常巡检", "熔断状态"]) {
+        assert.match(card(label).textContent, /✓ 无需处理/);
+        assert.equal(card(label).dataset.tone, "allow");
+    }
+    assert.match(card("熔断状态").textContent, /\(normal\)/);
+    assert.ok(root.find(node => node.cls === "amh-level-bar" && node.attr["aria-label"].includes("local-private 1")));
+    state.proposals = [proposal];
+    state.conflicts = [conflict];
+    state.counts.flagged = 1;
+    state.emergency = { mode: "restricted" };
+    root.click("刷新数据");
+    await turn();
+    assert.match(card("待审批").textContent, /L1 0 \/ L2 1 \/ L3 0/);
+    assert.match(card("冲突待裁决").textContent, /1/);
+    assert.match(card("异常巡检").textContent, /1/);
+    assert.equal(card("熔断状态").dataset.tone, "deny");
+    assert.match(card("熔断状态").textContent, /restricted/);
+    card("冲突待裁决").dispatch("click");
+    assert.match(root.textContent, /左侧摘要/);
+    card("异常巡检").dispatch("click");
+    assert.equal(root.find(node => node.text === "⚠️ 仅看异常").attr["aria-pressed"], "true");
+    card("待审批").dispatch("click");
+    assert.match(root.textContent, /评审标题/);
+});
+
+test("recall debugger simulates with separate CLI arguments and renders explanations as text", async () => {
+    const literal = "<script>untrusted()</script>";
+    const { state, root } = await openConsole(state => {
+        state.pack = {
+            content: "# Context Pack\n" + literal, budget_tokens: 1200, estimated_tokens: 350,
+            explanations: [{ id: literal, section: "Known Pitfalls", bm25_score: -2.3,
+                matched_terms: ["matched"], warnings: ["anchor_missing"] }],
+            filtered_items: [{ id: "omitted", section: "Known Pitfalls", reason: "budget_exceeded" }],
+            filtered_summary: { redacted_count: 2, anchor_demoted_count: 1, budget_omitted_count: 1 },
+        };
+    });
+    root.click("召回调试台");
+    root.click("模拟召回");
+    assert.match(root.textContent, /请填写任务/);
+    assert.equal(state.calls.length, 1);
+    const fill = (label, value, event = "input") => {
+        const field = root.find(el => el.tag === "label" && el.text === label).firstElementChild;
+        field.value = value;
+        field.dispatch(event);
+    };
+    fill("任务", "--literal task $(false)");
+    fill("Agent", "chatgpt", "change");
+    fill("项目（可选）", "test");
+    fill("工作目录（可选）", "/folder with spaces");
+    fill("Token 预算", "1200");
+    root.click("模拟召回");
+    await turn();
+    assert.deepEqual(state.calls[1].args.slice(1), [
+        "obsidian", "simulate-pack", "--agent", "chatgpt", "--task=--literal task $(false)",
+        "--budget", "1200", "--project=test", "--cwd=/folder with spaces", "--json",
+    ]);
+    assert.equal(root.find(node => node.tag === "progress").attr.value, "350");
+    assert.equal(root.find(node => node.tag === "pre").text, state.pack.content);
+    assert.match(root.textContent, /Known Pitfalls · BM25 -2.3.*匹配词 matched.*anchor_missing/);
+    assert.match(root.textContent, /引用脱敏 2.*锚点降权 1.*超出预算 1/);
+    assert.match(root.textContent, /omitted · Known Pitfalls · budget_exceeded/);
+    assert.equal(root.find(node => node.tag === "script"), undefined);
+});
+
+test("each conflict action requires confirmation and creates a proposal through conflicts resolve", async () => {
+    const { state, root } = await openConsole(state => { state.conflicts = [conflict]; });
+    root.click("冲突裁决台");
+    assert.equal(root.find(node => node.tag === "pre" && node.text === leftPeer.body_preview).tag, "pre");
+    assert.equal(root.find(node => node.tag === "img"), undefined);
+    root.click("保留左侧");
+    state.modal.contentEl.click("取消");
+    assert.equal(state.calls.length, 1);
+
+    for (const [button, id] of [["保留左侧", "left"], ["保留右侧", "right"]]) {
+        const count = state.calls.length;
+        root.click(button);
+        assert.equal(state.calls.length, count);
+        state.modal.contentEl.click("生成待审提案");
+        await turn();
+        assert.deepEqual(state.calls[count].args.slice(1), [
+            "conflicts", "resolve", "review:defaults", "--keep", id, "--project=test", "--scope=project", "--json",
+        ]);
+        assert.match(root.textContent, /待审批的冲突裁决/);
+        assert.ok(state.notices.includes("已生成待审提案 resolution"));
+        root.click("冲突裁决台");
+    }
+    const count = state.calls.length;
+    root.click("合并两条");
+    const dialog = state.modal.contentEl;
+    dialog.click("生成待审提案");
+    assert.equal(state.calls.length, count);
+    assert.ok(dialog.find(node => node.tag === "input").invalid);
+    dialog.find(node => node.tag === "input").value = "--literal title";
+    dialog.find(node => node.tag === "textarea").value = "合并正文\n$(false)";
+    dialog.click("生成待审提案");
+    await turn();
+    assert.deepEqual(state.calls[count].args.slice(1), [
+        "conflicts", "resolve", "review:defaults", "--merge-title=--literal title", "--merge-body=合并正文\n$(false)",
+        "--project=test", "--scope=project", "--json",
+    ]);
+    assert.ok(state.calls.every(call => call.args[1] !== "proposals"));
+});
+
+function inspection(note = privateNote) {
+    return {
+        ...note, found: true, status: "active", topic_key: "review:defaults",
+        agent_visibility: [
+            { agent: "codex", role: "Coding", access: "reference" },
+            { agent: "chatgpt", role: "Conversation", access: "deny" },
+            { agent: "local", role: "Local", access: "allow" },
+        ],
+        recall_count: 4, last_recalled_at: "2026-01-02T01:00:00Z", feedback: { helpful: 2, misleading: 1 },
+        anchor_missing: ["src/missing.js"], anchor_invalid: ["../invalid.js"], conflict_with: [rightPeer],
+        lineage: { supersedes: [leftPeer], superseded_by: [rightPeer], source_path: "sources/sample.md" },
+    };
+}
+
+test("sidebar refreshes on active note and same-leaf file changes, ignoring late results", async () => {
+    const { state, workspace } = await openConsole();
+    const missing = "wiki/nodes/missing.md";
+    const deferred = new Map();
+    state.inspections[privateNote.path] = inspection();
+    state.deferInspection = (path, reply) => deferred.set(path, reply);
+    state.activateNote(privateNote.path);
+    await state.commands["open-inspector-sidebar"].callback();
+    assert.equal(state.inspector.getDisplayText(), "笔记记忆透视");
+    assert.equal(workspace.getLeavesOfType(inspectorType)[0].where, "right");
+    assert.deepEqual(state.calls[1].args.slice(1), ["obsidian", "inspect", privateNote.path, "--json"]);
+    state.activateNote(missing);
+    deferred.get(missing)();
+    await turn();
+    const sidebar = state.inspector.contentEl;
+    assert.match(sidebar.textContent, /没有记忆索引记录/);
+    deferred.get(privateNote.path)();
+    await turn();
+    assert.doesNotMatch(sidebar.textContent, /私有记忆/);
+    state.deferInspection = null;
+    state.events["file-open"]({ path: privateNote.path });
+    await turn();
+    assert.match(sidebar.textContent, /codex.*reference.*chatgpt.*deny.*local.*allow/);
+    assert.match(sidebar.textContent, /召回 4 次 · 最近 2026-01-02T01:00:00Z.*有用 2 · 误导 1/);
+    assert.match(sidebar.textContent, /src\/missing.js.*\.\.\/invalid.js/);
+    assert.match(sidebar.textContent, /review:defaults.*主题冲突.*右侧条目/);
+    sidebar.click("替代了 · 左侧条目");
+    assert.deepEqual(state.links.at(-1), [leftPeer.path, "", "tab"]);
+    sidebar.click("被替代为 · 右侧条目");
+    assert.deepEqual(state.links.at(-1), [rightPeer.path, "", "tab"]);
+    sidebar.click("证据 · sources/sample.md");
+    assert.deepEqual(state.links.at(-1), ["sources/sample.md", "", "tab"]);
+    const count = state.calls.length;
+    state.activateNote("obsidian/Lineage.canvas");
+    assert.equal(state.calls.length, count);
+    assert.match(sidebar.textContent, /打开一份 Markdown 笔记/);
+});
+
+test("status bar opens the console and palette actions respect the approval confirmation gate", async () => {
+    const { state, root, workspace } = await openConsole();
+    state.inspections[proposal.path] = { ...inspection(proposal), status: "proposed" };
+    state.active_memories = [inspection()];
+    state.inspections[privateNote.path] = state.active_memories[0];
+    assert.equal(state.status.textContent, "🛡️ AMH: normal · 待审 1 · 冲突 0");
+    state.status.click("AMH");
+    await turn();
+    assert.equal(workspace.getLeavesOfType(viewType)[0], state.activeLeaf);
+    state.conflicts = [conflict];
+    state.emergency = { mode: "restricted" };
+    root.click("刷新数据");
+    await turn();
+    assert.equal(state.status.textContent, "🛡️ AMH: restricted · 待审 1 · 冲突 1");
+
+    const approve = state.commands["approve-active-proposal"].callback;
+    const flag = state.commands["flag-active-memory-misleading"].callback;
+    state.activateNote(proposal.path);
+    const before = state.calls.length;
+    await approve();
+    assert.equal(state.modal.title, "批准提案入库");
+    assert.deepEqual(state.calls.slice(before).map(call => call.args.slice(1)), [
+        ["obsidian", "inspect", proposal.path, "--json"],
+    ]);
+    state.modal.contentEl.click("取消");
+    await approve();
+    state.modal.contentEl.click("确认批准");
+    await turn();
+    assert.deepEqual(state.calls.at(-2).args.slice(1), [
+        "proposals", "approve", proposal.proposal_key, "--by", "obsidian_ui", "--exact",
+    ]);
+    assert.equal(state.status.textContent, "🛡️ AMH: restricted · 待审 0 · 冲突 1");
+
+    state.activateNote(privateNote.path);
+    const feedbackStart = state.calls.length;
+    await flag();
+    assert.deepEqual(state.calls.slice(feedbackStart).map(call => call.args.slice(1)), [
+        ["obsidian", "inspect", privateNote.path, "--json"],
+        ["hygiene", "feedback", privateNote.id, "--signal", "misleading", "--json"],
+        ["obsidian", "data"],
+    ]);
+    assert.equal(state.modal, null);
+    assert.equal(state.active_memories[0].feedback.misleading, 2);
+});
+
+test("timeline filters projects and opens both lineage views", async () => {
+    const { state, root, workspace } = await openConsole(state => {
+        state.timeline = [
+            { ...leftPeer, project: "test", kind: "feedback", timestamp: "2026-01-02", detail: "helpful" },
+            { ...rightPeer, project: "other", kind: "created", timestamp: "2026-01-01", detail: "" },
+        ];
+    });
+    root.click("演化时间线");
+    assert.match(root.textContent, /反馈.*左侧条目.*创建.*右侧条目/);
+    const select = root.find(node => node.attr["aria-label"] === "时间线项目");
+    select.value = "other";
+    select.dispatch("change");
+    assert.doesNotMatch(root.textContent, /左侧条目/);
+    root.click("右侧条目");
+    assert.deepEqual(state.links.at(-1), [rightPeer.path, "", "split"]);
+    root.click("打开血缘画布");
+    assert.deepEqual(state.links.at(-1), ["obsidian/Lineage.canvas", "", "split"]);
+    root.click("打开全景关系图谱");
+    await turn();
+    assert.equal(workspace.getLeavesOfType("graph").length, 1);
 });

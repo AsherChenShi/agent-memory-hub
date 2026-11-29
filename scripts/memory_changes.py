@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import sys
+from memory_conflicts import governing_rule, topic_metadata
 from memory_episodes import clean_content, digest, get_event, private_write, safe_path
 
 
@@ -20,7 +21,10 @@ def recover(root):
             continue
         for rel,change in entry['files'].items():
             file=safe_path(root,rel)
-            current=file.read_text() if file.exists() else None
+            current = None
+            if file.exists():
+                current = (file.read_bytes().decode("utf-8") if entry.get("operation") == "renew" or "resolution" in entry
+                           else file.read_text())
             if current not in (change['before'],change['after']):
                 raise ValueError('recovery conflict; review transaction '+path.stem)
         for rel,change in entry['files'].items():
@@ -56,9 +60,11 @@ def append_lineage(body, entries):
     return _append_lineage_bullets(body, bullets)
 
 
-def _apply_transaction(root, mcp, transaction_id, operation, changes):
+def _apply_transaction(root, mcp, transaction_id, operation, changes, *, resolution=None):
     journal = safe_path(root, f"inbox/transactions/{transaction_id}.json")
     record = {"state": "prepared", "operation": operation, "files": changes}
+    if resolution is not None:
+        record["resolution"] = resolution
     private_write(journal, json.dumps(record, ensure_ascii=False, indent=2))
     try:
         for relative, change in changes.items():
@@ -67,6 +73,8 @@ def _apply_transaction(root, mcp, transaction_id, operation, changes):
                 path.unlink()
             else:
                 private_write(path, change["after"])
+                if operation == "renew" and path.read_bytes() != change["after"].encode("utf-8"):
+                    raise ValueError("renewal write did not match the verified frontmatter edit")
         result = mcp._refresh_index()
         record["state"] = "committed"
         private_write(journal, json.dumps(record, ensure_ascii=False, indent=2))
@@ -148,14 +156,19 @@ def approve(root,mcp,proposal,meta,body,target_dir,by):
     """Apply one reviewed proposal. Caller serializes via vault_lock()."""
     clean_content(body)
     clean_content(meta.get('title',''))
+    topic = topic_metadata(meta).get("topic_key")
     plan=json.loads(meta.get('change_plan') or '{}')
     operation=plan.get('operation','create')
     if operation not in ('create','supersede','merge','retract'):
         raise ValueError('unsupported change operation')
     targets=plan.get('targets',{})
+    conflict_resolution = meta.get("conflict_resolution") is True
+    retained = json.loads(meta["retained_memory"]) if conflict_resolution and "retained_memory" in meta else None
+    if conflict_resolution and (not topic or operation != ("supersede" if retained else "merge")):
+        raise ValueError("invalid topic conflict resolution")
     if operation=='create' and targets or operation!='create' and not targets:
         raise ValueError('invalid change targets')
-    if operation in ('supersede','retract') and len(targets)!=1:
+    if operation in ('supersede','retract') and len(targets)!=1 and not retained:
         raise ValueError('operation needs exactly one target')
     if operation=='merge' and len(targets)<2:
         raise ValueError('merge needs at least two targets')
@@ -168,30 +181,46 @@ def approve(root,mcp,proposal,meta,body,target_dir,by):
     if target.exists():
         raise ValueError('approved target already exists')
     destination=str(target.relative_to(Path(root).resolve()))
+    successor_id = meta["id"]
+    successor_path = destination
+    if retained:
+        successor_id = retained["id"]
+        successor_path = retained["path"]
+        if successor_id in targets:
+            raise ValueError("retained memory cannot also be superseded")
+        _read_conflict_target(root, mcp, successor_id, retained, meta, topic)
     backlinks = [("Recalled by" if operation == "retract" else "Superseded by",
-                  destination, mcp.obsidian_wikilink(destination, meta["id"]))]
+                  successor_path, mcp.obsidian_wikilink(successor_path, successor_id))]
     lineage = []
     changes={}
+    today=dt.date.today().isoformat()
     for ident,target in targets.items():
         relative=target['path']
         if not relative.startswith('wiki/'):
             raise ValueError('correction target must be a wiki memory')
-        path=safe_path(root,relative)
-        before=path.read_text()
-        if digest(before)!=target['hash']:
-            raise ValueError('target changed since review; re-run dreaming')
-        old,old_body=mcp.split_frontmatter(before)
-        if old.get('id')!=ident or old.get('status')!='active' or old.get('project')!=project:
-            raise ValueError('target identity/status/project mismatch')
-        if old.get('type')=='project_rule' or old.get('authority_level') in ('hard_rule','project_rule'):
-            raise ValueError('dreaming cannot replace governing rules')
+        if conflict_resolution:
+            before, old, old_body = _read_conflict_target(root, mcp, ident, target, meta, topic)
+        else:
+            path=safe_path(root,relative)
+            before=path.read_text()
+            if digest(before)!=target['hash']:
+                raise ValueError('target changed since review; re-run dreaming')
+            old,old_body=mcp.split_frontmatter(before)
+            if old.get('id')!=ident or old.get('status')!='active' or old.get('project')!=project:
+                raise ValueError('target identity/status/project mismatch')
+        if governing_rule(old):
+            raise ValueError('cannot replace governing rules; resolve by manual review and edit')
         old['status']='recalled' if operation=='retract' else 'superseded'
-        old['superseded_by']=meta['id']
-        old['updated_at']=dt.date.today().isoformat()
+        old['superseded_by']=successor_id
+        old['updated_at']=today
+        if retained:
+            # The retained note already existed when the conflict was resolved.
+            old['superseded_at']=today
+        if operation == 'retract':
+            old['recalled_at']=today
         old_body = append_lineage(old_body, backlinks)
         lineage.append((operation.capitalize(), relative, mcp.obsidian_wikilink(relative, ident)))
         changes[relative]={'before':before,'after':mcp.markdown_with_frontmatter(old,old_body)}
-    today=dt.date.today().isoformat()
     approved=dict(meta,status='recalled' if operation=='retract' else 'active',approved_by=by,
                   approved_at=today,updated_at=today)
     approved.setdefault('last_validated_at',None)
@@ -200,9 +229,30 @@ def approve(root,mcp,proposal,meta,body,target_dir,by):
         approved['supersedes']=list(targets)
         body = append_lineage(body, lineage)
     source=str(proposal.relative_to(Path(root).resolve()))
-    changes[destination]={'before':None,'after':mcp.markdown_with_frontmatter(approved,body)}
-    changes[source]={'before':proposal.read_text(),'after':None}
-    result = _apply_transaction(root, mcp, meta['id'], operation, changes)
+    if not retained:
+        changes[destination]={'before':None,'after':mcp.markdown_with_frontmatter(approved,body)}
+    before = proposal.read_bytes().decode("utf-8") if conflict_resolution else proposal.read_text()
+    changes[source]={'before':before,'after':None}
+    resolution = dict(approved_by=by, approved_at=today, successor=successor_id) if conflict_resolution else None
+    result = _apply_transaction(root, mcp, meta['id'], operation, changes, resolution=resolution)
     _refresh_obsidian(root, mcp, "approval")
-    return {'approved':meta['id'],'from':source,'to':destination,'status':approved['status'],
+    return {'approved':meta['id'],'from':source,'to':successor_path,'status':approved['status'],
             'operation':operation,'indexed_total':result['total'],'similar':[]}
+
+
+def _read_conflict_target(root, mcp, ident, target, proposal, topic):
+    relative = target["path"]
+    path = safe_path(root, relative)
+    if path != root / relative:
+        raise ValueError("conflict resolution requires a non-symbolic memory path")
+    before = path.read_bytes()
+    if digest(before) != target["hash"]:
+        raise ValueError("conflict target changed since review; re-run conflicts resolve")
+    text = before.decode("utf-8")
+    meta, body = mcp.split_frontmatter(text.replace("\r\n", "\n"))
+    if (meta.get("id") != ident or (meta.get("status") or "active") != "active"
+            or (meta.get("scope") or "global") != proposal["scope"]
+            or (meta.get("project") or "") != proposal["project"]
+            or topic_metadata(meta).get("topic_key") != topic):
+        raise ValueError("conflict target identity, status, scope, project or topic mismatch")
+    return text, meta, body

@@ -16,6 +16,7 @@ sys.path.insert(0, str(foundation.ROOT / "scripts"))
 import memory_changes
 import memory_obsidian
 from memory_episodes import digest
+from memory_trace import append_pack
 
 
 class ObsidianTests(unittest.TestCase):
@@ -135,8 +136,9 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(set(memory_obsidian.VIEWS), {p.name for p in directory.iterdir()})
         for view in directory.iterdir():
             self.assertEqual(0o600, stat.S_IMODE(view.stat().st_mode))
-        ignored = self.run_git("check-ignore", "obsidian/Dashboard.md", ".obsidian/graph.json", ".trash/removed.md")
-        self.assertEqual(3, len(ignored.splitlines()))
+        ignored = self.run_git("check-ignore", "obsidian/Dashboard.md", ".obsidian/graph.json", ".trash/removed.md",
+                               "obsidian/Lineage.canvas", "obsidian/Governance-Alerts.base")
+        self.assertEqual(5, len(ignored.splitlines()))
         dashboard = (directory / "Dashboard.md").read_text()
         self.assertIn("Repo edits, tests, code review, local automation", dashboard)
         self.assertIn("| public | 2 |", dashboard)
@@ -164,7 +166,193 @@ class ObsidianTests(unittest.TestCase):
             self.assertIn("- not:\n        - 'file.inFolder(\"obsidian\")'", content)
             self.assertIn(f'type: table\n    name: "{label}"', content)
             self.assertIn(f"{last_column}]", content)
+            self.assertIn("note.topic_key", content)
+        alerts = (directory / "Governance-Alerts.base").read_text()
+        self.assertIn("""- not:
+        - 'file.inFolder("obsidian")'
+    - or:
+        - 'status == "proposed"'
+        - 'topic_key != null'""", alerts)
+        self.assertIn('type: table\n    name: "Governance Alerts"', alerts)
+        self.assertIn("note.topic_key", alerts)
+        canvas = json.loads((directory / "Lineage.canvas").read_text())
+        files = {node["id"]: node["file"] for node in canvas["nodes"]}
+        self.assertEqual({"wiki/nodes/current.md", "wiki/nodes/legacy.md", "inbox/needs-review/node_example.md",
+                          "sources/web/src_example.md"}, set(files.values()))
+        self.assertEqual({
+            ("wiki/nodes/current.md", "wiki/nodes/legacy.md", "5"),
+            ("inbox/needs-review/node_example.md", "sources/web/src_example.md", "3"),
+        }, {(files[edge["fromNode"]], files[edge["toNode"]], edge["color"]) for edge in canvas["edges"]})
         self.assertEqual(before, {path: path.read_bytes() for path in (old, current)})
+
+    def test_cli_simulate_pack_explains_without_creating_or_appending_pack_log(self):
+        self.install_cli()
+        self.memory("visible", "ours", "project")
+        self.memory("private", "ours", "project", sensitivity="local-private")
+        self.memory("denied", "ours", "project", agent_visibility={"codex": False})
+        args = ("obsidian", "simulate-pack", "--agent", "codex", "--task", "memory overview sharedneedle",
+                "--project", "ours", "--cwd", str(self.root), "--budget", "6000", "--json")
+        log = self.root / "logs/packs.ndjson"
+        self.assertFalse(log.exists())
+        pack = self.command(*args)
+        self.assertFalse(log.exists())
+        self.assertIn("visible", pack["source_ids"])
+        self.assertIn("private", pack["source_ids"])
+        self.assertNotIn("denied", pack["source_ids"])
+        self.assertIn("sharedneedle", pack["content"])
+        self.assertEqual(6000, pack["budget_tokens"])
+        self.assertEqual(len(pack["content"].encode("utf-8")), pack["estimated_tokens"])
+        by_id = {item["id"]: item for item in pack["explanations"]}
+        self.assertIn("overview", by_id["visible"]["matched_terms"])
+        self.assertIsNotNone(by_id["visible"]["bm25_score"])
+        self.assertIsNone(by_id["private"]["bm25_score"])
+        self.assertIn("reference_only", {item["reason"] for item in pack["filtered_items"]})
+        self.assertGreater(pack["filtered_summary"]["denied_count"], 0)
+        append_pack(self.root, {"pack_id": "existing", "source_ids": ["visible"], "created_at": "2025-01-01"})
+        before = log.read_bytes()
+        limited = self.command(*args[:-3], "--budget", "1", "--json")
+        self.assertGreater(limited["filtered_summary"]["budget_omitted_count"], 0)
+        self.assertEqual("", limited["content"])
+        self.assertEqual(before, log.read_bytes())
+
+    def test_cli_inspect_reports_policy_recalls_feedback_anchors_and_lineage(self):
+        self.install_cli()
+        old = self.memory("old", status="superseded", superseded_by="current")
+        current = self.memory("current", "ours", "project", sensitivity="local-private", topic_key="retry:limits",
+                              anchors=["present.txt", "missing.txt", "../invalid.txt"],
+                              supersedes=[old.relative_to(self.root).as_posix()])
+        self.memory("peer", "ours", "project", topic_key="retry:limits")
+        self.memory("successor", status="superseded", supersedes=["current"])
+        self.write("external/present.txt", "A valid repository anchor")
+        self.command("hygiene", "feedback", "current", "--signal", "helpful", "--json")
+        self.command("hygiene", "feedback", "current", "--signal", "misleading", "--json")
+        for pack_id, created_at in [
+            ("second", "2026-09-02T02:00:00Z"),
+            ("first", "2026-09-02T08:00:00+08:00"),
+            ("second", "2026-12-01T00:00:00Z"),
+        ]:
+            append_pack(self.root, {"pack_id": pack_id, "created_at": created_at, "source_ids": ["current", "current"]})
+        relative = current.relative_to(self.root).as_posix()
+        def inspect(value):
+            return self.command("obsidian", "inspect", value, "--repo", str(self.root / "external"), "--json")
+
+        item = inspect(relative)
+        self.assertEqual(item, inspect("current"))
+        self.assertEqual(item, inspect(str(current)))
+        self.assertTrue(item["found"])
+        self.assertEqual(("current", "active", "ours", "local-private", "retry:limits"),
+                         tuple(item[key] for key in ("id", "status", "project", "sensitivity", "topic_key")))
+        self.assertEqual(2, item["recall_count"])
+        self.assertEqual("2026-09-02T02:00:00Z", item["last_recalled_at"])
+        self.assertEqual({"helpful": 1, "misleading": 1}, item["feedback"])
+        self.assertEqual(["missing.txt"], item["anchor_missing"])
+        self.assertEqual(["../invalid.txt"], item["anchor_invalid"])
+        visibility = {agent["agent"]: agent for agent in item["agent_visibility"]}
+        self.assertEqual(set(self.m.load_policy()["agents"]), set(visibility))
+        self.assertEqual("deny", visibility["chatgpt"]["access"])
+        self.assertEqual("reference", visibility["codex"]["access"])
+        self.assertIn("code review", visibility["codex"]["role"])
+        self.assertEqual(["peer"], [peer["id"] for peer in item["conflict_with"]])
+        self.assertEqual(["old"], [note["id"] for note in item["lineage"]["supersedes"]])
+        self.assertEqual(["successor"], [note["id"] for note in item["lineage"]["superseded_by"]])
+        self.assertIsNone(item["lineage"]["source_path"])
+
+        proposal = self.m.propose_write({"title": "Inspect me", "type": "decision", "body": "Review this decision."})
+        pending = inspect(proposal["path"])
+        self.assertEqual("proposed", pending["status"])
+        self.assertEqual(proposal["proposal_id"], pending["proposal_key"])
+        self.assertEqual(f"wiki/decisions/{proposal['proposal_id']}.md", pending["approval_target"])
+        capture = self.m.write_capture_source("text", {"text": "Source evidence."})
+        captured = inspect(capture["node_paths"][0])
+        self.assertEqual(capture["source_path"], captured["lineage"]["source_path"])
+        self.assertEqual({"found": False}, inspect("missing.md"))
+        self.assertEqual({"found": False}, inspect("/outside/test.md"))
+
+    def test_cli_timeline_and_conflict_canvas_track_only_related_notes(self):
+        self.install_cli()
+        self.command("obsidian", "sync")
+        canvas_path = self.root / "obsidian/Lineage.canvas"
+        self.assertEqual({"nodes": [], "edges": []}, json.loads(canvas_path.read_text()))
+        left = self.memory("left", "ours", "project", topic_key="retry:limits",
+                           created_at="2026-09-01", approved_at="2026-09-02", updated_at="2026-09-03")
+        meta, body = self.m.split_frontmatter(left.read_text())
+        left.write_text(self.m.markdown_with_frontmatter(meta, body + " word" * 160))
+        right = self.memory("right", "ours", "project", topic_key="retry:limits")
+        self.memory("old", "ours", "project", status="superseded", superseded_by="left", superseded_at="2026-09-04")
+        self.memory("recalled", "other", "project", status="recalled", recalled_at="2026-09-05")
+        self.memory("unrelated", topic_key="retry:validity")
+        append_pack(self.root, {"pack_id": "real", "created_at": "2026-09-06", "source_ids": ["left"]})
+        event = {"memory_id": "left", "updated_at": "2026-09-07", "signal": "helpful"}
+        self.write("logs/memory-feedback.ndjson", "malformed\n" + json.dumps(event) + "\n")
+        snapshot = self.command("obsidian", "data")
+        summary = snapshot["action_summary"]
+        self.assertEqual({"L1": 0, "L2": 0, "L3": 0}, summary["pending_by_tier"])
+        self.assertEqual(1, summary["conflicts_count"])
+        self.assertEqual("normal", summary["emergency_mode"])
+        self.assertEqual(snapshot["counts"]["flagged"], summary["flagged_count"])
+        conflict, = snapshot["conflicts"]
+        self.assertEqual(("retry:limits", "ours", "project"),
+                         (conflict["topic_key"], conflict["project"], conflict["scope"]))
+        item, peer = conflict["items"]
+        self.assertEqual("left", item["id"])
+        self.assertEqual("right", peer["id"])
+        self.assertEqual(480, len(item["body_preview"]))
+        self.assertTrue(item["body_preview"].endswith("…"))
+        self.assertIn("sharedneedle", item["summary"])
+        self.assertNotIn("body", item)
+
+        active = {item["id"]: item for item in snapshot["active_memories"]}
+        self.assertEqual((1, "2026-09-06", "retry:limits"),
+                         tuple(active["left"][key] for key in ("recall_count", "last_recalled_at", "topic_key")))
+        self.assertEqual((0, None, None), tuple(active["agents_registry"][key]
+                         for key in ("recall_count", "last_recalled_at", "topic_key")))
+        timeline = [item for item in snapshot["timeline"] if item["path"].startswith("wiki/")]
+        self.assertEqual(
+            ["feedback", "recalled", "superseded", "updated", "approved", "created"],
+            [item["kind"] for item in timeline[:6]],
+        )
+        self.assertEqual({"id": "left", "path": left.relative_to(self.root).as_posix(), "title": meta["title"],
+                          "project": "ours", "timestamp": "2026-09-07", "kind": "feedback", "detail": "helpful"},
+                         timeline[0])
+        self.assertEqual("left", timeline[2]["detail"])
+
+        self.command("obsidian", "sync")
+        canvas = json.loads(canvas_path.read_text())
+        nodes = canvas["nodes"]
+        files = {node["id"]: node["file"] for node in nodes}
+        self.assertEqual({"wiki/nodes/left.md", "wiki/nodes/right.md", "wiki/nodes/old.md"}, set(files.values()))
+        self.assertEqual(len(nodes), len({(node["x"], node["y"]) for node in nodes}))
+        self.assertTrue(all(node["type"] == "file" and node["width"] > 0 and node["height"] > 0 for node in nodes))
+        self.assertEqual({"1", "5"}, {edge["color"] for edge in canvas["edges"]})
+        self.assertTrue(all(edge["fromNode"] in files and edge["toNode"] in files for edge in canvas["edges"]))
+        self.assertEqual(len(canvas["edges"]), len({edge["id"] for edge in canvas["edges"]}))
+
+        # A second scope in the same project requires both selectors in the console.
+        self.memory("global-left", "ours", "global", topic_key="retry:limits")
+        self.memory("global-right", "ours", "global", topic_key="retry:limits")
+        before = (left.read_bytes(), right.read_bytes())
+        response = self.command("conflicts", "resolve", "retry:limits", "--keep", "right",
+                                "--project=ours", "--scope=project", "--json")
+        self.assertEqual(["left"], response["targets"])
+        self.assertTrue(response["path"].startswith("inbox/proposals/"))
+        proposal = self.command("obsidian", "inspect", response["path"], "--json")
+        self.assertEqual(right.relative_to(self.root).as_posix(), proposal["approval_target"])
+        self.assertEqual(before, (left.read_bytes(), right.read_bytes()))
+        self.assertEqual(2, self.command("obsidian", "data")["action_summary"]["conflicts_count"])
+
+    def test_timeline_keeps_newest_100_events_even_when_log_is_unordered(self):
+        self.install_cli()
+        self.memory("memory")
+        self.write("logs/memory-feedback.ndjson", "".join(json.dumps(
+            {"memory_id": "memory", "updated_at": f"2030-01-01T{minute // 60:02}:{minute % 60:02}:00Z",
+             "signal": "misleading"}
+        ) + "\n" for minute in (*range(0, 105, 2), *range(1, 105, 2))))
+        snapshot = self.command("obsidian", "data")
+        timeline = snapshot["timeline"]
+        self.assertEqual(100, len(timeline))
+        self.assertEqual("2030-01-01T01:44:00Z", timeline[0]["timestamp"])
+        self.assertEqual("2030-01-01T00:05:00Z", timeline[-1]["timestamp"])
+        self.assertTrue(all(event["kind"] == "feedback" for event in timeline))
 
     def test_cli_data_uses_engine_policy_and_reports_reviews_and_lineage(self):
         self.install_cli()
@@ -216,6 +404,8 @@ class ObsidianTests(unittest.TestCase):
             self.assertNotIn("summary", items["private"])
 
         entry, = snapshot["proposals"]
+        self.assertEqual({tier: int(entry["tier"] == tier) for tier in ("L1", "L2", "L3")},
+                         snapshot["action_summary"]["pending_by_tier"])
         self.assertEqual(proposal["proposal_id"], entry["id"])
         self.assertEqual(proposal["path"], entry["path"])
         self.assertEqual("codex", entry["proposed_by"])
@@ -300,7 +490,7 @@ class ObsidianTests(unittest.TestCase):
         hub = configured["items"][1]
         self.assertEqual(100, hub["ctime"])
         self.assertEqual([existing, user_file], hub["items"][:2])
-        self.assertEqual(5, len(hub["items"]))
+        self.assertEqual(1 + len(memory_obsidian.VIEWS), len(hub["items"]))
         self.assertTrue({f"obsidian/{name}" for name in memory_obsidian.VIEWS} <= memory_obsidian.bookmark_paths(hub))
         before = bookmarks.read_bytes()
         plugins_before = plugins.read_bytes()

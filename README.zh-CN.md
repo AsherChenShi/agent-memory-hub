@@ -116,7 +116,7 @@ bin/agent-memory-cli secrets check
 
 详见 [`docs/local-memory-upgrade.md`](docs/local-memory-upgrade.md)。
 
-用 Obsidian Desktop 打开仓库，运行 `bin/agent-memory-cli obsidian sync --configure-vault` 安装可视化治理台。重新加载 Obsidian 后，在 **设置 → 第三方插件 → 启用第三方插件** 中确认 **Agent Memory Hub** 已启用。治理台支持审核提案、模拟 Agent 访问权限和查看记忆演进关系。[Obsidian 集成指南](docs/obsidian-integration.md)
+用 Obsidian Desktop 打开仓库，运行 `bin/agent-memory-cli obsidian sync --configure-vault` 安装 Console 2.0。重新加载 Obsidian 后，在 **设置 → 第三方插件 → 启用第三方插件** 中确认 **Agent Memory Hub** 已启用。治理台支持召回调试、冲突裁决、当前笔记检查和血缘时间线。[Obsidian 集成指南](docs/obsidian-integration.md)
 
 ---
 
@@ -154,6 +154,8 @@ Agent 通过 `memory.task_post(agent, task_id, note)` 写下交接进度，再�
 完整验收报告见 [`docs/memory-review-acceptance.md`](docs/memory-review-acceptance.md) 与 [`docs/memory-review-followup-acceptance.md`](docs/memory-review-followup-acceptance.md)。
 
 [20 场景 A/B 基准报告](docs/live-benchmark-report.md)覆盖避坑规则召回、跨 Agent 访问权限、Zone B 隔离和旧版记忆过滤。
+
+[公开数据集基准](docs/public-dataset-benchmark.md)对比了 LongMemEval-Cleaned Oracle 和 LoCoMo 上仅追加的 BM25 检索与带治理的检索。
 
 ---
 

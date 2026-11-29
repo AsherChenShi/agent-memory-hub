@@ -1,0 +1,15 @@
+cases:
+  rebuild-search-index:
+    id: rebuild-search-index
+    project: example-project
+    agent: codex
+    task: "Debug a stale SQLite search index and verify the canonical project rules."
+    must_include: [project_example_rules, project_example_overview]
+    must_exclude: []
+  public-project-isolation:
+    id: public-project-isolation
+    project: example-project
+    agent: chatgpt
+    task: "Find the example project's overview and accepted decisions."
+    must_include: []
+    must_exclude: [project_example_rules, project_example_overview, project_example_decisions]

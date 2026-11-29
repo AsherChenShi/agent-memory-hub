@@ -1,9 +1,9 @@
 {
   "id": "agent-memory-hub",
   "name": "Agent Memory Hub",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "minAppVersion": "1.5.0",
-  "description": "Review proposals and inspect agent memory access, hygiene, and lineage in a local Agent Memory Hub vault.",
+  "description": "Review proposals, resolve conflicts, simulate recall, and inspect memory governance in a local Agent Memory Hub vault.",
   "author": "AsherChenShi",
   "isDesktopOnly": true
 }

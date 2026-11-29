@@ -6,7 +6,8 @@ One binary, subcommand groups (design doc §5.5.1):
   agent-memory-cli secrets   check | set | rotate | device | export | import
   agent-memory-cli proposals list | approve | reject | approve-batch | digest
   agent-memory-cli emergency status | set
-  agent-memory-cli memory    recall
+  agent-memory-cli memory    recall | as-of
+  agent-memory-cli conflicts list | resolve
   agent-memory-cli export    ...        (Phase 4, not yet implemented)
   agent-memory-cli backup    ...        (v0.2, not yet implemented)
 
@@ -38,6 +39,7 @@ ROTATION_LOG = ROOT / "logs" / "secret-rotation.ndjson"
 sys.path.insert(0, str(ROOT / "scripts"))
 import secret_backend as sb  # noqa: E402
 import memory_changes
+import memory_conflicts
 import memory_emergency
 import memory_tiers
 from memory_episodes import vault_lock
@@ -318,6 +320,10 @@ def proposals_list(args: argparse.Namespace) -> int:
                     continue
                 if args.type and str(meta.get("type") or "") != args.type:
                     continue
+                try:
+                    conflicts = memory_conflicts.topic_conflicts(meta, governance_pool)
+                except ValueError:
+                    conflicts = None
                 row = {
                     "id": path.stem,
                     "type": meta.get("type"),
@@ -327,8 +333,11 @@ def proposals_list(args: argparse.Namespace) -> int:
                     "proposed_by": meta.get("proposed_by"),
                     "created_at": meta.get("created_at"),
                     "age_days": _age_days(meta),
-                    "tier": memory_tiers.proposal_tier(conn, mcp, meta, body, governance_pool),
+                    "tier": memory_tiers.proposal_tier(conn, mcp, meta, body, governance_pool, conflicts=conflicts),
                 }
+                if meta.get("topic_key") is not None:
+                    row["topic_key"] = meta["topic_key"]
+                    row["topic_conflicts"] = [item["id"] for item in conflicts or ()]
                 if show_similar:
                     agent = str(meta.get("proposed_by") or "codex")
                     project = str(meta.get("project") or "")
@@ -439,6 +448,131 @@ def memory_recall(args):
     except (OSError, ValueError) as exc:
         return _review_output(args, {"error": str(exc)}, str(exc))
     return _review_output(args, result, f"Recalled {result['recalled']} at {result['path']}")
+
+
+def memory_as_of(args):
+    try:
+        payload = {"agent": args.agent, "query": args.query, "limit": args.limit}
+        if args.project is not None:
+            payload["_context_project"] = args.project
+        result = _mcp().search_memories(payload, as_of=args.date)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return _review_output(args, {"error": str(exc)}, str(exc))
+    lines = [f"{result['count']} memories as of {result['as_of']}"]
+    for item in result["items"]:
+        lines.extend(("", f"{item['id']} · {item['title']} ({item['path']})",
+                      item.get("body", item["summary"])))
+    return _review_output(args, result, "\n".join(lines))
+
+
+def conflicts_command(args):
+    mcp = _mcp()
+    try:
+        with vault_lock(ROOT):
+            if args.action == "resolve":
+                if args.keep is not None and args.merge_body is not None:
+                    raise ValueError("--keep cannot be combined with --merge-body")
+                if args.keep is None and args.merge_body is None:
+                    raise ValueError("--merge-title requires --merge-body")
+                topic = memory_conflicts.normalize_topic_key(args.topic_key)
+                # Recovery can rewrite canonical files. Leave it to the existing
+                # recovery workflow when preparing a review-only resolution.
+                for journal in (ROOT / "inbox/transactions").glob("*.json"):
+                    if json.loads(journal.read_text())["state"] == "prepared":
+                        raise ValueError("recover the interrupted memory transaction before preparing a resolution")
+                mcp.require_agent_access(write=True)
+                mcp._refresh_index()
+            else:
+                mcp.refresh_index()
+            with closing(mcp.connect_db()) as conn:
+                groups = memory_conflicts.conflict_groups(memory_conflicts.active_canonical(conn), args.project)
+            if args.action == "resolve":
+                selected = [group for group in groups if group["topic_key"] == topic
+                            and (args.scope is None or group["scope"] == args.scope)]
+                if len(selected) != 1:
+                    raise ValueError("topic must identify one conflict group; use conflicts list and --project or --scope")
+                result = memory_conflicts.resolve(ROOT, mcp, selected[0], keep=args.keep,
+                                                  merge_title=args.merge_title, merge_body=args.merge_body,
+                                                  reason=args.reason)
+                message = f"Created pending {result['operation']} proposal {result['proposal_id']}."
+                if result.get("note"):
+                    message += " " + result["note"]
+                return _review_output(args, result, message)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return _review_output(args, {"error": str(exc)}, str(exc))
+    fields = ("id", "path", "title", "type", "project", "scope", "authority_level", "updated_at", "summary", "body")
+    lines = [f"{len(groups)} conflict groups"]
+    for group in groups:
+        group["items"] = [{field: item[field] for field in fields} for item in group["items"]]
+        lines.append(f"\n{group['topic_key']} · {group['scope']} {group['project']}".rstrip())
+        for item in group["items"]:
+            lines.extend(f"  {field} = {item[field]}" for field in fields)
+    return _review_output(args, {"count": len(groups), "conflicts": groups}, "\n".join(lines))
+
+
+def memory_trace_command(args):
+    import memory_trace
+
+    try:
+        if args.action == "why":
+            result = memory_trace.why(ROOT, _mcp(), args.pack_id)
+            message = [f"{args.pack_id} for {result.get('agent')} / {result.get('project')}",
+                       f"Task: {result.get('task')} ({result.get('task_type')})",
+                       f"Memory version: {result.get('memory_version')}; budget: {result.get('budget_tokens')}",
+                       f"Drift detected: {result['drift_detected']}"]
+            for source in result["sources"]:
+                message.append(f"  {source['id']} ({source['path']}) — {source['status'] or 'missing'}"
+                               + (" [drift]" if source["drift_detected"] else ""))
+            for explanation in result.get("explanations", []):
+                terms = ", ".join(explanation["matched_terms"]) or "—"
+                warnings = ", ".join(explanation["warnings"]) or "—"
+                message.append(f"  {explanation['section']}: {explanation['id']}; matched {terms}; warnings {warnings}")
+            message.extend(f"  {key}: {count}" for key, count in result.get("filtered_summary", {}).items())
+        elif args.action == "history":
+            result = memory_trace.history(ROOT, _mcp(), args.id)
+            message = [" → ".join(note["id"] for note in result["chain"])]
+            for event in result["events"]:
+                message.append(f"  {event['at']}  {event['id']}  {event.get('subject', event['event'])}")
+        else:
+            result = memory_trace.impact(ROOT, args.id)
+            message = [f"{args.id}: {result['recall_count']} pack(s); last recalled {result['last_recalled_at'] or 'never'}"]
+            message.extend(f"  {pack['pack_id']}  {pack['created_at']}  {pack['task']}" for pack in result["packs"])
+            message.extend(f"  {entry['path']}" for entry in result["affected_exports"])
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return _review_output(args, {"error": str(exc)}, str(exc))
+    return _review_output(args, result, "\n".join(message))
+
+
+def nonnegative_int(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be non-negative")
+    return number
+
+
+def evolve_command(args):
+    import memory_evolve
+
+    try:
+        if args.action == "renew":
+            result = memory_evolve.renew(ROOT, _mcp(), apply=args.apply, min_recalls=args.min_recalls,
+                                         min_helpful=args.min_helpful, repo=args.repo)
+            message = [f"{len(result['eligible'])} eligible, {len(result['updated_paths'])} renewed."]
+            message.extend(f"  {candidate['id']} ({candidate['path']})" for candidate in result["eligible"])
+        elif args.action == "propose":
+            result = memory_evolve.propose(ROOT, _mcp(), project=args.project, repo=args.repo)
+            message = [f"{len(result['proposals'])} proposed, {len(result['skipped_existing'])} already pending."]
+            message.extend(f"  {proposal['target_id']} → {proposal['id']}" for proposal in result["proposals"])
+        else:
+            result = memory_evolve.check_golden(ROOT, _mcp(), args.file)
+            message = [f"Golden recalls: {result['passed']} passed, {result['failed']} failed."]
+            for case in result["cases"]:
+                if not case["ok"]:
+                    message.append(f"  {case['id']}: missing {case['missing_ids']}; unexpected {case['suspect_recall_ids']}")
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return _review_output(args, {"error": str(exc)}, str(exc))
+    _review_output(args, result, "\n".join(message))
+    return int(not result.get("ok", True))
 
 
 def proposals_approve_batch(args):
@@ -788,6 +922,51 @@ def build_parser() -> argparse.ArgumentParser:
     recall.add_argument("id")
     recall.add_argument("--reason", required=True)
     recall.add_argument("--json", action="store_true")
+    as_of = memory_sub.add_parser("as-of", help="Retrieve memory valid on a calendar date")
+    as_of.add_argument("date", metavar="YYYY-MM-DD")
+    as_of.add_argument("--query", default="")
+    as_of.add_argument("--agent", default="codex")
+    as_of.add_argument("--project")
+    as_of.add_argument("--limit", type=_positive_int, default=10)
+    as_of.add_argument("--json", action="store_true")
+    why = memory_sub.add_parser("why", help="Explain a recorded context pack and check source drift")
+    why.add_argument("pack_id")
+    history = memory_sub.add_parser("history", help="Trace memory supersession and Git history")
+    history.add_argument("id", help="Memory ID or vault path")
+    impact = memory_sub.add_parser("impact", help="Find packs and exports that referenced a memory")
+    impact.add_argument("id")
+    for command in (why, history, impact):
+        command.add_argument("--json", action="store_true")
+
+    conflicts = groups.add_parser("conflicts", help="Find and prepare resolutions for topic conflicts")
+    conflict_sub = conflicts.add_subparsers(dest="action", required=True)
+    conflict_list = conflict_sub.add_parser("list", help="List active peers tied at the highest authority")
+    conflict_resolve = conflict_sub.add_parser("resolve", help="Prepare a pending resolution for human approval")
+    conflict_resolve.add_argument("topic_key")
+    mode = conflict_resolve.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--keep", metavar="ID")
+    mode.add_argument("--merge-title")
+    conflict_resolve.add_argument("--merge-body")
+    conflict_resolve.add_argument("--reason", default="")
+    conflict_resolve.add_argument("--scope", help="Select the conflict group's scope")
+    for command in (conflict_list, conflict_resolve):
+        command.add_argument("--project")
+        command.add_argument("--json", action="store_true")
+
+    evolve = groups.add_parser("evolve", help="Maintain validation dates and check retrieval regressions")
+    evolve_sub = evolve.add_subparsers(dest="action", required=True)
+    renew = evolve_sub.add_parser("renew", help="Preview or apply validation date updates")
+    renew.add_argument("--apply", action="store_true")
+    renew.add_argument("--min-recalls", type=nonnegative_int, default=2)
+    renew.add_argument("--min-helpful", type=nonnegative_int, default=1)
+    renew.add_argument("--repo")
+    propose = evolve_sub.add_parser("propose", help="Create review-only memory maintenance proposals")
+    propose.add_argument("--project")
+    propose.add_argument("--repo")
+    golden = evolve_sub.add_parser("check-golden", help="Check required and forbidden recall IDs")
+    golden.add_argument("--file")
+    for command in (renew, propose, golden):
+        command.add_argument("--json", action="store_true")
 
     hygiene = groups.add_parser("hygiene", help="Review stale memories, verify anchors, and record retrieval feedback")
     hsub = hygiene.add_subparsers(dest="action", required=True)
@@ -838,7 +1017,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.group == "emergency":
         return emergency_command(args)
     if args.group == "memory":
-        return memory_recall(args)
+        if args.action == "recall":
+            return memory_recall(args)
+        if args.action == "as-of":
+            return memory_as_of(args)
+        return memory_trace_command(args)
+    if args.group == "conflicts":
+        return conflicts_command(args)
+    if args.group == "evolve":
+        return evolve_command(args)
     if args.group in ("init", "doctor"):
         import memory_init
         return memory_init.dispatch(args, ROOT, _mcp)
@@ -854,6 +1041,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             _print(memory_obsidian.sync_views(ROOT, _mcp(), args.configure_vault, args.force_colors, repo=args.repo))
         elif args.action == "data":
             _print(memory_obsidian.data(ROOT, _mcp(), _resolve_approval_target, repo=args.repo))
+        elif args.action == "simulate-pack":
+            _print(memory_obsidian.simulate_pack(_mcp(), args))
+        elif args.action == "inspect":
+            _print(memory_obsidian.inspect_note(ROOT, _mcp(), _resolve_approval_target, args.id_or_path, repo=args.repo))
         else:
             _print(memory_obsidian.status(ROOT, _mcp()))
         return 0

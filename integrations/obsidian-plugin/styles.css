@@ -109,7 +109,7 @@
     grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr));
 }
 
-.amh-kpis { margin: 14px 0; }
+.amh-kpis { margin: 14px 0 6px; }
 
 .amh-console button.amh-kpi,
 .amh-console button.amh-agent,
@@ -128,7 +128,7 @@
 }
 
 .amh-console button.amh-kpi {
-    min-height: 93px;
+    min-height: 72px;
     border-top: 3px solid var(--amh-tone);
 }
 
@@ -146,8 +146,9 @@
 }
 
 .amh-kpi-value {
-    font-size: 1.65rem;
-    line-height: 1;
+    color: var(--amh-tone);
+    font-size: var(--font-ui-medium);
+    line-height: 1.3;
     font-weight: var(--font-semibold);
     font-variant-numeric: tabular-nums;
 }
@@ -156,7 +157,7 @@
     display: flex;
     height: 6px;
     gap: 2px;
-    margin-top: 3px;
+    margin: 0 0 14px;
     overflow: hidden;
     border-radius: 8px;
 }
@@ -310,5 +311,63 @@
 
 .amh-review-modal code { overflow-wrap: anywhere; }
 .amh-review-modal label { display: block; margin-top: 12px; }
-.amh-review-modal textarea { display: block; width: 100%; margin-top: 6px; }
+.amh-review-modal textarea,
+.amh-review-modal input { display: block; width: 100%; margin-top: 6px; }
 .amh-review-modal .amh-actions { justify-content: flex-end; }
+
+.status-bar-item button.amh-status {
+    min-height: auto;
+    height: auto;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    background: transparent;
+    box-shadow: none;
+}
+
+.amh-debug-fields,
+.amh-comparison {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+    gap: 10px;
+    margin-bottom: 10px;
+}
+
+.amh-debug-task { grid-column: 1 / -1; }
+
+.amh-debug-fields input,
+.amh-debug-fields select,
+.amh-debug-fields textarea,
+.amh-comparison select {
+    display: block;
+    width: 100%;
+    margin: 4px 0;
+}
+
+.amh-budget {
+    display: block;
+    width: 100%;
+    accent-color: var(--interactive-accent);
+}
+
+.amh-pack,
+.amh-peer pre {
+    max-height: 420px;
+    overflow: auto;
+    padding: 10px;
+    border-radius: 8px;
+    background: var(--amh-surface);
+    font-size: var(--font-ui-small);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.amh-peer pre { max-height: 260px; }
+.amh-comparison { margin-top: 10px; }
+.amh-conflict + .amh-conflict { margin-top: 20px; }
+.amh-filtered { overflow-wrap: anywhere; }
+.amh-timeline-project { margin: 12px 0; }
+
+.amh-inspector { padding: 14px; overflow-wrap: anywhere; }
+.amh-inspector-agent { margin-bottom: 8px; }
+.amh-inspector-agent strong { margin-inline-end: 6px; }
