@@ -51,8 +51,8 @@ from memory_capture_summary import summarize_capture, text_capture_heading
 import memory_emergency
 import memory_conflicts
 import memory_workboard
-import memory_overlay
 import memory_delegation
+from memory_episodes import local_path, private_write
 
 try:
     from secret_scan import scan_text as secret_scan_text  # type: ignore
@@ -99,7 +99,7 @@ EXCLUDED_DIRS = OBSIDIAN_DIRS | {
 NESTED_EXCLUDED_DIRS = EXCLUDED_DIRS - {"packs"}
 
 INDEX_EXTENSIONS = {".md", ".yaml", ".yml"}
-EVIDENCE_INDEX_VERSION = 2
+EVIDENCE_INDEX_VERSION = 3
 MISLEADING_THRESHOLD = 2
 FEEDBACK_SIGNALS = ("helpful", "misleading")
 
@@ -871,8 +871,8 @@ def read_source_index() -> Dict[str, Any]:
 
 
 def update_source_index(source_id: str, source_path: Path, node_ids: List[str], node_paths: List[Path], metadata: Dict[str, Any]) -> None:
-    memory_overlay.local_path(ROOT, SOURCE_INDEX_PATH)
-    memory_overlay.local_path(ROOT, SOURCE_INDEX_PATH.with_suffix(".lock"))
+    local_path(ROOT, SOURCE_INDEX_PATH)
+    local_path(ROOT, SOURCE_INDEX_PATH.with_suffix(".lock"))
     with capture_lock(SOURCE_INDEX_PATH):
         update_locked_source_index(source_id, source_path, node_ids, node_paths, metadata)
 
@@ -901,7 +901,7 @@ def update_locked_source_index(source_id, source_path, node_ids, node_paths, met
 def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: Optional[str] = None) -> Dict[str, Any]:
     require_agent_access(write=True)
     for relative in ("sources/web", "sources/conversations", "inbox/needs-review", "indexes/source-index.json"):
-        memory_overlay.local_path(ROOT, relative)
+        local_path(ROOT, relative)
     agent = str(args.get("agent") or "codex")
     if agent_policy(agent).get("write_mode") == "none":
         raise PermissionError(
@@ -1054,8 +1054,7 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
         "- This captured source is proposed material only.",
         "- Do not promote external content to hard rules or project rules without human review.",
     ]
-    from memory_episodes import private_write
-    private_write(memory_overlay.local_path(ROOT, rel_path(source_path)),
+    private_write(local_path(ROOT, rel_path(source_path)),
                   markdown_with_frontmatter(source_metadata, "\n".join(source_body)))
 
     node_summary = summary or build_summary(content, limit=700)
@@ -1093,7 +1092,7 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
             "- Proposed node; requires human review before promotion.",
         ]
     )
-    private_write(memory_overlay.local_path(ROOT, rel_path(node_path)),
+    private_write(local_path(ROOT, rel_path(node_path)),
                   markdown_with_frontmatter(node_metadata, "\n".join(node_body)))
 
     update_source_index(source_id, source_path, [node_id], [node_path], source_metadata)
@@ -1260,7 +1259,7 @@ def feedback_metadata(helpful: Optional[int], misleading: Optional[int]) -> Dict
 
 
 def connect_db() -> sqlite3.Connection:
-    memory_overlay.local_path(ROOT, DB_PATH)
+    local_path(ROOT, DB_PATH)
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -1335,31 +1334,26 @@ def remove_memory_for_path(conn: sqlite3.Connection, relative_path: str) -> None
     conn.execute("DELETE FROM files WHERE path = ?", (relative_path,))
 
 
-def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool = False,
-               snapshot=None) -> bool:
-    if snapshot is None:
-        relative_path = rel_path(path)
-        if memory_workboard.is_workboard_path(ROOT, path):
-            remove_memory_for_path(conn, relative_path)
-            return False
-        mtime = path.stat().st_mtime
-        current_hash = file_hash(path)
-    else:
-        relative_path, mtime, text, metadata, body = snapshot
-        current_hash = text_hash(text)
+def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool = False) -> bool:
+    relative_path = rel_path(path)
+    if memory_workboard.is_workboard_path(ROOT, path):
+        remove_memory_for_path(conn, relative_path)
+        return False
+    stat = path.stat()
+    current_hash = file_hash(path)
     existing = conn.execute(
         "SELECT file_hash, mtime FROM files WHERE path = ?", (relative_path,)
     ).fetchone()
-    unchanged = existing and existing["file_hash"] == current_hash and existing["mtime"] == mtime
+    unchanged = existing and existing["file_hash"] == current_hash and existing["mtime"] == stat.st_mtime
     is_markdown = path.suffix.lower() == ".md"
     if unchanged and not (backfill_metadata and is_markdown):
         return False
 
-    if snapshot is None:
-        text = path.read_text(encoding="utf-8")
-        metadata, body = split_frontmatter(text) if is_markdown else ({}, text)
+    text = path.read_text(encoding="utf-8")
+    metadata, body = split_frontmatter(text) if is_markdown else ({}, text)
     try:
         topic = memory_conflicts.topic_metadata(metadata)
+        episodic = memory_conflicts.episodic_metadata(metadata)
     except ValueError as exc:
         remove_memory_for_path(conn, relative_path)
         sys.stderr.write(f"[index] refused: {relative_path}: {exc}\n")
@@ -1371,9 +1365,11 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
     evidence = {key: metadata[key] for key in evidence_fields if key in metadata}
     evidence.update(anchor_metadata(metadata))
     evidence.update(topic)
+    evidence.update(episodic)
+    supplied_summary = metadata.get("summary")
     if unchanged:
         row = conn.execute("SELECT evidence_meta FROM memories WHERE path = ?", (relative_path,)).fetchone()
-        if row:
+        if row and not isinstance(supplied_summary, str):
             evidence = json.loads(row["evidence_meta"] or "{}") | evidence
             conn.execute("UPDATE memories SET evidence_meta = ? WHERE path = ?",
                          (json.dumps(evidence, ensure_ascii=False), relative_path))
@@ -1435,7 +1431,7 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
                 f"low-confidence (high-entropy) matches; indexed anyway.\n"
             )
         stored_body = normalized
-        stored_summary = build_summary(normalized)
+        stored_summary = build_summary(supplied_summary if isinstance(supplied_summary, str) else normalized)
         fts_body = normalized
         fts_summary = stored_summary
 
@@ -1480,7 +1476,7 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
         (
             relative_path,
             current_hash,
-            mtime,
+            stat.st_mtime,
             text_hash(json.dumps(metadata, ensure_ascii=False, sort_keys=True)),
             text_hash(normalized),
             time.time(),
@@ -1856,7 +1852,6 @@ def row_to_item(row: sqlite3.Row, agent: str, include_body: bool = False,
 
     item = {
         "id": row["id"],
-        "layer": "personal",
         "path": row["path"],
         "title": row["title"],
         "type": row["type"],
@@ -1873,7 +1868,7 @@ def row_to_item(row: sqlite3.Row, agent: str, include_body: bool = False,
     if "topic_key" in evidence:
         item["topic_key"] = evidence["topic_key"]
     if decision == "allow":
-        fields = ("evidence_refs", "applicability", "review_scope", *memory_conflicts.TOPIC_FIELDS)
+        fields = ("evidence_refs", "applicability", "review_scope", "session_id", *memory_conflicts.TOPIC_FIELDS)
         item.update({k: evidence[k] for k in fields if k in evidence})
         item["verification_kind"] = evidence.get("verification_kind", "legacy_unchecked")
         item["last_validated_at"] = row["last_validated_at"] or None
@@ -1908,8 +1903,19 @@ def row_to_item(row: sqlite3.Row, agent: str, include_body: bool = False,
     return item
 
 
+QUERY_FUNCTION_WORDS = memory_conflicts.QUERY_FUNCTION_WORDS
+
+
 def fts_terms(query: str) -> List[str]:
-    return re.findall(r"[\w\u4e00-\u9fff]+", query, flags=re.UNICODE)[:12]
+    raw = re.findall(r"[\w\u4e00-\u9fff]+", query, flags=re.UNICODE)
+    content, func, seen = [], [], set()
+    for word in raw:
+        folded = word.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        (func if folded in QUERY_FUNCTION_WORDS else content).append(word)
+    return (content + func)[:24]
 
 
 def safe_fts_query(query: str) -> str:
@@ -1947,59 +1953,22 @@ def search_memories(args: Dict[str, Any], *, record_hashes: bool = False, as_of:
     if as_of is not None:
         as_of = memory_conflicts.parse_date(as_of, "as-of").isoformat()
     refresh_index()
-    with closing(connect_db()) as conn, memory_overlay.index(ROOT, yaml_like_load, init_db, index_file) as team:
+    with closing(connect_db()) as conn:
         conn.execute("BEGIN")
-        result = merged_candidates(conn, team, args, record_hashes=record_hashes, as_of=as_of)
-    items = (item for item in result["items"] if item["status"] == "active" or as_of is not None)
-    overrides, conflicts = adjudicate_layers(items, result.get("team_rules", ()))
-    result.pop("team_rules", None)
+        result = search_candidates(conn, args, record_hashes=record_hashes, as_of=as_of)
+    overrides, conflicts = memory_conflicts.adjudicate(
+        item for item in result["items"] if item["status"] == "active" or as_of is not None
+    )
+    if as_of is None and not memory_delegation.active.get():
+        ranked, shadowed = memory_conflicts.rank_and_shadow_episodic(
+            [item for item in result["items"] if item["id"] not in overrides], result["query"],
+        )
+        result["items"] = ranked + [item for item in result["items"] if item["id"] in overrides]
+        overrides.update(shadowed)
     return finish_search(result, args, overrides, conflicts)
 
 
-def layer_rules(team_conn, args):
-    if team_conn is None:
-        return []
-    rule_args = {"agent": args.get("agent"), "status": "active"}
-    if "_context_project" in args or args.get("project"):
-        rule_args["_context_project"] = args.get("_context_project", args.get("project"))
-    return search_candidates(team_conn, rule_args, layer="team")["items"]
-
-
-def merged_candidates(conn, team, args, *, record_hashes=False, as_of=None, rules=None, hard_rules=False):
-    result = search_candidates(conn, args, record_hashes=record_hashes, as_of=as_of)
-    team_conn, blocked = team
-    if team_conn is None or as_of is not None:
-        return result
-    shared_args = dict(args, query="", type=None) if hard_rules else args
-    shared = search_candidates(team_conn, shared_args, record_hashes=record_hashes, layer="team")
-    if hard_rules:
-        shared["items"] = [item for item in shared["items"] if memory_overlay.is_team_rule(item)]
-    if rules is None:
-        rules = layer_rules(team_conn, args)
-    # Reserve shared result IDs before merging so conflict and trace identities stay unique.
-    shared_ids = {item["id"] for item in shared["items"]}
-    personal = [item for item in result["items"] if item["id"] not in shared_ids]
-    result["items"] = shared["items"] + personal
-    result["team_rules"] = rules
-    result["team_firewall_blocked"] = blocked
-    result["denied_count"] += shared["denied_count"]
-    if "filtered_items" in result:
-        result["filtered_items"].extend(shared["filtered_items"])
-    if record_hashes:
-        result["source_hashes"].update(shared["source_hashes"])
-    return result
-
-
-def adjudicate_layers(items, team_rules):
-    items = list(items)
-    team_overrides = memory_overlay.team_overrides(items, team_rules)
-    overrides, conflicts = memory_conflicts.adjudicate(
-        item for item in items if item["id"] not in team_overrides
-    )
-    return overrides | team_overrides, conflicts
-
-
-def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="personal"):
+def search_candidates(conn, args, *, record_hashes=False, as_of=None, include_superseded=False):
     agent = str(args.get("agent") or "codex")
     query = str(args.get("query") or "").strip()
     explain = truthy(args.get("explain"))
@@ -2027,6 +1996,8 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
             where.append("m.scope = 'global' AND coalesce(m.project, '') = ''")
     if as_of is not None:
         where.append("m.status IN ('active', 'superseded', 'recalled')")
+    elif include_superseded:
+        where.append("m.status IN ('active', 'superseded')")
     fts_query = safe_fts_query(query)
     if fts_query:
         where.insert(0, "memory_fts MATCH ?")
@@ -2052,18 +2023,22 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
     terms = list(dict.fromkeys(term.casefold() for term in fts_terms(query)))
     for row in conn.execute(sql, params):
         item = row_to_item(row, agent, include_body=as_of is not None, repo_root=repo_root,
-                           allow_historical=as_of is not None)
+                           allow_historical=as_of is not None or include_superseded)
         if item is None:
             denied += 1
             continue
-        item["layer"] = layer
         evidence = json.loads(row["evidence_meta"] or "{}")
-        if not memory_conflicts.valid_on(evidence, day) or (
+        include_older = (include_superseded and row["status"] == "superseded"
+                         and as_of is None and evidence.get("valid_from", "") <= day)
+        if (not include_older and not memory_conflicts.valid_on(evidence, day)) or (
             as_of is not None and not memory_conflicts.historical_on(conn, row, evidence, day)
         ):
             if explain:
                 filtered.append({"id": item["id"], "path": item["path"], "reason": "outside_validity_window"})
             continue
+        if item.get("session_id") and not memory_delegation.active.get():
+            item["_bm25_score"] = float(row["bm25_score"]) if row["bm25_score"] is not None else 0.0
+            item["_body_text"] = row["body"] or ""
         anchor_demoted = bool(item.get("anchor_missing") or item.get("anchor_invalid"))
         feedback_demoted = (row["misleading"] or 0) >= MISLEADING_THRESHOLD
         if explain:
@@ -2076,12 +2051,10 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
                 reasons.append("feedback_demoted")
             filtered.extend({"id": item["id"], "path": item["path"], "reason": reason}
                             for reason in reasons)
-            item["explanation"] = dict(retrieval_explanation(row, item, terms, reasons), layer=layer)
+            item["explanation"] = retrieval_explanation(row, item, terms, reasons)
         (flagged if anchor_demoted or feedback_demoted else items).append(item)
         if record_hashes:
             source_hashes[item["id"]] = {"path": item["path"], "hash": row["file_hash"]}
-            if layer == "team":
-                source_hashes[item["id"]]["layer"] = layer
     result = {
         "query": query,
         "agent": agent,
@@ -2106,8 +2079,7 @@ def finish_search(result, args, overrides, conflicts):
         if ident not in overrides:
             available[ident] = item
         elif "filtered_items" in result:
-            result["filtered_items"].append({"id": ident, "path": item["path"], "reason": overrides[ident],
-                                             "layer": item["layer"]})
+            result["filtered_items"].append({"id": ident, "path": item["path"], "reason": overrides[ident]})
 
     items = []
     included = set()
@@ -2120,7 +2092,7 @@ def finish_search(result, args, overrides, conflicts):
                 if len(items) >= limit:
                     break
                 if candidate in available and candidate not in included:
-                    item = available[candidate]
+                    item = {key: value for key, value in available[candidate].items() if not key.startswith("_")}
                     if candidate in conflicts:
                         item["conflict_with"] = conflicts[candidate]
                     items.append(item)
@@ -2147,14 +2119,6 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
         return denied
 
     refresh_index()
-    with memory_overlay.index(ROOT, yaml_like_load, init_db, index_file) as (team, _):
-        if team is not None:
-            shared = team.execute("SELECT * FROM memories WHERE id = ? OR path = ?",
-                                  (identifier, identifier)).fetchone()
-            if shared is not None:
-                item = row_to_item(shared, agent, include_body=True)
-                if item is not None:
-                    return {"agent": agent, "item": dict(item, layer="team")}
     with closing(connect_db()) as conn:
         row = conn.execute(
             "SELECT m.*, fb.helpful, fb.misleading FROM memories m "
@@ -2271,7 +2235,6 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
     def mark_filtered(item, section, reason):
         filtered.setdefault((item["id"], reason), {
             "id": item["id"], "path": item["path"], "section": section, "reason": reason,
-            **({"layer": item["layer"]} if "layer" in item else {}),
         })
 
     def add_section(title: str, query: str, filters: Dict[str, Any], limit: int = 5) -> None:
@@ -2332,18 +2295,11 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         add_section(title, query, {"project": project}, limit=limit_for(key, fallback))
 
     # Compare candidates across sections before applying their individual limits.
-    with closing(connect_db()) as conn, memory_overlay.index(ROOT, yaml_like_load, init_db, index_file) as team:
+    with closing(connect_db()) as conn:
         conn.execute("BEGIN")
-        rules = layer_rules(team[0], {"agent": agent, "_context_project": project or ""})
-        matches = [merged_candidates(conn, team, payload, record_hashes=record_log, rules=rules,
-                                     hard_rules=(title == "Hard Rules"))
-                   for title, payload in requests]
-    shared_ids = {item["id"] for result in matches for item in result["items"] if item["layer"] == "team"}
-    for result in matches:
-        result["items"] = [item for item in result["items"]
-                           if item["layer"] == "team" or item["id"] not in shared_ids]
+        matches = [search_candidates(conn, payload, record_hashes=record_log) for _, payload in requests]
     unique_items = {item["id"]: item for result in matches for item in result["items"]}
-    overrides, conflicts = adjudicate_layers(unique_items.values(), rules)
+    overrides, conflicts = memory_conflicts.adjudicate(unique_items.values())
     for (title, payload), result in zip(requests, matches):
         result = finish_search(result, payload, overrides, conflicts)
         denied_total += result["denied_count"]
@@ -2374,8 +2330,7 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         for item in items:
             if item["id"] in seen:
                 continue
-            layer = f", {item['layer']}" if team[0] is not None else ""
-            block = [heading, f"- `{item['id']}` ({item.get('type')}, {item.get('sensitivity')}{layer}): {item.get('title')}"]
+            block = [heading, f"- `{item['id']}` ({item.get('type')}, {item.get('sensitivity')}): {item.get('title')}"]
             pair = None
             for peer in item.get("conflict_with", ()):
                 pair = tuple(sorted((item["id"], peer)))
@@ -2454,8 +2409,6 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         "denied_count": denied_total,
         "redacted_count": redacted_total,
     }
-    if team[0] is not None:
-        pack["team_firewall_blocked"] = team[1]
     if trace:
         counts = Counter(reason for _, reason in filtered)
         summary = {
@@ -2482,11 +2435,7 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
                 entry[key] = redact_urls_in_text(str(entry[key]))
                 if any(hit["rule"] != "high_entropy" for hit in secret_scan_text(entry[key])):
                     entry[key] = "[redacted likely secret]"
-            logged_explanations = explanations if team[0] is not None else [
-                {key: value for key, value in explanation.items() if key != "layer"}
-                for explanation in explanations
-            ]
-            append_pack(ROOT, dict(entry, created_at=now_iso(), explanations=logged_explanations,
+            append_pack(ROOT, dict(entry, created_at=now_iso(), explanations=explanations,
                                    source_hashes={ident: source_hashes[ident] for ident in pack["source_ids"]},
                                    filtered_summary=summary))
     return pack
@@ -2732,8 +2681,8 @@ def process_capture_record(
     no_fetch: bool = False,
 ) -> Dict[str, Any]:
     require_agent_access(write=True)
-    memory_overlay.local_path(ROOT, path)
-    memory_overlay.local_path(ROOT, path.with_suffix(".lock"))
+    local_path(ROOT, path)
+    local_path(ROOT, path.with_suffix(".lock"))
     with capture_lock(path):
         return process_locked_capture_record(path, agent, project, limit_note_length, allow_private_fetch, no_fetch)
 
@@ -2844,7 +2793,7 @@ def process_captures(args: Dict[str, Any]) -> Dict[str, Any]:
     limit = int(args.get("limit") or 20)
     allow_private_fetch = truthy(args.get("allow_private_fetch")) or truthy(os.environ.get("AGENT_MEMORY_ALLOW_PRIVATE_FETCH"))
     no_fetch = truthy(args.get("no_fetch"))
-    inbox = memory_overlay.local_path(ROOT, "captures/inbox")
+    inbox = local_path(ROOT, "captures/inbox")
     if capture_id:
         if Path(capture_id).name != capture_id:
             raise ValueError("invalid capture id")

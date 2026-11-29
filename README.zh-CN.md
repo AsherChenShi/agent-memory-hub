@@ -35,7 +35,7 @@ SQLite FTS5         = 派生检索索引   （随时可删可重建，绝非唯�
 - **你真正拥有记忆真源。** 纯文本 Markdown + Git 存储——人类可读、可 `git diff`、可一键回滚、可跨模型与跨 IDE 自由迁移。
 - **一份记忆，所有 Agent 共享。** 内置 **Codex**、**Claude Code**、**Antigravity（IDE / App / `agy` CLI）** 与 **Gemini CLI** 的权限策略、启动规则同步与派生导出；同时将 **ChatGPT** 与 **Gemini App/Web** 严格隔离为公开只读。
 - **治理先于炫技。** Agent *只能提案*，人类 *掌握批准权*。外部抓取网页与原始会话记录被物理隔离在 Zone B，绝不会静默升格为长期规则。
-- **仓库零明文凭据。** 真实密钥保存在系统或团队密码管理器中（`macos-keychain`、`linux-libsecret`、`1password-cli` 或显式 `isolated-env`），Git 仓库仅保留引用指针。
+- **仓库零明文凭据。** 真实密钥保存在所配置的机密信息后端中（`macos-keychain`、`linux-libsecret`、`1password-cli` 或显式 `isolated-env`），Git 仓库仅保留引用指针。
 - **Python 标准库零外部依赖。** 核心 MCP 服务、CLI、SQLite FTS5 索引器、策略引擎与密钥扫描器仅依赖 Python 标准库即可运行。
 
 ---
@@ -198,8 +198,6 @@ bin/agent-memory-cli init --yes --with-packs all
 可用 `init --with-packs` 加逗号分隔的包 ID 选择安装项。重复安装会保留内容一致的文件。替换已修改的笔记，或卸载包含修改或额外文件的包时，需要显式传入 `--force`。
 
 ---
-
-需要通过 Pull Request 审核团队记忆时，请参阅[一小时团队接入指南](docs/team-onboarding-1h.md)。
 
 ## 仓库目录结构
 

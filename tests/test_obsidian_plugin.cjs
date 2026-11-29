@@ -198,7 +198,7 @@ function fixture() {
                         state.counts.proposals = state.proposals.length;
                     }
                     const { counts, agents, exposure_by_agent, active_memories, proposals, captures,
-                        lineage, generated_at, vault_status, emergency, conflicts, timeline, overlay } = state;
+                        lineage, generated_at, vault_status, emergency, conflicts, timeline } = state;
                     const action_summary = {
                         pending_by_tier: Object.fromEntries(["L1", "L2", "L3"].map(
                             tier => [tier, proposals.filter(item => item.tier === tier).length])),
@@ -207,7 +207,7 @@ function fixture() {
                     };
                     reply({
                         counts, agents, exposure_by_agent, active_memories, proposals, captures,
-                        lineage, generated_at, vault_status, emergency, action_summary, conflicts, timeline, overlay,
+                        lineage, generated_at, vault_status, emergency, action_summary, conflicts, timeline,
                     });
                 } },
             };
@@ -500,23 +500,6 @@ test("recall debugger simulates with separate CLI arguments and renders explanat
     assert.match(root.textContent, /引用脱敏 2.*锚点降权 1.*超出预算 1/);
     assert.match(root.textContent, /omitted · Known Pitfalls · budget_exceeded/);
     assert.equal(root.find(node => node.tag === "script"), undefined);
-});
-
-test("active memories show an overlay chip and a read-only team badge", async () => {
-    const { root } = await openConsole(state => {
-        state.overlay = { attached: true, team_memory_count: 1, team_firewall_blocked: 2 };
-        state.active_memories = [{ ...privateNote, layer: "personal" }, {
-            id: "team-note", path: privateNote.path, title: "<b>团队记忆</b>",
-            type: "decision", sensitivity: "project-public", layer: "team",
-        }];
-    });
-    assert.match(root.find(el => el.cls === "amh-overlay").text, /Team overlay · 1 条 · 拦截 2 条/);
-    root.click("正式记忆巡检");
-    const teamRow = root.find(el => el.cls === "amh-row amh-team-row");
-    assert.match(teamRow.textContent, /<b>团队记忆<\/b>.*team/);
-    assert.equal(teamRow.find(el => el.tag === "b"), undefined);
-    assert.equal(teamRow.find(el => el.tag === "button"), undefined);
-    assert.equal(root.find(el => el.cls === "amh-badge" && el.text === "personal").text, "personal");
 });
 
 test("recall debugger compares baseline and capped delegation results in one run", async () => {

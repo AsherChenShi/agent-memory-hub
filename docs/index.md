@@ -17,8 +17,6 @@ developer/reference docs and is the in-repo home for the directory layout.
 | `security-hardening.md` | secret scanning, fail-closed, staleness, rate limits | verified |
 | `secret-manager-recipes.md` | macOS Keychain SecretRef patterns | verified |
 
-Set up a shared vault and PR review with the [one-hour team onboarding](team-onboarding-1h.md).
-
 ## The three zones
 
 This repo is two things at once — a memory **vault** and the **machinery**

@@ -1,8 +1,9 @@
 """Topic conflicts, validity windows, and reviewed resolution plans."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date
 import json
+from math import log
 import re
 
 from memory_episodes import LEVELS, clean_content, digest, identifier, safe_path
@@ -20,6 +21,25 @@ AUTHORITY_RANK = {
     ))
 }
 CANONICAL_PATHS = "(path GLOB 'wiki/*' OR path GLOB 'profile/*' OR path GLOB 'agents/*' OR path GLOB 'projects/*')"
+QUERY_FUNCTION_WORDS = frozenset(
+    "a an the am is are was were be been being do does did doing have has had having "
+    "i me my mine myself you your yours yourself he him his she her hers it its we our us "
+    "they them their what which who whom whose why how where in on at to of for with by "
+    "about into onto from as that this these those and or if so than".split()
+)
+CONTENT_STOP = QUERY_FUNCTION_WORDS | frozenset(
+    "s t m ve re ll d not no yes can could would should will may might must now "
+    "currently recently just still also really quite very more some any one ones there "
+    "then here all up out get got like want know think thanks please".split()
+)
+HISTORICAL_OR_MULTI_QUERY = re.compile(
+    r"\b(?:when\b|what (?:date|day|month|year|all|activities|hobbies|books|movies|places|events|things|items|countries|cities)\b"
+    r"|which (?:books|movies|places|events|activities|cities|countries|items|ones|things)\b"
+    r"|how (?:long|many (?:days|weeks|months|years))\b|which .* (?:first|last|earlier|later)\b"
+    r"|first time\b|initial(?:ly)?\b|original(?:ly)?\b|previous(?:ly)?\b|former(?:ly)?\b"
+    r"|used to\b|before\b|after\b|between\b|prior to\b|order\b|both\b|all the\b)", re.I,
+)
+ASSERTION_BOUNDARY = re.compile(r"(?<=[!?;])\s*|(?<=\.)\s+|\n+")
 
 
 def normalize_topic_key(value):
@@ -82,6 +102,110 @@ def governing_rule(item):
     return (item.get("type") == "project_rule"
             or item.get("authority_level") in ("hard_rule", "project_rule")
             or item.get("authority") in ("hard_rule", "project_rule"))
+
+
+def episodic_metadata(meta):
+    session_id = meta.get("session_id")
+    if session_id is None:
+        return {}
+    if (not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 128
+            or not session_id.isprintable()):
+        raise ValueError("session_id must be a non-empty single line of at most 128 characters")
+    return {"session_id": session_id.strip()}
+
+
+def is_historical_or_multi_query(query: str, *, explicit_as_of: bool = False) -> bool:
+    return explicit_as_of or bool(HISTORICAL_OR_MULTI_QUERY.search(query))
+
+
+def stem_lite(word):
+    if not word.isascii() or not word.isalpha():
+        return word
+    if len(word) > 4 and word.endswith(("ies", "ied")):
+        return word[:-3] + "y"
+    for suffix in ("ing", "ed", "s"):
+        if len(word) - len(suffix) >= 3 and word.endswith(suffix):
+            return word[:-len(suffix)]
+    return word
+
+
+def content_words(text):
+    return (word for word in re.findall(r"[^\W_]+", text.casefold()) if word not in CONTENT_STOP)
+
+
+def content_stems(text):
+    return {stem_lite(word) for word in content_words(text)}
+
+
+def corpus_idf(documents):
+    frequencies = Counter(stem for document in documents for stem in document)
+    return {stem: 1 + log((1 + len(documents)) / (1 + count))
+            for stem, count in frequencies.items()}
+
+
+def assertion_sentences(text):
+    return [sentence for sentence in ASSERTION_BOUNDARY.split(text.strip())
+            if sentence.strip() and not sentence.rstrip().endswith("?")]
+
+
+def rank_and_shadow_episodic(items, query: str, *, explicit_as_of: bool = False):
+    """Prefer relevant recent evidence and hide overlapping earlier observations."""
+    if not query.strip() or is_historical_or_multi_query(query, explicit_as_of=explicit_as_of):
+        return items, {}
+    fixed, episodes = [], []
+    for item in items:
+        (episodes if item.get("session_id") and not governing_rule(item) else fixed).append(item)
+    if not episodes:
+        return items, {}
+
+    bodies = [item.get("_body_text") or item.get("body") or "" for item in episodes]
+    body_stems = [content_stems(body) for body in bodies]
+    full_stems = [stems | content_stems(item.get("summary") or "")
+                  for item, stems in zip(episodes, body_stems)]
+    idf = corpus_idf(full_stems)
+    query_stems = content_stems(query)
+    unseen_idf = 1 + log(1 + len(episodes))
+
+    def weight(stems):
+        return sum(idf.get(stem, unseen_idf) for stem in sorted(stems))
+
+    query_weight = weight(query_stems) or 1.0
+    doc_weights = [weight(stems) for stems in full_stems]
+    bm = [max(0.0, -(item.get("_bm25_score") or 0.0)) for item in episodes]
+    max_bm = max(bm) or 1.0
+    dates = sorted({item["valid_from"] for item in episodes if item.get("valid_from")})
+    date_pos = {day: rank / max(1, len(dates) - 1) for rank, day in enumerate(dates)}
+    scores = []
+    for idx, item in enumerate(episodes):
+        bm_norm = bm[idx] / max_bm
+        body_ratio = weight(query_stems & body_stems[idx]) / query_weight
+        full_ratio = weight(query_stems & full_stems[idx]) / query_weight
+        score = 0.45 * bm_norm + 0.40 * body_ratio + 0.15 * full_ratio
+        if item.get("authority_level") == "trusted_source":
+            score += 0.30 if assertion_sentences(bodies[idx]) else 0.10
+        if full_ratio >= 0.20 or bm_norm >= 0.30:
+            score += 0.32 * date_pos.get(item.get("valid_from"), 0.0)
+        scores.append(score)
+
+    order = sorted(range(len(episodes)), key=lambda idx: -scores[idx])
+    kept, overrides = [], {}
+    for idx in order:
+        item = episodes[idx]
+        old_query = query_stems & full_stems[idx]
+        for newer in kept:
+            successor = episodes[newer]
+            if (successor.get("authority_level") != "trusted_source"
+                    or successor["session_id"] == item["session_id"]
+                    or (successor.get("valid_from") or "") <= (item.get("valid_from") or "")):
+                continue
+            shared = full_stems[idx] & full_stems[newer]
+            if ((len(shared) >= 2 and weight(shared) >= 0.18 * min(doc_weights[idx], doc_weights[newer]))
+                    or (shared and old_query and old_query <= full_stems[newer])):
+                overrides[item["id"]] = "superseded_by_newer_evidence"
+                break
+        else:
+            kept.append(idx)
+    return fixed + [episodes[idx] for idx in order], overrides
 
 
 def valid_on(evidence, day):

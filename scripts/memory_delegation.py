@@ -14,7 +14,7 @@ import tempfile
 import time
 
 from memory_episodes import private_write, vault_lock
-from memory_overlay import local_path
+from memory_episodes import local_path
 from memory_workboard import TASK_ID_PATTERN
 import secret_backend
 

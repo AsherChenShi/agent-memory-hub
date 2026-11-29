@@ -334,10 +334,6 @@ class GovernanceView extends ItemView {
             ? `Vault ${data.vault_status.views_synced ? "已生成总览" : "待同步"} · ${new Date(data.generated_at).toLocaleString()}`
             : "本地治理数据暂不可用";
         header.createDiv({ cls: "amh-muted", text: subtitle, attr: { role: "status" } });
-        if (data?.overlay?.attached) {
-            const { team_memory_count: count, team_firewall_blocked: blocked } = data.overlay;
-            header.createDiv({ cls: "amh-overlay", text: `Team overlay · ${count} 条 · 拦截 ${blocked} 条` });
-        }
         const actions = header.createDiv({ cls: "amh-actions" });
         button(actions, "🔄 刷新数据", () => this.reload(true), "amh-button mod-cta").disabled = this.busy;
         this.graphButton(actions, "🕸️ 打开 6 色关系图谱");
@@ -733,17 +729,9 @@ class GovernanceView extends ItemView {
         this.filterNotes(parent, this.data.active_memories, this.activeFilters, (list, notes) => {
             for (const item of notes) {
                 const card = list.createEl("article", { cls: "amh-card amh-active-card" });
-                const team = item.layer === "team";
-                const row = team ? card.createDiv({ cls: "amh-row amh-team-row" })
-                    : button(card, "", () => this.openNote(item.path), "amh-row");
+                const row = button(card, "", () => this.openNote(item.path), "amh-row");
                 row.createEl("span", { cls: "amh-row-title", text: item.title });
                 const labels = this.noteBadges(row, item);
-                badge(labels, team ? "team" : "personal", team ? "project" : "");
-                if (team) {
-                    badge(labels, item.path);
-                    if (item.topic_key) badge(labels, item.topic_key);
-                    continue;
-                }
                 if (item.pack_id) badge(labels, `pack:${item.pack_id}`);
                 badge(labels, `召回 ${item.recall_count ?? 0} 次`);
                 if (item.topic_key) badge(labels, item.topic_key);

@@ -1,3 +1,0 @@
-version: 1
-enabled: false
-allowed_sensitivities: ["public", "project-public"]

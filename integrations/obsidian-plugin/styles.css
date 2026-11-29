@@ -372,15 +372,4 @@
 .amh-inspector-agent { margin-bottom: 8px; }
 .amh-inspector-agent strong { margin-inline-end: 6px; }
 
-.amh-overlay {
-    display: inline-block;
-    margin-top: 8px;
-    padding: 2px 8px;
-    border: 1px solid var(--amh-border);
-    border-radius: 99px;
-    color: var(--text-muted);
-    font-size: var(--font-ui-small);
-}
-
-.amh-team-row { cursor: default; }
 .amh-comparison > div { min-width: 0; }

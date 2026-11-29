@@ -18,7 +18,6 @@ welcome.
 ## Not built yet (bottleneck-triggered)
 - **Real-world production task A/B benchmark** — measuring end-to-end token savings and repeat-pitfall reduction on live developer sessions (synthetic/holdout benchmarks are built; live task eval is next).
 - **Hybrid / vector retrieval** — FTS5 + lexical/topic/query-expansion recall today; optional local embedding index (`indexes/vectors/`) remains deferred until semantic misses outweigh complexity.
-- **Team PR approval workflow & multi-user RBAC** — mapping `propose_write` to GitHub/GitLab Pull Requests for shared team vaults.
 - **Multi-device encrypted secret migration** (`age` bundles via `secrets device|export|import`).
 - **Automated disaster-recovery drills & audit-log archival**.
 

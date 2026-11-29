@@ -34,6 +34,16 @@ AGENT_ALIASES = {
     'gemini_web': 'gemini',
 }
 
+
+def local_path(root, relative):
+    path = root / relative
+    if not path.is_relative_to(root) or ".." in path.relative_to(root).parts:
+        raise ValueError("vault runtime path must stay inside the personal vault")
+    if path.resolve() != root.resolve() / path.relative_to(root):
+        raise ValueError("vault runtime path cannot use symbolic links")
+    return path
+
+
 def resolve_agent(agents, agent):
     if agent in agents:
         return agent

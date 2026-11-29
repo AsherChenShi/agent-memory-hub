@@ -76,6 +76,16 @@ class PublicBenchmarksTest(unittest.TestCase):
         row["qa"].append({"question": "Unmapped?", "category": 3, "evidence": ["D99:1"]})
         row["qa"].append({"question": "Adversarial?", "category": 5, "evidence": ["D1:1"]})
         docs, dialogs = benchmark.locomo_documents(row)
+        source = IndexSource(
+            conversation=IndexSource(**{
+                key: [IndexSource(dia_id=turn["dia_id"]) for turn in value] if isinstance(value, list) else value
+                for key, value in row["conversation"].items()
+            }),
+            session_summary=row["session_summary"],
+            observation=row["observation"],
+        )
+        self.assertEqual((docs, dialogs), benchmark.locomo_documents(source))
+        self.assertEqual({}, benchmark.session_context_summary(docs))
         self.assertEqual(len(docs), 4)
         self.assertEqual(dialogs, {"D1:1": "session_1", "D2:1": "session_2"})
         questions = list(benchmark.locomo_questions(row, dialogs, max(doc.recorded for doc in docs)))
@@ -183,6 +193,51 @@ class PublicBenchmarksTest(unittest.TestCase):
         self.assertEqual(benchmark.vault_rankings(docs, [
             ("yoga times", "2024-01-04"), ("yoga times", "2024-01-05"),
         ], metadata=meta), [["old"], ["exercise"]])
+
+    def test_conversation_context_and_mutation_use_only_index_source_fields(self):
+        row = IndexSource(
+            haystack_dates=["2024/01/01 (Mon) 09:00", "2024/01/03 (Wed) 09:00", "2024/01/05 (Fri) 09:00"],
+            haystack_session_ids=["early", "late", "neutral"],
+            haystack_sessions=[
+                [IndexSource(role="user", content="My kiln temperature setting was low.")],
+                [IndexSource(role="user", content="I checked the kiln temperature setting."),
+                 IndexSource(role="assistant", content="Did the kiln temperature setting work?"),
+                 IndexSource(role="user", content="I changed it to medium."),
+                 IndexSource(role="assistant", content="That sounds suitable. " + "!" * 160 + "extraneous")],
+                [IndexSource(role="user", content="Have you changed the kiln temperature setting?")],
+            ],
+        )
+        docs = benchmark.longmemeval_documents(row)
+        old, _, _, new, _, question = docs
+        summary = benchmark.session_context_summary(list(reversed(docs)))
+        self.assertEqual("", summary[old.id])
+        self.assertEqual("", summary[question.id])
+        self.assertIn("kiln temperature setting", summary[new.id])
+        self.assertIn("suitable", summary[new.id])
+        self.assertNotIn("extraneous", summary[new.id])
+        meta = benchmark.governed_metadata(docs)
+        self.assertEqual((new.id, "2024-01-02"), (meta[old.id]["superseded_by"], meta[old.id]["valid_until"]))
+        self.assertIn(old.id, meta[new.id]["supersedes"])
+        self.assertNotIn("superseded_by", meta[question.id])
+        old_rank, current_rank, span_rank = benchmark.vault_rankings(docs, [
+            ("kiln temperature setting", "2024-01-02"),
+            ("medium kiln temperature setting", "2024-01-05"),
+            ("How long between changes to the kiln temperature setting?", "2024-01-05"),
+        ], metadata=meta)
+        self.assertEqual([old.id], old_rank)
+        self.assertIn(new.id, current_rank)
+        self.assertNotIn(old.id, current_rank)
+        self.assertIn(old.id, span_rank)
+        self.assertIn(new.id, span_rank)
+
+    def test_scalar_mutation_respects_sessions_dates_and_question_only_turns(self):
+        old = benchmark.Document("a", "first", datetime(2024, 1, 1), "The kiln temperature setting is 300.", "I")
+        new = benchmark.Document("b", "second", datetime(2024, 1, 2), "The kiln temperature setting is 325.", "I")
+        self.assertEqual("b", benchmark.governed_metadata([old, new])["a"]["superseded_by"])
+        for other in (replace(new, session=old.session), replace(new, recorded=old.recorded),
+                      replace(new, body="Is the kiln temperature setting 325?"), replace(new, speaker=""),
+                      replace(new, body=old.body)):
+            self.assertNotIn("status", benchmark.governed_metadata([old, other])["a"])
 
     def test_cli_emits_json_without_accessing_cache(self):
         with TemporaryDirectory() as directory:

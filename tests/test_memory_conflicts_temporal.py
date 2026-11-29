@@ -4,11 +4,13 @@ from datetime import date, timedelta
 from hashlib import sha256
 import io
 import json
+from pathlib import Path
 import subprocess
 import sys
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_memory_foundation as foundation
 import test_memory_obsidian as obsidian
 
@@ -321,6 +323,57 @@ class MemoryConflictsTemporalTests(unittest.TestCase):
         self.assertEqual(("public", "allow"), (public["id"], public["access"]))
         self.assertNotIn("conflict_with", public)
         self.assertEqual(6, result["denied_count"])
+
+    def test_fts_prioritizes_content_with_a_24_term_cap(self):
+        self.assertEqual(["live", "now", "Where", "do", "I"], self.m.fts_terms("Where do I live now?"))
+        self.assertEqual('"OR"', self.m.safe_fts_query("OR or"))
+        nouns = [f"topic{i}" for i in range(16)]
+        query = "a an The am is are was were be been being do " + " ".join(nouns) + " THE"
+        self.assertEqual(nouns + "a an The am is are was were".split(), self.m.fts_terms(query))
+        self.assertEqual(["咖啡", "Word"], self.m.fts_terms("咖啡 Word word"))
+
+    def test_episode_shadowing_keeps_rules_and_bypasses_historical_queries(self):
+        rank = self.m.memory_conflicts.rank_and_shadow_episodic
+        old = dict(id="old", session_id="one", valid_from="2024-01-01", authority_level="trusted_source",
+                   _body_text="The studio lighting budget is $100.", _bm25_score=-2)
+        new = {**old, "id": "new", "session_id": "two", "valid_from": "2024-01-02",
+               "_body_text": "The studio lighting budget is $200."}
+        rule = {**old, "id": "rule", "type": "project_rule"}
+        canonical = {"id": "canonical"}
+        candidates = [old, canonical, rule, new]
+        ranked, overrides = rank(candidates, "studio lighting budget")
+        self.assertEqual([canonical, rule, new, old], ranked)
+        self.assertEqual({"old": "superseded_by_newer_evidence"}, overrides)
+        for query in ("When did the lighting change?", "Which events happened?", "What was the previous budget?"):
+            self.assertEqual((candidates, {}), rank(candidates, query))
+        self.assertEqual((candidates, {}), rank(candidates, "studio lighting budget", explicit_as_of=True))
+        self.assertEqual({}, rank([old, {**new, "session_id": "one"}], "studio lighting")[1])
+        self.assertEqual({}, rank([old, {**new, "authority_level": "inferred"}], "studio lighting")[1])
+
+    def test_search_indexes_session_ids_and_emits_no_private_ranking_fields(self):
+        for ident, session, start, budget in (
+            ("old", "one", "2024-01-01", 100), ("new", "two", "2024-01-02", 200),
+        ):
+            path = self.memory(ident, session_id=session, valid_from=start, authority_level="trusted_source")
+            path.write_text(path.read_text() + f"The studio lighting budget is ${budget}.\n")
+        result = self.search(query="studio lighting budget")
+        item, = result["items"]
+        self.assertEqual(("new", "two"), (item["id"], item["session_id"]))
+        self.assertFalse(any(key.startswith("_") for key in item))
+        self.assertIn(("old", "superseded_by_newer_evidence"), self.reasons(result))
+        self.assertEqual({"new", "old"}, self.item_ids(
+            self.search(query="What was the previous lighting budget?", type="pitfall"),
+        ))
+        self.assertEqual({"old"}, self.item_ids(self.m.search_memories({"query": "studio"}, as_of="2024-01-01")))
+        self.memory("private", session_id="private-session", sensitivity="local-private")
+        policy = {"max_sensitivity": "project-public", "sensitive_access": "reference_only"}
+        with patch.object(self.m, "agent_policy", return_value=policy):
+            private, = self.m.search_memories({"query": "private", "type": "pitfall"})["items"]
+        self.assertEqual("reference", private["access"])
+        self.assertNotIn("session_id", private)
+        for invalid in ("", "bad\nsession", "x" * 129, [], "\x00"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "session_id"):
+                self.m.memory_conflicts.episodic_metadata({"session_id": invalid})
 
 
 if __name__ == "__main__":

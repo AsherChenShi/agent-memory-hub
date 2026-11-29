@@ -1,4 +1,4 @@
-"""WP-7 acceptance tests with disposable personal and shared vaults."""
+"""Personal delegation and vault path safety tests."""
 import json
 import os
 from pathlib import Path
@@ -14,36 +14,31 @@ from unittest.mock import patch
 from test_memory_foundation import ROOT, load
 
 
-class OverlayDelegationTests(unittest.TestCase):
+class DelegationTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         base = Path(temporary.name).resolve()
-        self.root, self.team = base / "personal", base / "team"
-        self.team.mkdir()
+        self.root = base / "personal"
         self.root.mkdir()
         for directory in ("bin", "scripts", "policies", "secrets"):
             shutil.copytree(ROOT / directory, self.root / directory,
                             ignore=shutil.ignore_patterns("__pycache__"))
-        self.mcp = load("wp7_mcp", self.root / "bin/agent-memory-mcp")
+        self.mcp = load("delegation_mcp", self.root / "bin/agent-memory-mcp")
         self.delegation = self.mcp.memory_delegation
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
-        for name in ("AGENT_MEMORY_TEAM_VAULT", "AGENT_MEMORY_SECRET_BACKEND"):
-            os.environ.pop(name, None)
+        os.environ.pop("AGENT_MEMORY_SECRET_BACKEND", None)
         os.environ["AGENT_MEMORY_DELEGATION_SECRET"] = "synthetic test fixture"
 
-    def note(self, ident, *, team=False, project="alpha", sensitivity="project-public",
-             area="wiki", topic=None, authority="accepted_decision", kind="decision", body="wpseven context"):
-        path = (self.team if team else self.root) / area / f"{ident}.md"
+    def note(self, ident, *, project="alpha", sensitivity="project-public", area="wiki"):
+        path = self.root / area / f"{ident}.md"
         path.parent.mkdir(parents=True, exist_ok=True)
-        metadata = dict(id=ident, title=ident, status="active", type=kind, project=project,
+        metadata = dict(id=ident, title=ident, status="active", type="decision", project=project,
                         scope="project" if project else "global", sensitivity=sensitivity,
-                        authority_level=authority)
-        if topic:
-            metadata["topic_key"] = topic
-        path.write_text(self.mcp.markdown_with_frontmatter(metadata, body), encoding="utf-8")
+                        authority_level="accepted_decision")
+        path.write_text(self.mcp.markdown_with_frontmatter(metadata, "delegationneedle context"), encoding="utf-8")
         return path
 
     def cli(self, *arguments, code=0):
@@ -69,85 +64,32 @@ class OverlayDelegationTests(unittest.TestCase):
     def error(self, code, name, **args):
         self.assertEqual(code, self.rpc(name, **args)["error"]["data"]["code"])
 
-    def test_overlay_cli_resolution_permissions_and_symlink_rejection(self):
-        policy = self.root / "policies/overlay.yaml"
-        policy.write_text(f'version: 1\nenabled: true\nteam_vault_path: "{self.team}"\n')
-        original = policy.read_bytes()
-        self.assertEqual("policy", self.cli("overlay", "status")["source"])
-        self.assertEqual("runtime", self.cli("overlay", "attach", "../team")["source"])
-        state = self.root / "logs/overlay-state.json"
-        self.assertEqual(0o600, stat.S_IMODE(state.stat().st_mode))
-        self.assertFalse(self.cli("overlay", "detach")["enabled"])
-        self.assertEqual(original, policy.read_bytes())
-        os.environ["AGENT_MEMORY_TEAM_VAULT"] = str(self.team)
-        self.assertEqual("environment", self.cli("overlay", "status")["source"])
-        shortcut = self.root.parent / "shortcut"
-        shortcut.symlink_to(self.team, target_is_directory=True)
-        for path in (shortcut, shortcut / "wiki", self.root, self.root.parent):
-            with self.subTest(path=path):
-                self.cli("overlay", "attach", path, code=1)
+    def test_local_path_rejects_traversal_and_symlinks(self):
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        (self.root / "external").symlink_to(outside, target_is_directory=True)
+        (self.root / "internal").symlink_to(self.root / "indexes", target_is_directory=True)
+        valid = self.root / "indexes/memory.sqlite"
+        for path in ("indexes/memory.sqlite", valid):
+            self.assertEqual(valid, self.mcp.local_path(self.root, path))
+        for path in (outside / "note.md", "../outside/note.md", "indexes/../note.md"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "stay inside"):
+                self.mcp.local_path(self.root, path)
+        for path in ("external/note.md", "internal/note.md"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "symbolic links"):
+                self.mcp.local_path(self.root, path)
 
-    def test_merge_firewall_and_cross_layer_authority(self):
-        self.cli("overlay", "attach", self.team)
-        self.note("rule", team=True, topic="release.review", authority="project_rule", kind="project_rule",
-                  body="Mandatory approval")
-        self.note("personal_rule", topic="release.review", authority="hard_rule")
-        self.note("personal_pref", topic="release.review", kind="preference")
-        self.note("shared_peer", team=True, topic="retention")
-        self.note("personal_peer", topic="retention")
-        self.note("local_note", sensitivity="local-private")
-        for level in ("local-private", "confidential", "secret", "unknown"):
-            self.note("shared_" + level, team=True, sensitivity=level)
-        outside = self.note("escaped")
-        (self.team / "wiki/link.md").symlink_to(outside)
-        (self.root / "wiki/team_link.md").symlink_to(self.team / "wiki/shared_confidential.md")
-        self.note("hidden", team=True, area="wiki/.hidden")
-        self.note("inbox", team=True, area="projects/inbox")
-        self.note("raw", team=True, area="sources")
-        self.note("project_note", team=True, area="projects/alpha")
-        result = self.mcp.search_memories(dict(query="wpseven", project="alpha", explain=True, limit=50))
-        layers = {item["id"]: item["layer"] for item in result["items"]}
-        self.assertEqual({"shared_peer": "team", "personal_peer": "personal", "local_note": "personal",
-                          "escaped": "personal", "project_note": "team"}, layers)
-        self.assertEqual(4, result["team_firewall_blocked"])
-        reasons = {i["id"]: i["reason"] for i in result["filtered_items"]}
-        for ident in ("personal_rule", "personal_pref"):
-            self.assertEqual("overridden_by_team_rule", reasons[ident])
-        items = {item["id"]: item for item in result["items"]}
-        self.assertEqual(["personal_peer"], items["shared_peer"]["conflict_with"])
-        pack = self.mcp.context_pack(dict(task="wpseven", project="alpha", explain=True, record_log=True))
-        self.assertIn("Mandatory approval", pack["content"])
-        self.assertIn("team", pack["content"])
-        self.assertNotIn("personal_pref", pack["source_ids"])
-        self.assertEqual(4, pack["team_firewall_blocked"])
-        self.assertEqual("team", self.mcp.get_memory({"id": "rule"})["item"]["layer"])
-        from memory_trace import why
-        sources = why(self.root, self.mcp, pack["pack_id"])["sources"]
-        self.assertFalse(next(source for source in sources if source["id"] == "rule")["drift_detected"])
-        self.cli("overlay", "detach")
-        sources = why(self.root, self.mcp, pack["pack_id"])["sources"]
-        self.assertTrue(next(source for source in sources if source["id"] == "rule")["drift_detected"])
-        with self.mcp.connect_db() as db:
-            self.assertIsNone(db.execute("SELECT id FROM memories WHERE id = 'rule'").fetchone())
-
-    def test_personal_writes_keep_shared_vault_untouched(self):
-        os.environ["AGENT_MEMORY_TEAM_VAULT"] = str(self.team)
-        self.note("shared", team=True)
-        before = {p.relative_to(self.team): p.read_bytes() for p in self.team.rglob("*") if p.is_file()}
-        for result in (
-            self.mcp.propose_write(dict(title="Personal decision", body="Keep locally.")),
-            self.mcp.capture_text(dict(text="Local text source.")),
-            self.mcp.capture_link(dict(url="https://example.com/reference", no_fetch=True)),
-            self.mcp.task_post(dict(agent="codex", task_id="handoff", note="Personal handoff.")),
-        ):
-            if "path" in result:
-                self.assertTrue((self.root / result["path"]).is_file())
-        self.assertEqual(before, {p.relative_to(self.team): p.read_bytes() for p in self.team.rglob("*") if p.is_file()})
-        shutil.rmtree(self.root / "sources")
-        (self.root / "sources").symlink_to(self.team, target_is_directory=True)
-        with self.assertRaises(ValueError):
+    def test_capture_and_index_reject_external_symlinks(self):
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        note = self.note("escaped")
+        external_note = note.rename(outside / note.name)
+        note.symlink_to(external_note)
+        (self.root / "sources").symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symbolic links"):
             self.mcp.capture_text(dict(text="Must not follow the symlink."))
-        self.assertEqual(before, {p.relative_to(self.team): p.read_bytes() for p in self.team.rglob("*") if p.is_file()})
+        self.assertEqual([external_note], list(outside.iterdir()))
+        self.assertEqual([], self.mcp.search_memories({"query": "delegationneedle"})["items"])
 
     def test_issue_verify_revoke_and_parent_cap(self):
         result = self.cli("delegation", "issue", "--parent", "claude-code", "--worker", "worker.1",
@@ -156,7 +98,7 @@ class OverlayDelegationTests(unittest.TestCase):
         self.assertEqual("claude_code", claims["parent"])
         self.assertEqual("none", claims["write_mode"])
         with self.assertRaisesRegex(PermissionError, "Invalid, expired or revoked"):
-            self.delegation.verify(self.team, result["delegation_token"])
+            self.delegation.verify(self.root.parent / "other-vault", result["delegation_token"])
         self.assertEqual(240 * 60, claims["exp"] - claims["iat"])
         self.cli("delegation", "revoke", result["delegation_token"], "--reason", "task done")
         revocations = self.root / "logs/delegation-revoked.json"
@@ -192,12 +134,12 @@ class OverlayDelegationTests(unittest.TestCase):
         self.note("confidential", sensitivity="confidential")
         token, _ = self.issue()
         args = dict(delegation_token=token, agent="codex")
-        result = self.mcp.search_memories(dict(args, query="wpseven", explain=True))
+        result = self.mcp.search_memories(dict(args, query="delegationneedle", explain=True))
         self.assertEqual(["public"], [item["id"] for item in result["items"]])
         for ident in ("project_visible", "private", "confidential"):
             self.assertEqual("deny", self.mcp.get_memory(dict(args, id=ident))["access"])
-        self.assertEqual(["public"], self.mcp.answer_memory(dict(args, query="wpseven"))["source_ids"])
-        pack = self.payload("memory.context_pack", task="wpseven", project="alpha", explain=True, **args)
+        self.assertEqual(["public"], self.mcp.answer_memory(dict(args, query="delegationneedle"))["source_ids"])
+        pack = self.payload("memory.context_pack", task="delegationneedle", project="alpha", explain=True, **args)
         self.assertEqual(["public"], pack["source_ids"])
         for name in ("propose_write", "capture_link", "capture_text", "process_captures", "task_post",
                      "delegate_pack", "episodes_search", "episodes_get", "dream_next", "dream_read",
@@ -205,28 +147,28 @@ class OverlayDelegationTests(unittest.TestCase):
             self.error("DELEGATION_READ_ONLY", "memory." + name, **args)
         with self.assertRaisesRegex(PermissionError, "scoped memory reads"):
             self.mcp.propose_write(args)
-        self.assertIn("private", {item["id"] for item in self.mcp.search_memories({"query": "wpseven"})["items"]})
+        self.assertIn("private", {item["id"] for item in self.mcp.search_memories({"query": "delegationneedle"})["items"]})
 
     def test_project_and_task_binding_across_read_entrypoints(self):
-        os.environ["AGENT_MEMORY_TEAM_VAULT"] = str(self.team)
         self.note("alpha_note")
-        self.note("beta_note", team=True, project="beta", sensitivity="public")
+        self.note("beta_note", project="beta", sensitivity="public")
         self.note("global_project_public", project="")
-        self.note("global_public", team=True, project="", sensitivity="public")
-        self.note("wrong_folder", team=True, project="", area="projects/beta", sensitivity="public")
+        self.note("global_public", project="", sensitivity="public")
+        self.note("wrong_folder", project="", area="projects/beta", sensitivity="public")
         for project, note in (("alpha", "Alpha handoff."), ("beta", "Beta handoff.")):
             self.mcp.task_post(dict(agent="codex", task_id="handoff", project=project, note=note))
         token, _ = self.issue(max_sensitivity="project-public", project="alpha", task_id="handoff")
         args = dict(delegation_token=token, agent="codex")
-        result = self.payload("memory.search", query="wpseven", **args)
+        result = self.payload("memory.search", query="delegationneedle", **args)
         self.assertEqual({"alpha_note", "global_public"}, {item["id"] for item in result["items"]})
         self.assertEqual("deny", self.payload("memory.get", id="beta_note", **args)["access"])
         self.assertEqual("deny", self.payload("memory.get", id="global_project_public", **args)["access"])
+        self.assertEqual("deny", self.payload("memory.get", id="wrong_folder", **args)["access"])
         self.error("DELEGATION_READ_ONLY", "memory.search", project="beta", **args)
         self.error("DELEGATION_READ_ONLY", "memory.task_read", task_id="other", **args)
         board = self.payload("memory.task_read", task_id="handoff", **args)
         self.assertEqual(["Alpha handoff."], [entry["note"] for entry in board["entries"]])
-        pack = self.mcp.context_pack(dict(args, task="wpseven"))
+        pack = self.mcp.context_pack(dict(args, task="delegationneedle"))
         self.assertEqual("alpha", pack["project"])
         self.assertEqual({"alpha_note", "global_public"}, set(pack["source_ids"]))
         self.assertIn("Alpha handoff.", pack["content"])
@@ -248,7 +190,7 @@ class OverlayDelegationTests(unittest.TestCase):
         self.note("worker_public", sensitivity="public")
         request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
             "name": "memory.delegate_pack", "arguments": {
-                "agent": "codex", "worker": "worker-1", "task": "wpseven", "project": "alpha",
+                "agent": "codex", "worker": "worker-1", "task": "delegationneedle", "project": "alpha",
             },
         }}
         process = subprocess.run(

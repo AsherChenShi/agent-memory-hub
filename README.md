@@ -35,7 +35,7 @@ SQLite FTS5         = derived index     (rebuildable anytime; never source of tr
 - **You own the source of truth.** Plain Markdown in Git — human-readable, diffable, revertable, and portable across models and editors.
 - **One memory across every agent.** Built-in policies, startup sync, and exports for **Codex**, **Claude Code**, **Antigravity (IDE / App / `agy` CLI)**, and **Gemini CLI**, plus strict public-only sandboxing for **ChatGPT** and **Gemini App/Web**.
 - **Governance before cleverness.** Agents *propose*; humans *approve*. Untrusted web captures and session transcripts stay isolated in Zone B and can never auto-promote into canonical rules.
-- **Zero plaintext credentials.** Secrets live in your OS or team secret manager (`macos-keychain`, `linux-libsecret`, `1password-cli`, or explicit `isolated-env`), never inside the Git vault.
+- **Zero plaintext credentials.** Secrets live in your configured secret backend (`macos-keychain`, `linux-libsecret`, `1password-cli`, or explicit `isolated-env`), never inside the Git vault.
 - **Zero external Python dependencies.** The core MCP server, CLI, SQLite FTS5 indexer, policy engine, and secret scanner run on Python's standard library alone.
 
 ---
@@ -198,8 +198,6 @@ bin/agent-memory-cli init --yes --with-packs all
 Use a comma-separated list of IDs with `init --with-packs` to select packs. Use `--force` on install only to replace a changed bundled note, or on remove to delete a pack directory with modified or additional files. Reinstalling unchanged notes leaves their files intact.
 
 ---
-
-For a shared vault with pull request review, follow the [one-hour team onboarding](docs/team-onboarding-1h.md).
 
 ## Repository Layout
 

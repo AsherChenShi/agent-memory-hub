@@ -17,6 +17,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.request import urlopen
 
 from evaluate_live_scenarios import ROOT, load_mcp, write_note
+import memory_conflicts
 
 
 DATASETS = {
@@ -125,6 +126,13 @@ PERFORMANCE = re.compile(
     r"\b(?P<kind>personal (?:best|record)|(?:target|goal) time)\b"
     r"(?P<detail>[^;!?]{0,100})", re.I,
 )
+MUTATION_CUE = re.compile(
+    r"\b(?:no longer|instead of|switched (?:to|from)|replaced|changed (?:(?:it|them|one) )?(?:to|from)|"
+    r"updated (?:to|from)|moved (?:to|from)|relocated|increased (?:to|from)|"
+    r"decreased (?:to|from)|(?:now|currently) (?:have|use|take|pay|own|live|work|do|[a-z]+ing))\b", re.I,
+)
+SCALAR = re.compile(rf"(?<!\w)(?:\d+(?:[,:.]\d+)*|{'|'.join(NUMBER_WORDS)})(?!\w)", re.I)
+TURN_ID = re.compile(r"s\d+-t\d+")
 
 
 @dataclass(frozen=True)
@@ -396,6 +404,91 @@ def state_facts(doc):
     return frozenset(facts)
 
 
+def has_turn_stream(documents):
+    return any(TURN_ID.fullmatch(doc.id) for doc in documents)
+
+
+def session_context_summary(documents):
+    """Build a source-only search summary from the local conversational context."""
+    if not has_turn_stream(documents):
+        return {}
+    sessions = defaultdict(list)
+    for doc in documents:
+        sessions[doc.session].append(doc)
+    summaries = {}
+    for turns in sessions.values():
+        turns.sort(key=lambda doc: (doc.recorded, doc.id))
+        for pos, doc in enumerate(turns):
+            neighbors = []
+            if pos >= 1:
+                neighbors.append(turns[pos - 1].body)
+            if pos >= 2 and turns[pos - 2].speaker == doc.speaker:
+                neighbors.append(turns[pos - 2].body)
+            if doc.speaker == "I" and pos + 1 < len(turns) and not turns[pos + 1].speaker:
+                neighbors.append(turns[pos + 1].body[:160])
+            words = dict.fromkeys(memory_conflicts.content_words(" ".join(neighbors)))
+            summaries[doc.id] = " ".join(list(words)[:24])
+    return summaries
+
+
+def scalar_values(text):
+    return {str(NUMBER_WORDS.get(value, value.replace(",", "")))
+            for value in (match[0].casefold() for match in SCALAR.finditer(text))}
+
+
+def consolidate_session_mutations(documents, metadata):
+    speaker_docs = [doc for doc in documents if doc.speaker == "I"]
+    if len({doc.session for doc in speaker_docs}) < 2:
+        return
+    summaries = session_context_summary(documents)
+    speaker_docs.sort(key=lambda doc: (doc.recorded, doc.id))
+    assertions = [" ".join(memory_conflicts.assertion_sentences(doc.body)) for doc in speaker_docs]
+    bodies = [memory_conflicts.content_stems(text) for text in assertions]
+    full = [body | memory_conflicts.content_stems(summaries.get(doc.id, ""))
+            for doc, body in zip(speaker_docs, bodies)]
+    idf = memory_conflicts.corpus_idf(full)
+    scalars = [scalar_values(text) for text in assertions]
+    cues = [bool(MUTATION_CUE.search(text)) for text in assertions]
+
+    def weight(stems):
+        return sum(idf[stem] for stem in sorted(stems))
+
+    body_weights = [weight(stems) for stems in bodies]
+    full_weights = [weight(stems) for stems in full]
+    for idx, old in enumerate(speaker_docs):
+        entry = metadata[old.id]
+        if not assertions[idx] or entry.get("status") == "superseded" or "topic_keys" in entry:
+            continue
+        best, successor = 0.0, None
+        for later in range(idx + 1, len(speaker_docs)):
+            new = speaker_docs[later]
+            if not assertions[later] or new.recorded.date() <= old.recorded.date() or new.session == old.session:
+                continue
+            shared_full = full[idx] & full[later]
+            shared_body = bodies[idx] & bodies[later]
+            shared_weight = weight(shared_full)
+            mutation = (cues[later] and len(shared_full) >= 2
+                        and shared_weight >= 0.22 * min(full_weights[idx], full_weights[later]))
+            scalar_changed = (scalars[idx] and scalars[later] and scalars[idx] != scalars[later])
+            scalar_match = (scalar_changed and len(shared_body) >= 2
+                            and weight(shared_body) >= 0.28 * min(body_weights[idx], body_weights[later]))
+            if (mutation or scalar_match) and shared_weight > best:
+                best, successor = shared_weight, new
+        if successor is not None:
+            record_supersession(metadata, old.id, successor.id, successor.recorded.date())
+
+
+def record_supersession(metadata, ident, successor, date):
+    metadata[ident].update(
+        status="superseded",
+        superseded_by=successor,
+        superseded_at=date.isoformat(),
+        valid_until=(date - timedelta(days=1)).isoformat(),
+    )
+    metadata[successor]["approved_at"] = date.isoformat()
+    metadata[successor].setdefault("supersedes", []).append(ident)
+
+
 def governed_metadata(documents):
     metadata = {doc.id: {"valid_from": day(doc.recorded)} for doc in documents}
     slots = defaultdict(list)
@@ -438,20 +531,17 @@ def governed_metadata(documents):
         if retired.keys() != document_facts[ident]:
             continue
         date, successor = max(retired.values())
-        metadata[ident].update(
-            status="superseded",
-            superseded_by=successor,
-            superseded_at=date.isoformat(),
-            valid_until=(date - timedelta(days=1)).isoformat(),
-        )
-        metadata[successor]["approved_at"] = date.isoformat()
-        metadata[successor].setdefault("supersedes", []).append(ident)
+        record_supersession(metadata, ident, successor, date)
+    consolidate_session_mutations(documents, metadata)
     return metadata
 
 
 def vault_rankings(documents, queries, *, metadata=None):
-    if not queries:
-        return []
+    if not documents or not queries:
+        return [[] for _ in queries]
+    latest_doc_day = max(day(doc.recorded) for doc in documents)
+    turn_stream = metadata is not None and has_turn_stream(documents)
+    summaries = session_context_summary(documents) if turn_stream else {}
     with TemporaryDirectory(prefix="memory-public-benchmark-") as directory:
         mcp = load_mcp(Path(directory))
         with closing(mcp.connect_db()) as conn:
@@ -459,6 +549,11 @@ def vault_rankings(documents, queries, *, metadata=None):
             for doc in documents:
                 fields = {key: value for key, value in (metadata or {}).get(doc.id, {}).items()
                           if key != "topic_keys"}
+                if metadata is None:
+                    fields["summary"] = "Conversation evidence"
+                elif turn_stream:
+                    fields.update(authority_level="trusted_source" if doc.speaker else "inferred",
+                                  session_id=doc.session, summary=summaries[doc.id])
                 write_note(mcp, "wiki/decisions", doc.id, "Conversation evidence", doc.body,
                            type="knowledge_node", **fields)
                 path = mcp.ROOT / "wiki/decisions" / f"{doc.id}.md"
@@ -471,10 +566,15 @@ def vault_rankings(documents, queries, *, metadata=None):
                     rankings.append([])
                     continue
                 as_of = cutoff if metadata is not None else None
-                result = mcp.search_candidates(conn, args, as_of=as_of)
+                explicit_as_of = bool(AS_OF.search(text)) or cutoff < latest_doc_day
+                span = turn_stream and not explicit_as_of and memory_conflicts.is_historical_or_multi_query(text)
+                result = mcp.search_candidates(conn, args, as_of=None if span else as_of, include_superseded=span)
                 overrides, conflicts = {}, {}
                 if metadata is not None:
                     overrides, conflicts = mcp.memory_conflicts.adjudicate(result["items"])
+                if turn_stream and not explicit_as_of and not span:
+                    result["items"], shadowed = memory_conflicts.rank_and_shadow_episodic(result["items"], text)
+                    overrides.update(shadowed)
                 # Keep production ordering and peer grouping. Process further pages
                 # only to compute full-rank MRR for corpora larger than the CLI cap.
                 remaining = result["items"]
