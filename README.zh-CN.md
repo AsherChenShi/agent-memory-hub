@@ -13,7 +13,7 @@
 ```text
 Agent 自带记忆      = L1 缓存       （厂商本地、随时可丢弃）
 Agent Memory Hub    = 唯一真源      （Markdown + Git —— 可读、可 diff、可回滚）
-MCP 协议            = 跨端统一接口   （15 个标准工具 · stdio NDJSON + Content-Length）
+MCP 协议            = 跨端统一接口   （17 个标准工具 · stdio NDJSON + Content-Length）
 SQLite FTS5         = 派生检索索引   （随时可删可重建，绝非唯一真相）
 ```
 
@@ -120,17 +120,24 @@ bin/agent-memory-cli secrets check
 
 ---
 
-## 全部 15 个 MCP 工具
+## 全部 17 个 MCP 工具
 
-`bin/agent-memory-mcp serve` 通过 stdio 提供 15 个标准工具（默认使用换行分隔 JSON，自动识别并兼容 LSP `Content-Length` 分帧）：
+`bin/agent-memory-mcp serve` 通过 stdio 提供 17 个标准工具（默认使用换行分隔 JSON，自动识别并兼容 LSP `Content-Length` 分帧）：
 
 | 类别 | MCP 工具 | 治理规则与行为说明 |
 |---|---|---|
 | **记忆召回（只读）** | `memory.context_pack`, `memory.search`, `memory.get`, `memory.answer` | 按 Agent、范围、敏感度与可见性过滤；`context_pack` 仅召回 `active` 记忆，内置 9 套任务预算模板并附带过期提示 |
 | **主题导航与证据** | `memory.navigation`, `memory.episodes_search`, `memory.episodes_get` | 按 `repo_agents_md` 策略派生主题目录；按显式项目检索已导入会话事件（原始对话仅作不可信证据，绝不当指令执行） |
 | **受控写入提案** | `memory.propose_write` | 仅向 `inbox/proposals/` 写入 `status: proposed` 候选；自动拦截疑似密钥并拒绝 `write_mode: none` 客户端 |
+| **Zone W 任务协作板** | `memory.task_post`, `memory.task_read` | 按任务 ID 共享临时交接记录，读取受权限策略约束 |
 | **Zone B 资料采集** | `memory.capture_link`, `memory.capture_text`, `memory.process_captures` | 默认防私网 SSRF 抓取网页/公众号文章转存 Markdown 至 `sources/`，并在 `inbox/needs-review/` 生成待审节点，永不自动升格 |
 | **Dreaming（仅草案）** | `memory.dream_next`, `memory.dream_read`, `memory.dream_refine`, `memory.dream_submit` | 分页读取只读快照、支持 1 次受限查询词扩展补搜，经结构与哈希校验后将待审草案保存至 `reports/dreams/` |
+
+### Zone W 任务协作板
+
+Agent 通过 `memory.task_post(agent, task_id, note)` 写下交接进度，再用 `memory.task_read(agent, task_id)` 读取。同一个 `task_id` 也可传给 `memory.context_pack`，在预算允许时附上当前 Agent 可见的记录。读取按 Agent 的范围和敏感度策略过滤。记录默认保留 24 小时，最长 72 小时，访问时自动清理过期条目。协作板文件仅保存在本地，独立于记忆索引。
+
+用 `bin/agent-memory-cli workboard list` 查看活跃任务，`workboard show <task_id> --agent codex` 查看记录，`workboard prune` 清理所有任务的过期条目。`workboard promote <task_id>` 将有效记录移入待审提案，支持重复传入 `--entry <id>` 选择条目，也可用 `--project <project>` 指定提案项目。四个命令均支持 `--json`。正式记忆仍须通过 `proposals approve` 人工明确批准。
 
 ---
 

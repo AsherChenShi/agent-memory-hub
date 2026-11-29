@@ -4,9 +4,10 @@
 One binary, subcommand groups (design doc §5.5.1):
 
   agent-memory-cli secrets   check | set | rotate | device | export | import
-  agent-memory-cli proposals list | approve | reject   (Phase 3)
+  agent-memory-cli proposals list | approve | reject | approve-batch | digest
+  agent-memory-cli emergency status | set
+  agent-memory-cli memory    recall
   agent-memory-cli export    ...        (Phase 4, not yet implemented)
-  agent-memory-cli emergency ...        (Phase 4, not yet implemented)
   agent-memory-cli backup    ...        (v0.2, not yet implemented)
 
 This file implements the `secrets` group (v0.1 subset: check / set / rotate;
@@ -24,8 +25,10 @@ import importlib.util
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -34,6 +37,10 @@ ROTATION_LOG = ROOT / "logs" / "secret-rotation.ndjson"
 
 sys.path.insert(0, str(ROOT / "scripts"))
 import secret_backend as sb  # noqa: E402
+import memory_changes
+import memory_emergency
+import memory_tiers
+from memory_episodes import vault_lock
 
 
 def _now() -> str:
@@ -219,20 +226,8 @@ def _v02_placeholder(name: str) -> int:
 # ---------------------------------------------------------------------------
 
 PROPOSALS_DIR = ROOT / "inbox" / "proposals"
-REJECTED_DIR = ROOT / "inbox" / "rejected"
 MCP_PATH = ROOT / "bin" / "agent-memory-mcp"
 SESSIONS_DIR = ROOT / "reports" / "sessions"
-
-# Approved memory lands in a wiki subdir chosen by type (fallback: wiki/nodes).
-TYPE_TARGET_DIR = {
-    "decision": "wiki/decisions",
-    "knowledge_node": "wiki/nodes",
-    "procedural": "wiki/runbooks",
-    "preference": "wiki/preferences",
-    "profile": "wiki/profiles",
-    "pitfall": "wiki/pitfalls",
-    "project_rule": "wiki/project-rules",
-}
 
 _mcp_mod = None
 
@@ -272,15 +267,7 @@ def _age_days(meta: Dict[str, Any]) -> Optional[int]:
 
 
 def _resolve_approval_target(target: Optional[str], mem_type: str) -> Path:
-    target_rel = target or TYPE_TARGET_DIR.get(mem_type, "wiki/nodes")
-    target_path = (ROOT / target_rel).resolve()
-    try:
-        repo_rel = target_path.relative_to(ROOT)
-    except ValueError as exc:
-        raise ValueError("target must stay inside the repository") from exc
-    if not repo_rel.parts or repo_rel.parts[0] != "wiki":
-        raise ValueError("approved proposals must land under wiki/")
-    return target_path
+    return memory_tiers.resolve_approval_target(ROOT, target, mem_type)
 
 
 def _similar_active(conn, mcp, query_text: str, exclude_id: str, limit: int = 3) -> List[Dict[str, Any]]:
@@ -320,54 +307,48 @@ def proposals_list(args: argparse.Namespace) -> int:
 
     mcp = _mcp()
     show_similar = not getattr(args, "no_similar", False)
-    conn = None
-    if show_similar:
-        mcp.refresh_index()
-        conn = mcp.connect_db()
     rows: List[Dict[str, Any]] = []
     pools = {}
-    try:
-        for path in sorted(PROPOSALS_DIR.glob("*.md")):
-            meta, body = mcp.split_frontmatter(path.read_text(encoding="utf-8"))
-            if args.project and str(meta.get("project") or "") != args.project:
-                continue
-            if args.type and str(meta.get("type") or "") != args.type:
-                continue
-            row = {
-                "id": str(meta.get("id") or path.stem),
-                "type": meta.get("type"),
-                "title": meta.get("title"),
-                "project": meta.get("project"),
-                "status": meta.get("status"),
-                "proposed_by": meta.get("proposed_by"),
-                "created_at": meta.get("created_at"),
-                "age_days": _age_days(meta),
-            }
-            if show_similar:
-                agent = str(meta.get("proposed_by") or "codex")
-                project = str(meta.get("project") or "")
-                if (project, agent) not in pools:
-                    pools[project, agent] = list(active_pool(conn, mcp, project, agent))
-                pool = [item for item in pools[project, agent] if item["id"] != row["id"]]
-                candidates = rank_candidates(conn, mcp, pool,
-                                             [str(meta.get("title") or ""), body], source=meta)
-                row["review_scope"] = describe_scope(meta)
-                row["review_candidates"] = candidates
-                row["similar"] = [{key: candidate[key] for key in ("id", "path", "type")}
-                                  for candidate in candidates[:3]]
-            rows.append(row)
-    finally:
-        if conn is not None:
-            conn.close()
+    with vault_lock(ROOT):
+        mcp.refresh_index()
+        with closing(mcp.connect_db()) as conn:
+            governance_pool = list(memory_tiers.governance_pool(conn))
+            for path, meta, body in memory_tiers.pending_proposals(ROOT, mcp):
+                if args.project and str(meta.get("project") or "") != args.project:
+                    continue
+                if args.type and str(meta.get("type") or "") != args.type:
+                    continue
+                row = {
+                    "id": path.stem,
+                    "type": meta.get("type"),
+                    "title": meta.get("title"),
+                    "project": meta.get("project"),
+                    "status": meta.get("status"),
+                    "proposed_by": meta.get("proposed_by"),
+                    "created_at": meta.get("created_at"),
+                    "age_days": _age_days(meta),
+                    "tier": memory_tiers.proposal_tier(conn, mcp, meta, body, governance_pool),
+                }
+                if show_similar:
+                    agent = str(meta.get("proposed_by") or "codex")
+                    project = str(meta.get("project") or "")
+                    if (project, agent) not in pools:
+                        pools[project, agent] = list(active_pool(conn, mcp, project, agent))
+                    pool = [item for item in pools[project, agent] if item["id"] != row["id"]]
+                    candidates = rank_candidates(conn, mcp, pool,
+                                                 [str(meta.get("title") or ""), body], source=meta)
+                    row["review_scope"] = describe_scope(meta)
+                    row["review_candidates"] = candidates
+                    row["similar"] = [{key: candidate[key] for key in ("id", "path", "type")}
+                                      for candidate in candidates[:3]]
+                rows.append(row)
     _print({"count": len(rows), "proposals": rows})
     return 0
 
 
 def proposals_approve(args: argparse.Namespace) -> int:
-    from memory_episodes import vault_lock
-    from memory_changes import recover
     with vault_lock(ROOT):
-        recover(ROOT)
+        memory_changes.recover(ROOT)
         return _proposals_approve(args)
 
 
@@ -400,18 +381,15 @@ def _proposals_approve(args: argparse.Namespace) -> int:
         return 2
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    from memory_changes import approve
-    result = approve(ROOT, mcp, path, meta, body, target_dir, getattr(args, "by", None) or "user")
+    result = memory_changes.approve(ROOT, mcp, path, meta, body, target_dir, getattr(args, "by", None) or "user")
     result["similar"] = similar
     _print(result)
     return 0
 
 
 def proposals_reject(args: argparse.Namespace) -> int:
-    from memory_episodes import vault_lock
-    from memory_changes import recover
     with vault_lock(ROOT):
-        recover(ROOT)
+        memory_changes.recover(ROOT)
         return _proposals_reject(args)
 
 
@@ -425,23 +403,96 @@ def _proposals_reject(args: argparse.Namespace) -> int:
     if getattr(args, "exact", False) and meta.get("status") != "proposed":
         _print({"error": "not_pending", "id": args.id})
         return 1
-    today = dt.date.today().isoformat()
-    meta["status"] = "rejected"
-    meta["rejected_at"] = today
-    meta["updated_at"] = today
-    meta["reject_reason"] = args.reason
-    body = body.rstrip() + f"\n\n## Rejection\n- {today}: {args.reason}\n"
-    REJECTED_DIR.mkdir(parents=True, exist_ok=True)
-    target_path = REJECTED_DIR / path.name
-    target_path.write_text(mcp.markdown_with_frontmatter(meta, body), encoding="utf-8")
-    path.unlink()
-    mcp.refresh_index()
-    _print({
-        "rejected": str(meta.get("id")),
-        "to": str(target_path.relative_to(ROOT)),
-        "reason": args.reason,
-    })
+    try:
+        _print(memory_changes.reject(ROOT, mcp, path, meta, body, args.reason))
+    except (OSError, ValueError) as exc:
+        _print({"error": "reject_failed", "message": str(exc)})
+        return 1
     return 0
+
+
+def _review_output(args, result, message=None):
+    if args.json or message is None:
+        _print(result)
+    else:
+        print(message, file=sys.stderr if "error" in result else sys.stdout)
+    return int("error" in result)
+
+
+def emergency_command(args):
+    mcp = _mcp()
+    try:
+        state = (mcp.emergency_state() if args.action == "status"
+                 else memory_emergency.set_state(ROOT, mcp.yaml_like_load, args.mode, args.reason))
+    except (OSError, ValueError) as exc:
+        return _review_output(args, {"error": str(exc)}, str(exc))
+    message = (f"Emergency mode: {state['mode']} ({state['source']})"
+               f"\nReason: {state['reason'] or '—'}\nUpdated: {state['updated_at'] or '—'}")
+    return _review_output(args, state, message)
+
+
+def memory_recall(args):
+    try:
+        with vault_lock(ROOT):
+            memory_changes.recover(ROOT)
+            result = memory_changes.recall(ROOT, _mcp(), args.id, args.reason)
+    except (OSError, ValueError) as exc:
+        return _review_output(args, {"error": str(exc)}, str(exc))
+    return _review_output(args, result, f"Recalled {result['recalled']} at {result['path']}")
+
+
+def proposals_approve_batch(args):
+    if args.tier != "L1" or not args.confirmed:
+        error = "approve-batch requires --tier L1 and --confirmed"
+        return _review_output(args, {"error": error}, error)
+    mcp = _mcp()
+    approved = []
+    current = None
+    try:
+        with vault_lock(ROOT):
+            mcp.refresh_index()
+            with closing(mcp.connect_db()) as conn:
+                pool = list(memory_tiers.governance_pool(conn))
+                for path, meta, body in memory_tiers.pending_proposals(ROOT, mcp):
+                    if args.project and meta.get("project") != args.project:
+                        continue
+                    current = path.stem
+                    if memory_tiers.proposal_tier(conn, mcp, meta, body, pool) != "L1":
+                        continue
+                    target = _resolve_approval_target(None, "preference")
+                    result = memory_changes.approve(ROOT, mcp, path, meta, body, target, args.by)
+                    approved.append(result["approved"])
+                    # An approval can make a similar later item ineligible.
+                    pool = list(memory_tiers.governance_pool(conn))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return _review_output(args, {"error": str(exc), "proposal": current, "approved": approved},
+                              f"Batch stopped after {len(approved)} approval(s): {exc}")
+    return _review_output(args, {"count": len(approved), "approved": approved},
+                          f"Approved {len(approved)} L1 proposal(s).")
+
+
+def proposals_digest(args):
+    mcp = _mcp()
+    entries = []
+    with vault_lock(ROOT):
+        mcp.refresh_index()
+        with closing(mcp.connect_db()) as conn:
+            pool = list(memory_tiers.governance_pool(conn))
+            for _, meta, body in memory_tiers.pending_proposals(ROOT, mcp):
+                tier = memory_tiers.proposal_tier(conn, mcp, meta, body, pool)
+                if args.tier in ("all", tier):
+                    summary = mcp.compact_line(memory_tiers.proposal_text(meta, body), 240)
+                    entries.append((meta, tier, summary))
+                    if len(entries) == args.limit:
+                        break
+    return _review_output(args, memory_tiers.feishu_card(entries))
+
+
+def _positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive number")
+    return number
 
 
 # ---------------------------------------------------------------------------
@@ -521,6 +572,79 @@ def hygiene_stale(args: argparse.Namespace) -> int:
         print(f"        last validated: {validated}  ·  authority: {m['authority_level']}")
     print("\nThresholds are advisory and never auto-change status. For each item,")
     print("re-validate it (bump last_validated_at), supersede it, or deprecate it.")
+    return 0
+
+
+def hygiene_anchors(args: argparse.Namespace) -> int:
+    from memory_obsidian import active_notes, vault_notes
+
+    mcp = _mcp()
+    repo_root = mcp.resolve_anchor_repo(args.repo, git_root=False)
+    if repo_root is None:
+        return hygiene_error(args, "Anchor checks require an existing repository directory")
+    flagged = []
+    for note in active_notes(vault_notes(ROOT, mcp)):
+        issues = mcp.probe_anchors(mcp.anchor_metadata(note.meta), repo_root)
+        if issues:
+            flagged.append({"id": str(note.meta.get("id") or note.path.as_posix()),
+                            "path": note.path.as_posix(), "title": note.title, **issues})
+    if args.json:
+        _print({"flagged_count": len(flagged), "items": flagged})
+    else:
+        print(f"{len(flagged)} active memory item(s) with anchor issues.")
+        for item in flagged:
+            print(f"  {item['id']} ({item['path']})")
+            for key, label in (("anchor_missing", "Missing anchors"), ("invalid_anchors", "Invalid anchors")):
+                if key in item:
+                    print(f"    {label}: {json.dumps(item[key], ensure_ascii=False)}")
+    return 0
+
+
+def hygiene_error(args: argparse.Namespace, message: str) -> int:
+    if args.json:
+        _print({"ok": False, "error": message})
+    else:
+        print(message, file=sys.stderr)
+    return 1
+
+
+def hygiene_feedback(args: argparse.Namespace) -> int:
+    from memory_episodes import private_write, vault_lock
+
+    mcp = _mcp()
+    if args.note and any(finding["rule"] != "high_entropy"
+                         for finding in mcp.secret_scan_text(args.note)):
+        return hygiene_error(args, "Feedback note contains a likely secret")
+    with vault_lock(ROOT):
+        mcp.refresh_index()
+        with closing(mcp.connect_db()) as conn, conn:
+            if not conn.execute("SELECT 1 FROM memories WHERE id = ?", (args.id,)).fetchone():
+                return hygiene_error(args, f"Unknown memory ID: {args.id}")
+            event = {"memory_id": args.id, "signal": args.signal, "updated_at": mcp.now_iso()}
+            if args.note is not None:
+                event["note"] = args.note
+            path = mcp.feedback_log_path()
+            history = path.read_text(encoding="utf-8") if path.exists() else ""
+            if history and not history.endswith("\n"):
+                history += "\n"
+            # Replace atomically with the previous events and the new line.
+            private_write(path, history + json.dumps(event, ensure_ascii=False) + "\n")
+            mcp.replay_memory_feedback(conn)
+            helpful, misleading = conn.execute(
+                "SELECT helpful, misleading FROM memory_feedback WHERE memory_id = ?", (args.id,),
+            ).fetchone()
+
+    if (ROOT / "obsidian").is_dir():
+        try:
+            from memory_obsidian import sync_views
+            sync_views(ROOT, mcp)
+        except Exception as exc:  # Feedback is already durable if a derived view cannot be refreshed.
+            print(f"Feedback recorded; Obsidian refresh failed: {exc}", file=sys.stderr)
+    demoted = misleading >= mcp.MISLEADING_THRESHOLD
+    if args.json:
+        _print({"ok": True, "id": args.id, "helpful": helpful, "misleading": misleading, "demoted": demoted})
+    else:
+        print(f"Feedback recorded for {args.id} (helpful: {helpful}, misleading: {misleading}).")
     return 0
 
 
@@ -637,12 +761,48 @@ def build_parser() -> argparse.ArgumentParser:
     for review in (p_app, p_rej):
         review.add_argument("--exact", action="store_true", help="Require an exact pending proposal filename")
 
-    hygiene = groups.add_parser("hygiene", help="Vault hygiene: surface stale memories for review")
+    batch = psub.add_parser("approve-batch", allow_abbrev=False, help="Approve confirmed L1 proposals")
+    batch.add_argument("--tier", choices=("L1",), required=True)
+    batch.add_argument("--confirmed", action="store_true", help="Confirm this human-reviewed L1 batch")
+    batch.add_argument("--by", default="user")
+    batch.add_argument("--project")
+    batch.add_argument("--json", action="store_true")
+    digest = psub.add_parser("digest", help="Generate an offline review digest")
+    digest.add_argument("--tier", choices=(*memory_tiers.TIERS, "all"), default="L2")
+    digest.add_argument("--limit", type=_positive_int, default=10)
+    digest.add_argument("--format", choices=("feishu-card",), default="feishu-card")
+    digest.add_argument("--json", action="store_true")
+
+    emergency = groups.add_parser("emergency", help="Inspect or set the local MCP emergency mode")
+    emergency_sub = emergency.add_subparsers(dest="action", required=True)
+    emergency_status = emergency_sub.add_parser("status")
+    emergency_set = emergency_sub.add_parser("set")
+    emergency_set.add_argument("mode", choices=memory_emergency.MODES)
+    emergency_set.add_argument("--reason", required=True)
+    for command in (emergency_status, emergency_set):
+        command.add_argument("--json", action="store_true")
+
+    memory = groups.add_parser("memory", help="Manage canonical memory locally")
+    memory_sub = memory.add_subparsers(dest="action", required=True)
+    recall = memory_sub.add_parser("recall", help="Recall one active wiki memory")
+    recall.add_argument("id")
+    recall.add_argument("--reason", required=True)
+    recall.add_argument("--json", action="store_true")
+
+    hygiene = groups.add_parser("hygiene", help="Review stale memories, verify anchors, and record retrieval feedback")
     hsub = hygiene.add_subparsers(dest="action", required=True)
     p_stale = hsub.add_parser("stale", help="List active memories past their staleness threshold")
     p_stale.add_argument("--status", default="active",
                          help="status filter (default: active; 'all' = every status)")
     p_stale.add_argument("--json", action="store_true", help="emit raw JSON")
+    p_anchors = hsub.add_parser("anchors", help="Check active memory anchors against a repository")
+    p_anchors.add_argument("--repo", required=True)
+    p_anchors.add_argument("--json", action="store_true", help="emit raw JSON")
+    p_feedback = hsub.add_parser("feedback", help="Record a human retrieval feedback signal")
+    p_feedback.add_argument("id")
+    p_feedback.add_argument("--signal", choices=("helpful", "misleading"), required=True)
+    p_feedback.add_argument("--note")
+    p_feedback.add_argument("--json", action="store_true", help="emit raw JSON")
 
     session = groups.add_parser("session", help="Persist/recall session scope + open threads")
     esub = session.add_subparsers(dest="action", required=True)
@@ -668,23 +828,32 @@ def build_parser() -> argparse.ArgumentParser:
     memory_init.add_parser(groups)
     import memory_packs
     memory_packs.add_parser(groups)
+    import memory_workboard
+    memory_workboard.add_parser(groups)
     return parser
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.group == "emergency":
+        return emergency_command(args)
+    if args.group == "memory":
+        return memory_recall(args)
     if args.group in ("init", "doctor"):
         import memory_init
         return memory_init.dispatch(args, ROOT, _mcp)
     if args.group == "packs":
         import memory_packs
         return memory_packs.dispatch(args, ROOT, _mcp)
+    if args.group == "workboard":
+        import memory_workboard
+        return memory_workboard.dispatch(args, ROOT, _mcp)
     if args.group == "obsidian":
         import memory_obsidian
         if args.action == "sync":
-            _print(memory_obsidian.sync_views(ROOT, _mcp(), args.configure_vault, args.force_colors))
+            _print(memory_obsidian.sync_views(ROOT, _mcp(), args.configure_vault, args.force_colors, repo=args.repo))
         elif args.action == "data":
-            _print(memory_obsidian.data(ROOT, _mcp(), _resolve_approval_target))
+            _print(memory_obsidian.data(ROOT, _mcp(), _resolve_approval_target, repo=args.repo))
         else:
             _print(memory_obsidian.status(ROOT, _mcp()))
         return 0
@@ -721,9 +890,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             return proposals_approve(args)
         if args.action == "reject":
             return proposals_reject(args)
+        if args.action == "approve-batch":
+            return proposals_approve_batch(args)
+        if args.action == "digest":
+            return proposals_digest(args)
     if args.group == "hygiene":
         if args.action == "stale":
             return hygiene_stale(args)
+        if args.action == "anchors":
+            return hygiene_anchors(args)
+        if args.action == "feedback":
+            return hygiene_feedback(args)
     if args.group == "session":
         if args.action == "checkpoint":
             return session_checkpoint(args)

@@ -25,6 +25,7 @@ def _assert_remote(root,mcp,run_id):
 
 
 def next_job(root,mcp,project=None,agent='codex'):
+    mcp.require_agent_access(write=True)
     config=load_config(root,mcp)
     # A local scan chooses eligible inputs before the agent sees any contents.
     # Private or reference-only inputs never leave this process.
@@ -98,6 +99,7 @@ def _offer(root,run_id):
 
 
 def read_page(root,mcp,run_id,cursor=0,limit=3000,input_hash=None):
+    mcp.require_agent_access()
     directory,status,snapshot=_assert_remote(root,mcp,run_id)
     if input_hash is not None and input_hash != status['input_hash']:
         raise ValueError('input snapshot changed; restart reading at cursor zero')
@@ -131,6 +133,7 @@ def _search_phrases(queries):
 
 def refine(root, mcp, run_id, input_hash, queries):
     """Retrieve additional authorized candidates for one prepared run."""
+    mcp.require_agent_access(write=True)
     phrases = _search_phrases(queries)
     query_hash = digest(json.dumps(phrases, ensure_ascii=False))
     with vault_lock(root):
@@ -179,6 +182,7 @@ def refine(root, mcp, run_id, input_hash, queries):
 
 def submit(root,mcp,run_id,input_hash,response):
     with vault_lock(root):
+        mcp.require_agent_access(write=True)
         directory,status,snapshot=_assert_remote(root,mcp,run_id)
         if input_hash!=status['input_hash']:
             raise ValueError('response does not match the selected input snapshot')

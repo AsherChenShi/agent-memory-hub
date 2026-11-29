@@ -13,6 +13,7 @@ import time
 
 from memory_episodes import private_write, vault_lock
 from memory_review import active_pool, rank_candidates
+from memory_tiers import governance_pool, proposal_tier
 
 
 VIEWS = (
@@ -65,7 +66,7 @@ def vault_notes(root, mcp):
         relative = path.relative_to(root)
         meta, body = mcp.split_frontmatter(path.read_text(encoding="utf-8"))
         if meta:
-            notes.append(Note(relative, meta, body[:1600] if relative.parts[0] == "inbox" else ""))
+            notes.append(Note(relative, meta, body if relative.parts[0] == "inbox" else ""))
     return notes
 
 
@@ -100,11 +101,12 @@ def roster_roles(root, mcp):
 
 def agents_data(root, mcp):
     roles = roster_roles(root, mcp)
-    return [
-        {"id": agent, **{field: policy.get(field) for field in AGENT_FIELDS},
-         "role": policy.get("role") or roles.get(agent)}
-        for agent, policy in sorted(mcp.load_policy().get("agents", {}).items())
-    ]
+    agents = []
+    for agent in sorted(mcp.load_policy().get("agents", {})):
+        policy = mcp.agent_policy(agent, allow_fallback=False)
+        agents.append({"id": agent, **{field: policy.get(field) for field in AGENT_FIELDS},
+                       "role": policy.get("role") or roles.get(agent)})
+    return agents
 
 
 def exposure_matrix(root, mcp, active):
@@ -140,7 +142,28 @@ def stale_warning(mcp, meta):
     )
 
 
-def dashboard(root, mcp, conn, active, proposals, captures):
+def active_hygiene(conn, mcp, notes, repo_root):
+    counts = {row["memory_id"]: (row["helpful"], row["misleading"])
+              for row in conn.execute("SELECT memory_id, helpful, misleading FROM memory_feedback")}
+    result = {}
+    for note in notes:
+        path = note.path.as_posix()
+        memory_id = str(note.meta.get("id") or path)
+        anchors = mcp.probe_anchors(mcp.anchor_metadata(note.meta), repo_root)
+        feedback = mcp.feedback_metadata(*counts.get(memory_id, (0, 0)))
+        stale = stale_warning(mcp, note.meta)
+        result[path] = {
+            "anchor_missing": anchors.get("anchor_missing", []),
+            "invalid_anchors": anchors.get("invalid_anchors", []),
+            **feedback,
+            "feedback_warning": feedback.get("feedback_warning"),
+            "stale_warning": stale,
+            "flagged": bool(anchors or feedback.get("feedback_warning") or stale),
+        }
+    return result
+
+
+def dashboard(root, mcp, conn, active, proposals, captures, repo_root):
     lines = [
         "# Agent Memory Hub", "", BANNER, "",
         "- [[obsidian/Active-Memories.base|Active Canonical Memories Table]]",
@@ -149,8 +172,15 @@ def dashboard(root, mcp, conn, active, proposals, captures):
         *exposure_matrix(root, mcp, active),
         "", "## Pending Review Inbox (Zone B)",
     ]
+    emergency = mcp.emergency_state()
+    if emergency["mode"] != "normal":
+        lines[2:2] = [
+            f"> [!{'danger' if emergency['mode'] == 'shutdown' else 'warning'}] Emergency mode: {emergency['mode']}",
+            f"> {plain(emergency['reason'])}", "",
+        ]
     active_paths = {note.path.as_posix() for note in active}
     pools = {}
+    tier_pool = list(governance_pool(conn))
     for title, queue in (("Proposals", proposals), ("Captured review nodes", captures)):
         lines.extend(["", f"### {title}", ""])
         if not queue:
@@ -161,22 +191,39 @@ def dashboard(root, mcp, conn, active, proposals, captures):
             similar = ", ".join(mcp.obsidian_wikilink(item["path"], item["id"]) for item in candidates)
             link = mcp.obsidian_wikilink(note.path.as_posix(), note.title)
             details = " · ".join(f"{name} {plain(meta.get(name))}" for name in ("type", "project", "sensitivity"))
-            lines.extend([f"- {link} — {details}", f"  - Similar active memories: {similar or 'None found'}"])
-            if note.path.parent.name == "proposals" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", note.path.stem):
+            proposal = note.path.parent.name == "proposals"
+            tier = f"[{proposal_tier(conn, mcp, meta, note.review_text, tier_pool)}] " if proposal else ""
+            lines.extend([f"- {tier}{link} — {details}", f"  - Similar active memories: {similar or 'None found'}"])
+            if proposal and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", note.path.stem):
                 ident = note.path.stem
                 lines.append(f"  - Approve: `bin/agent-memory-cli proposals approve {ident}`")
                 lines.append(f'  - Reject: `bin/agent-memory-cli proposals reject {ident} --reason "..."`')
     lines.extend(["", "## Stale Memory Hygiene Alerts", ""])
+    hygiene = active_hygiene(conn, mcp, active, repo_root)
     stale = []
     for note in active:
-        meta = note.meta
-        warning = stale_warning(mcp, meta)
+        warning = hygiene[note.path.as_posix()]["stale_warning"]
         if warning:
             stale.append((warning["days_since"], warning["threshold_days"], note))
     for days, threshold, note in sorted(stale, key=lambda entry: (-entry[0], entry[2].path)):
         lines.append(f"- {mcp.obsidian_wikilink(note.path.as_posix(), note.id)} — {days} days (threshold {threshold})")
     if not stale:
         lines.append("No active memories exceed their staleness threshold.")
+    lines.extend(["", "## Anchor and Feedback Hygiene Alerts", ""])
+    alerts = []
+    for note in active:
+        issues = hygiene[note.path.as_posix()]
+        details = []
+        if issues["anchor_missing"]:
+            details.append("Missing anchors: " + ", ".join(map(plain, issues["anchor_missing"])))
+        if issues["invalid_anchors"]:
+            details.append("Invalid anchors: " + ", ".join(map(plain, issues["invalid_anchors"])))
+        if issues["feedback_warning"]:
+            feedback = issues["feedback"]
+            details.append(f"Demoted by feedback ({feedback['helpful']} helpful, {feedback['misleading']} misleading)")
+        if details:
+            alerts.append(f"- {mcp.obsidian_wikilink(note.path.as_posix(), note.id)} — " + " · ".join(details))
+    lines.extend(alerts or ["No active memories have anchor or feedback alerts."])
     return "\n".join(lines) + "\n"
 
 
@@ -404,17 +451,18 @@ def review_data(conn, mcp, note, rows_by_path, active_paths, pools):
     }
 
 
-def data(root, mcp, resolve_approval_target):
+def data(root, mcp, resolve_approval_target, *, repo=None):
     """Local human snapshot. The per-agent list describes policy decisions."""
     root = Path(root).resolve()
     with vault_lock(root):
         mcp.refresh_index()
         notes = vault_notes(root, mcp)
         with closing(mcp.connect_db()) as conn:
-            return data_snapshot(root, mcp, conn, notes, resolve_approval_target)
+            repo_root = mcp.resolve_anchor_repo(repo, git_root=False) if repo is not None else root
+            return data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root)
 
 
-def data_snapshot(root, mcp, conn, notes, resolve_approval_target):
+def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root):
     rows_by_path = {row["path"]: row for row in conn.execute(
         """SELECT id, path, title, type, project, sensitivity, status, scope, agent_visibility,
                   authority_level, updated_at, last_validated_at, summary FROM memories"""
@@ -423,13 +471,12 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target):
     active_paths = set(active_by_path)
     active_rows = [rows_by_path[path] for path in sorted(active_paths & rows_by_path.keys())
                    if rows_by_path[path]["status"] == "active"]
+    hygiene = active_hygiene(conn, mcp, (active_by_path[row["path"]] for row in active_rows), repo_root)
     active = [
         {**{field: row[field] for field in NOTE_FIELDS},
          **{field: row[field] for field in ("authority_level", "updated_at", "last_validated_at", "summary")},
          "pack_id": active_by_path[row["path"]].meta.get("pack_id"),
-         "stale_warning": mcp.compute_stale_warning(
-             row["type"], row["authority_level"], row["last_validated_at"], row["updated_at"],
-         )}
+         **hygiene[row["path"]]}
         for row in active_rows
     ]
     levels = Counter(item["sensitivity"] for item in active)
@@ -445,6 +492,7 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target):
         }
 
     pools = {}
+    tier_pool = list(governance_pool(conn))
     proposals = []
     for note in pending_notes(notes, "proposals"):
         entry = review_data(conn, mcp, note, rows_by_path, active_paths, pools)
@@ -456,6 +504,7 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target):
             target = None
         proposals.append({
             **entry, "proposal_key": note.path.stem, "approval_target": target,
+            "tier": proposal_tier(conn, mcp, meta, note.review_text, tier_pool),
             "authority_level": meta.get("authority_level") or meta.get("authority") or "trusted_source",
             "proposed_by": meta.get("proposed_by"), "created_at": meta.get("created_at"),
         })
@@ -474,10 +523,12 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target):
 
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "emergency": mcp.emergency_state(),
         "vault_status": status(root, mcp, notes),
         "counts": {
             "active": len(active), "proposals": len(proposals), "captures": len(captures),
             "stale": sum(bool(item["stale_warning"]) for item in active),
+            "flagged": sum(item["flagged"] for item in active),
             "by_sensitivity": {level: levels[level] for level in dict.fromkeys([*mcp.SENSITIVITY_ORDER, *levels])},
         },
         "agents": agents, "exposure_by_agent": exposure,
@@ -485,7 +536,7 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target):
     }
 
 
-def sync_views(root, mcp, configure_vault=False, force_colors=False):
+def sync_views(root, mcp, configure_vault=False, force_colors=False, *, repo=None):
     root = Path(root).resolve()
     with vault_lock(root):
         directory = private_directory(root / "obsidian")
@@ -495,8 +546,10 @@ def sync_views(root, mcp, configure_vault=False, force_colors=False):
         notes = vault_notes(root, mcp)
         active = active_notes(notes)
         with closing(mcp.connect_db()) as conn:
+            repo_root = mcp.resolve_anchor_repo(repo, git_root=False) if repo is not None else root
             dashboard_content = dashboard(
                 root, mcp, conn, active, pending_notes(notes, "proposals"), pending_notes(notes, "needs-review"),
+                repo_root,
             )
         views = {
             "Dashboard.md": dashboard_content,
@@ -526,4 +579,6 @@ def add_parser(groups):
     sync.add_argument("--configure-vault", action="store_true", help="Install the desktop plugin and add graph colors and Hub bookmarks")
     sync.add_argument("--force-colors", action="store_true", help="Replace graph colors when configuring the vault")
     sub.add_parser("status", help="Report view, vault configuration, and inbox status as JSON")
-    sub.add_parser("data", help="Emit the local desktop governance console data as JSON")
+    data_parser = sub.add_parser("data", help="Emit the local desktop governance console data as JSON")
+    for parser in (sync, data_parser):
+        parser.add_argument("--repo", help="Repository directory for anchor checks (defaults to the vault)")

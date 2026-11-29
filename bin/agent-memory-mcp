@@ -24,14 +24,17 @@ import shlex
 import shutil
 import socket
 import sqlite3
+import stat
 import secrets
 import subprocess
 import sys
 import time
 import urllib.parse
 import urllib.request
+from collections import deque
+from contextlib import closing
 from html.parser import HTMLParser
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
@@ -45,6 +48,8 @@ SOURCE_INDEX_PATH = ROOT / "indexes" / "source-index.json"
 sys.path.insert(0, str(ROOT / "scripts"))
 from memory_captures import capture_lock, redact_url_secrets, redact_urls_in_text, write_record
 from memory_capture_summary import summarize_capture, text_capture_heading
+import memory_emergency
+import memory_workboard
 
 try:
     from secret_scan import scan_text as secret_scan_text  # type: ignore
@@ -91,6 +96,9 @@ EXCLUDED_DIRS = OBSIDIAN_DIRS | {
 NESTED_EXCLUDED_DIRS = EXCLUDED_DIRS - {"packs"}
 
 INDEX_EXTENSIONS = {".md", ".yaml", ".yml"}
+ANCHOR_INDEX_VERSION = 1
+MISLEADING_THRESHOLD = 2
+FEEDBACK_SIGNALS = ("helpful", "misleading")
 
 
 def parse_scalar(value: str) -> Any:
@@ -183,7 +191,7 @@ def yaml_like_load(text: str, *, strict: bool = False) -> Any:
         return parse_scalar(value)
 
     def list_item(line: str) -> bool:
-        return line.startswith("- ") or (strict and line == "-")
+        return line.startswith("- ") or line == "-"
 
     def parse_block(index: int, indent: int) -> Tuple[Any, int]:
         if index >= len(raw_lines):
@@ -228,7 +236,10 @@ def yaml_like_load(text: str, *, strict: bool = False) -> Any:
                 index += 1
             else:
                 next_index = index + 1
-                if next_index < len(raw_lines) and raw_lines[next_index][0] > line_indent:
+                if next_index < len(raw_lines) and (
+                    raw_lines[next_index][0] > line_indent
+                    or (raw_lines[next_index][0] == line_indent and list_item(raw_lines[next_index][1]))
+                ):
                     child, index = parse_block(next_index, raw_lines[next_index][0])
                     container[key] = child
                 else:
@@ -325,7 +336,8 @@ def iter_indexable_files() -> Iterable[Path]:
                 or NESTED_EXCLUDED_DIRS.intersection(relative.parts[1:])
                 or is_local_ui_artifact(relative)):
             continue
-        if path.is_symlink() and (is_local_ui_path(path) or is_pack_source_path(path)):
+        if path.is_symlink() and (is_local_ui_path(path) or is_pack_source_path(path)
+                                  or memory_workboard.is_workboard_path(ROOT, path)):
             continue
         yield path
 
@@ -881,6 +893,7 @@ def update_locked_source_index(source_id, source_path, node_ids, node_paths, met
 
 
 def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: Optional[str] = None) -> Dict[str, Any]:
+    require_agent_access(write=True)
     agent = str(args.get("agent") or "codex")
     if agent_policy(agent).get("write_mode") == "none":
         raise PermissionError(
@@ -985,6 +998,7 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
     content_hash = text_hash(content)
     source_id = capture_source_id or f"src_{now_stamp()}_{short_hash(content, 8)}"
     node_id = f"node_{source_id}_01"
+    require_agent_access(write=True)
     source_dir.mkdir(parents=True, exist_ok=True)
     node_dir = ROOT / "inbox" / "needs-review"
     node_dir.mkdir(parents=True, exist_ok=True)
@@ -1091,6 +1105,149 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
     }
 
 
+def validate_anchor(value: Any) -> Path:
+    if (not isinstance(value, str) or not value.strip() or "\\" in value
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+        raise ValueError("anchor must be a nonempty relative path")
+    path = Path(value)
+    if path.is_absolute() or PureWindowsPath(value).drive or ".." in path.parts or not path.parts:
+        raise ValueError("anchor must be relative and contain no parent traversal")
+    return path
+
+
+def anchor_metadata(metadata: Dict[str, Any]) -> Dict[str, Any]:
+    if "anchors" not in metadata:
+        return {}
+    values = metadata["anchors"]
+    if not isinstance(values, list):
+        return {"invalid_anchors": ["anchors must be a list"]}
+    anchors, invalid = [], []
+    for value in values:
+        try:
+            validate_anchor(value)
+        except ValueError:
+            invalid.append(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
+        else:
+            anchors.append(value)
+    result = {"anchors": list(dict.fromkeys(anchors))}
+    if invalid:
+        result["invalid_anchors"] = list(dict.fromkeys(invalid))
+    return result
+
+
+def resolve_anchor_repo(cwd: str = "", project: str = "", *, git_root: bool = True) -> Optional[Path]:
+    if not cwd and project != ROOT.name:
+        return None
+    try:
+        directory = Path(cwd).expanduser().resolve(strict=True) if cwd else ROOT.resolve(strict=True)
+        if directory.is_dir():
+            if not git_root:
+                return directory
+            return next((parent for parent in (directory, *directory.parents)
+                         if (parent / ".git").exists()), directory)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def anchor_exists(repo_root: Path, value: str) -> bool:
+    parts = deque(validate_anchor(value).parts)
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directories = [os.open(repo_root, directory_flags)]
+    links = 0
+    try:
+        # Inspect each component from an open directory without following links.
+        # A directory replaced by a symlink between stat and open is rejected.
+        while parts:
+            part = parts.popleft()
+            if part == "..":  # Can only come from a symlink target.
+                if len(directories) == 1:
+                    raise ValueError("anchor symlink escapes the repository")
+                os.close(directories.pop())
+                continue
+            parent = directories[-1]
+            mode = os.stat(part, dir_fd=parent, follow_symlinks=False).st_mode
+            if stat.S_ISLNK(mode):
+                links += 1
+                if links > 40:
+                    raise ValueError("anchor has a symlink loop or too many symlinks")
+                redirect = Path(os.readlink(part, dir_fd=parent))
+                if redirect.is_absolute():
+                    redirect = redirect.relative_to(repo_root)
+                    while len(directories) > 1:
+                        os.close(directories.pop())
+                parts.extendleft(reversed(redirect.parts))
+            elif parts:
+                directories.append(os.open(part, directory_flags, dir_fd=parent))
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    finally:
+        for directory in reversed(directories):
+            os.close(directory)
+
+
+def probe_anchors(evidence: Dict[str, Any], repo_root: Optional[Path]) -> Dict[str, List[str]]:
+    missing = []
+    invalid = list(evidence.get("invalid_anchors", []))
+    if repo_root is not None:
+        for value in evidence.get("anchors", []):
+            try:
+                if not anchor_exists(repo_root, value):
+                    missing.append(value)
+            except (OSError, ValueError):
+                invalid.append(value)
+    return {key: values for key, values in (
+        ("anchor_missing", missing), ("invalid_anchors", invalid),
+    ) if values}
+
+
+def feedback_log_path() -> Path:
+    from memory_episodes import safe_path
+    path = ROOT / "logs/memory-feedback.ndjson"
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError("feedback log and its directory must not be symbolic links")
+    return safe_path(ROOT, "logs/memory-feedback.ndjson")
+
+
+def replay_memory_feedback(conn: sqlite3.Connection) -> None:
+    """Reconcile the derived counters under the vault lock."""
+    counts = {}
+    path = feedback_log_path()
+    if path.is_file():
+        with path.open("rb") as log:
+            for line in log:
+                try:
+                    event = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue  # A damaged line does not erase other feedback.
+                if not isinstance(event, dict):
+                    continue
+                memory_id, signal, updated_at = (event.get(key) for key in ("memory_id", "signal", "updated_at"))
+                if (not isinstance(memory_id, str) or not memory_id or signal not in FEEDBACK_SIGNALS
+                        or not isinstance(updated_at, str)):
+                    continue
+                helpful, misleading, _ = counts.get(memory_id, (0, 0, None))
+                counts[memory_id] = (helpful + (signal == "helpful"), misleading + (signal == "misleading"), updated_at)
+    stored = {row[0]: tuple(row[1:]) for row in conn.execute(
+        "SELECT memory_id, helpful, misleading, updated_at FROM memory_feedback"
+    )}
+    if counts != stored:
+        conn.execute("DELETE FROM memory_feedback")
+        conn.executemany(
+            "INSERT INTO memory_feedback (memory_id, helpful, misleading, updated_at) VALUES (?, ?, ?, ?)",
+            ((memory_id, *values) for memory_id, values in counts.items()),
+        )
+
+
+def feedback_metadata(helpful: Optional[int], misleading: Optional[int]) -> Dict[str, Any]:
+    counts = {"helpful": helpful or 0, "misleading": misleading or 0}
+    result = {"feedback": counts}
+    if counts["misleading"] >= MISLEADING_THRESHOLD:
+        result["feedback_warning"] = {**counts, "message": "多次被标记为误导，请核实后再采信"}
+    return result
+
+
 def connect_db() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
@@ -1136,6 +1293,13 @@ def init_db(conn: sqlite3.Connection) -> None:
           memory_id UNINDEXED,
           path UNINDEXED
         );
+
+        CREATE TABLE IF NOT EXISTS memory_feedback (
+          memory_id TEXT PRIMARY KEY,
+          helpful INTEGER NOT NULL DEFAULT 0,
+          misleading INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT
+        );
         """
     )
     # Idempotent migration: add last_validated_at for staleness detection.
@@ -1159,14 +1323,27 @@ def remove_memory_for_path(conn: sqlite3.Connection, relative_path: str) -> None
     conn.execute("DELETE FROM files WHERE path = ?", (relative_path,))
 
 
-def index_file(conn: sqlite3.Connection, path: Path) -> bool:
+def index_file(conn: sqlite3.Connection, path: Path, *, backfill_anchors: bool = False) -> bool:
     relative_path = rel_path(path)
+    if memory_workboard.is_workboard_path(ROOT, path):
+        remove_memory_for_path(conn, relative_path)
+        return False
     stat = path.stat()
     current_hash = file_hash(path)
     existing = conn.execute(
         "SELECT file_hash, mtime FROM files WHERE path = ?", (relative_path,)
     ).fetchone()
     if existing and existing["file_hash"] == current_hash and existing["mtime"] == stat.st_mtime:
+        if backfill_anchors and path.suffix.lower() == ".md":
+            metadata, _ = split_frontmatter(path.read_text(encoding="utf-8"))
+            anchors = anchor_metadata(metadata)
+            if anchors:
+                row = conn.execute("SELECT evidence_meta FROM memories WHERE path = ?", (relative_path,)).fetchone()
+                if row:
+                    evidence = json.loads(row["evidence_meta"] or "{}")
+                    evidence.update(anchors)
+                    conn.execute("UPDATE memories SET evidence_meta = ? WHERE path = ?",
+                                 (json.dumps(evidence, ensure_ascii=False), relative_path))
         return False
 
     text = path.read_text(encoding="utf-8")
@@ -1193,6 +1370,10 @@ def index_file(conn: sqlite3.Connection, path: Path) -> bool:
     agent_visibility = metadata.get("agent_visibility") or {}
     updated_at = "" if metadata.get("updated_at") is None else str(metadata.get("updated_at"))
     last_validated_at = "" if metadata.get("last_validated_at") is None else str(metadata.get("last_validated_at"))
+    evidence = {key: metadata[key] for key in (
+        "verification_kind", "evidence_refs", "applicability", "created_at", "observed_at", "review_scope",
+    ) if key in metadata}
+    evidence.update(anchor_metadata(metadata))
 
     # S1+S12 lint: scan EVERY memory body for high-confidence secret values,
     # regardless of its sensitivity label. Known-prefix (sk-/ghp_/...) and
@@ -1257,9 +1438,7 @@ def index_file(conn: sqlite3.Connection, path: Path) -> bool:
             stored_body,
             updated_at,
             last_validated_at,
-            json.dumps({k: metadata[k] for k in (
-                "verification_kind", "evidence_refs", "applicability", "created_at", "observed_at", "review_scope"
-            ) if k in metadata}, ensure_ascii=False),
+            json.dumps(evidence, ensure_ascii=False),
         ),
     )
     conn.execute(
@@ -1295,13 +1474,15 @@ def refresh_index() -> Dict[str, Any]:
 def _refresh_index() -> Dict[str, Any]:
     conn = connect_db()
     init_db(conn)
+    replay_memory_feedback(conn)
+    backfill_anchors = conn.execute("PRAGMA user_version").fetchone()[0] < ANCHOR_INDEX_VERSION
     seen = set()
     indexed = 0
     skipped = 0
     for path in iter_indexable_files():
         relative_path = rel_path(path)
         seen.add(relative_path)
-        if index_file(conn, path):
+        if index_file(conn, path, backfill_anchors=backfill_anchors):
             indexed += 1
         else:
             skipped += 1
@@ -1321,6 +1502,8 @@ def _refresh_index() -> Dict[str, Any]:
         remove_memory_for_path(conn, missing)
         removed += 1
 
+    if backfill_anchors:
+        conn.execute(f"PRAGMA user_version = {ANCHOR_INDEX_VERSION}")
     conn.commit()
     total = conn.execute("SELECT COUNT(*) AS count FROM memories").fetchone()["count"]
     conn.close()
@@ -1368,7 +1551,8 @@ def lint_policies() -> List[str]:
         checked.append(name)
 
     # Optional policies: parse if present, but don't require them.
-    for name in ("staleness-thresholds.yaml", "context-pack-templates.yaml"):
+    for name in ("staleness-thresholds.yaml", "context-pack-templates.yaml",
+                 "emergency-switch.yaml", "governance-tiers.yaml"):
         path = policies_dir / name
         if path.exists():
             try:
@@ -1528,10 +1712,28 @@ def canonical_agent_id(agent: str) -> str:
     return AGENT_ALIASES.get(raw) or raw.replace("-", "_")
 
 
-def agent_policy(agent: str) -> Dict[str, Any]:
+def emergency_state() -> Dict[str, Any]:
+    return memory_emergency.read_state(ROOT, yaml_like_load)
+
+
+def require_agent_access(*, write: bool = False) -> None:
+    memory_emergency.require_access(emergency_state()["mode"], write=write)
+
+
+def configured_agent_policy(agent: str, *, allow_fallback: bool = True) -> Dict[str, Any]:
     policy = load_policy().get("agents", {})
     canonical = canonical_agent_id(agent)
-    return policy.get(agent) or policy.get(canonical) or policy.get("codex") or {}
+    fallback = policy.get("codex") if allow_fallback else None
+    return policy.get(agent) or policy.get(canonical) or fallback or {}
+
+
+def agent_policy(agent: str, *, allow_fallback: bool = True) -> Dict[str, Any]:
+    policy = configured_agent_policy(agent, allow_fallback=allow_fallback)
+    if not policy and not allow_fallback:
+        return {}
+    if emergency_state()["mode"] != "normal":
+        return dict(policy, max_sensitivity="public", sensitive_access="deny", write_mode="none")
+    return policy
 
 
 def sensitivity_rank(value: str) -> int:
@@ -1558,8 +1760,13 @@ def authorize(row: sqlite3.Row, agent: str, action: str = "read") -> str:
 
 
 def _authorize_inner(row: sqlite3.Row, agent: str, action: str = "read") -> str:
+    mode = emergency_state()["mode"]
+    if mode == "shutdown" or (mode == "restricted" and action != "read"):
+        return "deny"
     policy = agent_policy(agent)
     sensitivity = row["sensitivity"] or "confidential"
+    if mode == "restricted" and sensitivity != "public":
+        return "deny"
     status = row["status"] or "active"
     visibility = decode_visibility(row["agent_visibility"])
 
@@ -1587,7 +1794,8 @@ def _authorize_inner(row: sqlite3.Row, agent: str, action: str = "read") -> str:
     return "allow"
 
 
-def row_to_item(row: sqlite3.Row, agent: str, include_body: bool = False) -> Optional[Dict[str, Any]]:
+def row_to_item(row: sqlite3.Row, agent: str, include_body: bool = False,
+                repo_root: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     decision = authorize(row, agent)
     if decision == "deny":
         return None
@@ -1611,6 +1819,14 @@ def row_to_item(row: sqlite3.Row, agent: str, include_body: bool = False) -> Opt
         item.update({k: evidence[k] for k in ("evidence_refs", "applicability", "review_scope") if k in evidence})
         item["verification_kind"] = evidence.get("verification_kind", "legacy_unchecked")
         item["last_validated_at"] = row["last_validated_at"] or None
+        if "misleading" in row.keys():
+            item.update(feedback_metadata(row["helpful"], row["misleading"]))
+        if repo_root is not None:
+            anchors = probe_anchors(evidence, repo_root)
+            if anchors.get("anchor_missing"):
+                item["anchor_missing"] = anchors["anchor_missing"]
+            if anchors.get("invalid_anchors"):
+                item["anchor_invalid"] = True
     # Attach a staleness signal if the memory is past its threshold. This does
     # not change status; it just flags the item so agents can re-validate.
     try:
@@ -1648,10 +1864,12 @@ def apply_filters(row: sqlite3.Row, filters: Dict[str, Any]) -> bool:
 
 
 def search_memories(args: Dict[str, Any]) -> Dict[str, Any]:
+    require_agent_access()
     refresh_index()
     agent = str(args.get("agent") or "codex")
     query = str(args.get("query") or "").strip()
-    limit = int(args.get("limit") or args.get("max_results") or 10)
+    limit = max(1, min(int(args.get("limit") or args.get("max_results") or 10), 100))
+    repo_root = resolve_anchor_repo(args.get("cwd") or "", args.get("_context_project") or args.get("project") or "")
     filters = {
         "scope": args.get("scope"),
         "type": args.get("type"),
@@ -1660,8 +1878,6 @@ def search_memories(args: Dict[str, Any]) -> Dict[str, Any]:
         "status": args.get("status"),
     }
 
-    conn = connect_db()
-    init_db(conn)
     where, params = [], []
     for key, value in filters.items():
         if value:
@@ -1682,24 +1898,27 @@ def search_memories(args: Dict[str, Any]) -> Dict[str, Any]:
         order = "bm25(memory_fts), m.path"
     else:
         source, order = "memories m", "m.updated_at DESC, m.path"
-    sql = f"SELECT m.* FROM {source}"
+    sql = (f"SELECT m.*, fb.helpful, fb.misleading FROM {source} "
+           "LEFT JOIN memory_feedback fb ON fb.memory_id = m.id")
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY " + order
-    items, denied = [], 0
-    try:
-        # Filter before ranking/limiting; stream past denied rows so they cannot
-        # crowd permitted project matches out of a fixed candidate window.
+    items, flagged, denied = [], [], 0
+    with closing(connect_db()) as conn:
+        # Preserve base ranking within each group and apply the limit after demotion.
         for row in conn.execute(sql, params):
-            item = row_to_item(row, agent, include_body=False)
+            item = row_to_item(row, agent, repo_root=repo_root)
             if item is None:
                 denied += 1
                 continue
+            if item.get("anchor_missing") or item.get("anchor_invalid") or (row["misleading"] or 0) >= MISLEADING_THRESHOLD:
+                if len(flagged) < limit:
+                    flagged.append(item)
+                continue
             items.append(item)
-            if len(items) >= max(1, min(limit, 100)):
+            if len(items) >= limit:
                 break
-    finally:
-        conn.close()
+    items.extend(flagged[:limit - len(items)])
     return {
         "query": query,
         "agent": agent,
@@ -1711,6 +1930,7 @@ def search_memories(args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
+    require_agent_access()
     agent = str(args.get("agent") or "codex")
     identifier = str(args.get("id_or_path") or args.get("id") or args.get("path") or "")
     if not identifier:
@@ -1718,16 +1938,21 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
     denied = {"id_or_path": identifier, "agent": agent, "access": "deny"}
     if is_local_ui_path(Path(identifier)) or is_pack_source_path(Path(identifier)):
         return denied
+    if memory_workboard.is_workboard_path(ROOT, Path(identifier)):
+        return denied
 
     refresh_index()
-    conn = connect_db()
-    row = conn.execute(
-        "SELECT * FROM memories WHERE id = ? OR path = ?", (identifier, identifier)
-    ).fetchone()
-    conn.close()
+    with closing(connect_db()) as conn:
+        row = conn.execute(
+            "SELECT m.*, fb.helpful, fb.misleading FROM memories m "
+            "LEFT JOIN memory_feedback fb ON fb.memory_id = m.id WHERE m.id = ? OR m.path = ?",
+            (identifier, identifier),
+        ).fetchone()
     if not row:
         raise KeyError(f"memory not found: {identifier}")
     if is_local_ui_path(Path(row["path"])) or is_pack_source_path(Path(row["path"])):
+        return denied
+    if memory_workboard.is_workboard_path(ROOT, Path(row["path"])):
         return denied
 
     item = row_to_item(row, agent, include_body=True)
@@ -1765,7 +1990,28 @@ def truncate(text: str, char_budget: int) -> str:
     return text[: max(0, char_budget - 40)].rstrip() + "\n\n[truncated]"
 
 
+def task_post(args: Dict[str, Any]) -> Dict[str, Any]:
+    require_agent_access(write=True)
+    return memory_workboard.post(
+        ROOT, _workboard_policy_api(),
+        args["agent"], args["task_id"], args["note"], args.get("sensitivity"),
+        args.get("ttl_hours", memory_workboard.DEFAULT_TTL_HOURS), args.get("project"),
+    )
+
+
+def task_read(args: Dict[str, Any]) -> Dict[str, Any]:
+    require_agent_access()
+    return memory_workboard.read(ROOT, _workboard_policy_api(), args["agent"], args["task_id"])
+
+
+def _workboard_policy_api():
+    from types import SimpleNamespace
+    return SimpleNamespace(agent_policy=agent_policy, sensitivity_rank=sensitivity_rank,
+                           authorize=authorize, SENSITIVITY_ORDER=SENSITIVITY_ORDER)
+
+
 def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
+    require_agent_access()
     refresh_index()
     agent = str(args.get("agent") or "codex")
     task = str(args.get("task") or "")
@@ -1796,7 +2042,7 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         nonlocal denied_total, redacted_total
         # Recall only canonical (active) memory; proposed candidates in
         # inbox/proposals stay out of the high-trust context pack until approved.
-        payload = {"agent": agent, "query": query, "limit": limit, "status": "active"}
+        payload = {"agent": agent, "query": query, "limit": limit, "status": "active", "cwd": cwd}
         payload.update({k: v for k, v in filters.items() if v})
         payload.pop("project", None)  # scoped union includes global rules as well as this project
         payload["_context_project"] = project or ""
@@ -1884,6 +2130,13 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
                     block.append(f"  applicability: {item['applicability']}")
                 if item.get("stale_warning"):
                     block.append(f"  [stale: {item['stale_warning']['days_since']} days; re-check before relying]")
+                if item.get("anchor_missing"):
+                    missing = ", ".join(item["anchor_missing"])
+                    block.append(f"  [ANCHOR_MISSING: {missing} 请核实后再采信]")
+                if item.get("anchor_invalid"):
+                    block.append("  [ANCHOR_INVALID: 请核实后再采信]")
+                if warning := item.get("feedback_warning"):
+                    block.append(f"  [FEEDBACK_WARNING: {warning['message']}（{warning['misleading']} 次）]")
             if item.get("summary"):
                 block.append("  " + item["summary"].replace("\n", "\n  "))
             candidate = "\n".join(lines + block + [""])
@@ -1891,6 +2144,21 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
                 lines.extend(block + [""])
                 seen.add(item["id"])
                 included_ids.append(item["id"])
+    task_id = args.get("task_id")
+    if task_id is not None and task_id != "":
+        board = task_read({"agent": agent, "task_id": task_id})
+        denied_total += board["denied_count"]
+        heading = ["", "## Task Workboard"]
+        for entry in board["entries"]:
+            if entry["access"] == "reference":
+                redacted_total += 1
+                bullet = "- " + entry["summary"]
+            else:
+                note = "\n  ".join(entry["note"].strip().splitlines())
+                bullet = f"- **{entry['author_agent']}**: {note}"
+            if fits("\n".join(lines + heading + [bullet, ""])):
+                lines.extend(heading + [bullet, ""])
+                heading = []
     content = "\n".join(lines)
     content = re.sub(r"- Source IDs: \d+", f"- Source IDs: {len(included_ids)}", content, count=1)
     if not fits(content):
@@ -1916,6 +2184,7 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def answer_memory(args: Dict[str, Any]) -> Dict[str, Any]:
+    require_agent_access()
     refresh_index()
     agent = str(args.get("agent") or "codex")
     query = str(args.get("query") or "").strip()
@@ -1982,12 +2251,40 @@ PROPOSAL_ALLOWED_AUTHORITY = {
 }
 
 
-def propose_write(args: Dict[str, Any]) -> Dict[str, Any]:
+def _existing_workboard_proposal(path, proposal_id, agent, refs):
+    """Recognize a proposal already written before the Workboard file was updated."""
+    root = ROOT.resolve()
+    relative = path.relative_to(ROOT)
+    rejected = root / "inbox" / "rejected" / path.name
+    transaction = root / "inbox" / "transactions" / f"{proposal_id}.json"
+    for candidate in (root / relative, rejected, transaction):
+        if candidate.resolve() != candidate:
+            raise ValueError("workboard proposal storage cannot use symbolic links")
+        if not candidate.is_file():
+            continue
+        text = candidate.read_text(encoding="utf-8")
+        if candidate == transaction:
+            record = json.loads(text)
+            if record["state"] == "prepared":
+                raise ValueError("proposal review recovery is pending")
+            if record["state"] != "committed":
+                continue
+            text = record["files"][relative.as_posix()]["before"]
+        metadata, _ = split_frontmatter(text)
+        if (metadata.get("id") == proposal_id and metadata.get("source") == "workboard"
+                and metadata.get("proposed_by") == agent and metadata.get("evidence_refs") == refs):
+            return True
+        raise ValueError("workboard proposal ID conflicts with an existing proposal")
+    return False
+
+
+def propose_write(args: Dict[str, Any], *, workboard_entry_id: Optional[str] = None) -> Dict[str, Any]:
     """Propose a durable memory distilled from a session/task.
 
     Writes a reviewed candidate to inbox/proposals/ — never canonical memory.
     Refuses bodies that carry a real secret value (store a reference instead).
     """
+    require_agent_access(write=True)
     from memory_review import validate_scope
 
     review_scope = validate_scope(args.get("review_scope"))
@@ -2029,8 +2326,11 @@ def propose_write(args: Dict[str, Any]) -> Dict[str, Any]:
 
     created_at = now_iso()
     proposal_id = f"prop_{now_stamp()}_{secrets.token_hex(8)}"
+    if workboard_entry_id is not None:
+        if not re.fullmatch(memory_workboard.ENTRY_ID_PATTERN, workboard_entry_id):
+            raise ValueError("invalid workboard entry ID")
+        proposal_id = "prop_" + workboard_entry_id.removeprefix("wb_")
     proposal_dir = ROOT / "inbox" / "proposals"
-    proposal_dir.mkdir(parents=True, exist_ok=True)
     proposal_path = proposal_dir / f"{proposal_id}.md"
 
     metadata = {
@@ -2047,7 +2347,7 @@ def propose_write(args: Dict[str, Any]) -> Dict[str, Any]:
         "created_at": created_at,
         "updated_at": created_at,
         "proposed_by": agent,
-        "source": "session",
+        "source": "session" if workboard_entry_id is None else "workboard",
         "verification_kind": str(args.get("verification_kind") or "inferred"),
         "evidence_refs": args.get("evidence_refs") or [],
         "applicability": str(args.get("applicability") or ""),
@@ -2067,7 +2367,7 @@ def propose_write(args: Dict[str, Any]) -> Dict[str, Any]:
         body,
         "",
         "## Provenance",
-        f"- Proposed by `{agent}` from a session task.",
+        f"- Proposed by `{agent}` from {'a session task' if workboard_entry_id is None else 'the Task Workboard'}.",
         f"- Task: {task or '(not provided)'}",
         *([f"- Project: {project_link}"] if project_link else []),
         "",
@@ -2076,9 +2376,16 @@ def propose_write(args: Dict[str, Any]) -> Dict[str, Any]:
         f"- Approve: `agent-memory-cli proposals approve {proposal_id}`",
         f"- Reject:  `agent-memory-cli proposals reject {proposal_id} --reason ...`",
     ])
-    with proposal_path.open("x", encoding="utf-8") as handle:
-        handle.write(markdown_with_frontmatter(metadata, body_md))
-    proposal_path.chmod(0o600)
+    markdown = markdown_with_frontmatter(metadata, body_md)
+    require_agent_access(write=True)
+    if workboard_entry_id is None:
+        proposal_dir.mkdir(parents=True, exist_ok=True)
+        with proposal_path.open("x", encoding="utf-8") as handle:
+            handle.write(markdown)
+        proposal_path.chmod(0o600)
+    elif not _existing_workboard_proposal(proposal_path, proposal_id, agent, metadata["evidence_refs"]):
+        from memory_episodes import private_write
+        private_write(proposal_path, markdown)
     return {
         "proposal_id": proposal_id,
         "path": str(proposal_path.relative_to(ROOT)),
@@ -2097,6 +2404,7 @@ def process_capture_record(
     allow_private_fetch: bool = False,
     no_fetch: bool = False,
 ) -> Dict[str, Any]:
+    require_agent_access(write=True)
     with capture_lock(path):
         return process_locked_capture_record(path, agent, project, limit_note_length, allow_private_fetch, no_fetch)
 
@@ -2109,6 +2417,7 @@ def process_locked_capture_record(
     allow_private_fetch: bool,
     no_fetch: bool,
 ) -> Dict[str, Any]:
+    require_agent_access(write=True)
     record = json.loads(path.read_text(encoding="utf-8"))
     capture_id = str(record.get("capture_id") or path.stem)
     status = str(record.get("status") or "queued")
@@ -2194,6 +2503,7 @@ def process_locked_capture_record(
 
 
 def process_captures(args: Dict[str, Any]) -> Dict[str, Any]:
+    require_agent_access(write=True)
     capture_id = str(args.get("capture_id") or "").strip()
     agent = str(args.get("agent") or "codex")
     if agent_policy(agent).get("write_mode") == "none":
@@ -2329,6 +2639,7 @@ def tool_schemas() -> List[Dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
+                    "cwd": {"type": "string", "description": "Repository working directory for optional code anchor checks."},
                     "agent": {"type": "string", "default": "codex"},
                     "project": {"type": "string"},
                     "scope": {"type": "string"},
@@ -2361,6 +2672,8 @@ def tool_schemas() -> List[Dict[str, Any]]:
                     "cwd": {"type": "string"},
                     "agent": {"type": "string", "default": "codex"},
                     "project": {"type": "string"},
+                    "task_id": {"type": "string",
+                                "description": "Append authorized notes from this Zone W task."},
                     "task_type": {
                         "type": "string",
                         "enum": [
@@ -2373,6 +2686,37 @@ def tool_schemas() -> List[Dict[str, Any]]:
                     "budget_tokens": {"type": "integer", "default": 6000},
                 },
                 "required": ["task"],
+            },
+        },
+        {
+            "name": "memory.task_post",
+            "description": "Post an expiring, policy-scoped note to a Zone W task workboard.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": {"type": "string"},
+                    "task_id": {"type": "string", "pattern": memory_workboard.TASK_ID_PATTERN},
+                    "note": {"type": "string", "description": "At most 4000 UTF-8 bytes."},
+                    "sensitivity": {"type": "string",
+                                    "enum": ["public", "project-public", "local-private", "confidential"]},
+                    "ttl_hours": {"type": "number", "exclusiveMinimum": 0,
+                                  "default": memory_workboard.DEFAULT_TTL_HOURS,
+                                  "description": "Values over 72 hours are capped at 72."},
+                    "project": {"type": "string"},
+                },
+                "required": ["agent", "task_id", "note"],
+            },
+        },
+        {
+            "name": "memory.task_read",
+            "description": "Read unexpired task notes through the agent's scope and sensitivity policy.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": {"type": "string"},
+                    "task_id": {"type": "string", "pattern": memory_workboard.TASK_ID_PATTERN},
+                },
+                "required": ["agent", "task_id"],
             },
         },
         {
@@ -2474,7 +2818,14 @@ def tool_schemas() -> List[Dict[str, Any]]:
     ]
 
 
+READ_TOOLS = {
+    "memory.search", "memory.get", "memory.context_pack", "memory.answer", "memory.task_read",
+    "memory.navigation", "memory.episodes_search", "memory.episodes_get", "memory.dream_read",
+}
+
+
 def call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    require_agent_access(write=not isinstance(name, str) or name not in READ_TOOLS)
     if name in {"memory.dream_next", "memory.dream_read", "memory.dream_refine", "memory.dream_submit"}:
         import memory_native_task
         from types import SimpleNamespace
@@ -2500,7 +2851,7 @@ def call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         module = sys.modules.get(__name__)
         # SourceFileLoader callers need not register their module in sys.modules.
         from types import SimpleNamespace
-        policy_reader = module or SimpleNamespace(load_policy=load_policy)
+        policy_reader = module or SimpleNamespace(load_policy=load_policy, emergency_state=emergency_state)
         project, agent = arguments["project"], arguments.get("agent", "codex")
         if name == "memory.episodes_search":
             result = {"items": memory_episodes.search(ROOT, policy_reader, project, arguments["query"], agent)}
@@ -2513,6 +2864,10 @@ def call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         return content_result(get_memory(arguments))
     if name == "memory.context_pack":
         return content_result(context_pack(arguments))
+    if name == "memory.task_post":
+        return content_result(task_post(arguments))
+    if name == "memory.task_read":
+        return content_result(task_read(arguments))
     if name == "memory.answer":
         return content_result(answer_memory(arguments))
     if name == "memory.capture_link":
@@ -2583,6 +2938,7 @@ def handle_mcp(message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         elif method == "tools/list":
             result = {"tools": tool_schemas()}
         elif method == "tools/call":
+            require_agent_access()
             params = message.get("params") or {}
             result = call_tool(params.get("name"), params.get("arguments") or {})
         elif method == "ping":
@@ -2594,6 +2950,11 @@ def handle_mcp(message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if request_id is None:
             return None
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
+    except memory_emergency.EmergencyError as exc:
+        if request_id is None:
+            return None
+        return {"jsonrpc": "2.0", "id": request_id,
+                "error": {"code": -32000, "message": str(exc), "data": {"code": exc.code}}}
     except Exception as exc:  # MCP tools should report errors as JSON-RPC errors.
         if request_id is None:
             return None
@@ -2628,6 +2989,7 @@ def main() -> int:
 
     search_parser = subparsers.add_parser("search", help="Search memories")
     search_parser.add_argument("query")
+    search_parser.add_argument("--cwd")
     search_parser.add_argument("--agent", default="codex")
     search_parser.add_argument("--project")
     search_parser.add_argument("--scope")

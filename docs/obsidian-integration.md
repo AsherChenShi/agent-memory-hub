@@ -15,4 +15,8 @@ Approving or rejecting a proposal takes a separate confirmation in the console. 
 
 The console links to the Markdown overview in `obsidian/Dashboard.md`. That file also links to the lineage hub and two optional table views. Enable the Bases core plugin in Obsidian 1.9+ to use the tables. **刷新数据** regenerates these views and refreshes the console. For a terminal-only refresh, run `bin/agent-memory-cli obsidian sync`.
 
+Active memory notes can declare `anchors: [src/module.py, tests/test_module.py]` in frontmatter. Each path is relative to the repository. The console and dashboard check the vault root by default. Pass `--repo <path>` to `obsidian data`, `obsidian sync`, or `hygiene anchors` to check a separate checkout. The console’s **仅看异常** filter includes missing or invalid anchors, memories with at least two misleading signals, and stale memories. The stale count remains available separately.
+
+Use **👍 有用** or **👎 误导** on an active memory to record a local feedback signal. The terminal equivalent is `bin/agent-memory-cli hygiene feedback <id> --signal helpful` (or `--signal misleading`). Feedback is retained in the gitignored `logs/memory-feedback.ndjson` and restored when the SQLite index is rebuilt. Two misleading signals move the memory behind unflagged search and context-pack matches. Canonical status stays under the existing review workflow.
+
 Git ignores `obsidian/`, `.obsidian/`, and `.trash/`. MCP indexing and direct reads exclude those paths and the tracked plugin source in `integrations/`.

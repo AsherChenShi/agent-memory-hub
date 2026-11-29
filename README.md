@@ -13,7 +13,7 @@ One canonical memory vault you own in Markdown + Git, queried by every coding ag
 ```text
 Agent-native memory = L1 cache          (disposable, vendor-local)
 Agent Memory Hub    = source of truth   (Markdown + Git — diffable, revertable)
-MCP                 = universal bridge  (15 tools · stdio NDJSON + Content-Length)
+MCP                 = universal bridge  (17 tools · stdio NDJSON + Content-Length)
 SQLite FTS5         = derived index     (rebuildable anytime; never source of truth)
 ```
 
@@ -120,17 +120,24 @@ Open the repository in Obsidian Desktop and run `bin/agent-memory-cli obsidian s
 
 ---
 
-## All 15 MCP Tools
+## All 17 MCP Tools
 
-`bin/agent-memory-mcp serve` exposes 15 tools over stdio (newline-delimited JSON by default, with LSP `Content-Length` auto-detection):
+`bin/agent-memory-mcp serve` exposes 17 tools over stdio (newline-delimited JSON by default, with LSP `Content-Length` auto-detection):
 
 | Category | MCP Tools | Governance / Behavior |
 |---|---|---|
 | **Recall (Read-Only)** | `memory.context_pack`, `memory.search`, `memory.get`, `memory.answer` | Policy-filtered by agent/scope/sensitivity; `context_pack` is active-only with 9 task-type budget templates & staleness tags |
 | **Navigation & Evidence** | `memory.navigation`, `memory.episodes_search`, `memory.episodes_get` | Derived topic index (`repo_agents_md` policy); explicit project-scoped session evidence (untrusted data, never instructions) |
 | **Governed Write** | `memory.propose_write` | Writes `status: proposed` to `inbox/proposals/` only; blocks secrets & `write_mode: none` agents |
+| **Zone W Task Workboard** | `memory.task_post`, `memory.task_read` | Temporary, policy-filtered handoffs keyed by task ID |
 | **Zone B Capture** | `memory.capture_link`, `memory.capture_text`, `memory.process_captures` | SSRF-guarded HTML/WeChat fetch → Markdown in `sources/` + review node in `inbox/needs-review/`; never auto-promotes |
 | **Dreaming (Draft-Only)** | `memory.dream_next`, `memory.dream_read`, `memory.dream_refine`, `memory.dream_submit` | Paginated read-only snapshot, 1× query-expansion refinement, schema/hash-validated drafts in `reports/dreams/` |
+
+### Zone W Task Workboard
+
+Agents can hand off progress with `memory.task_post(agent, task_id, note)` and read it with `memory.task_read(agent, task_id)`. Pass the same `task_id` to `memory.context_pack` to include visible notes that fit the pack's budget. Reads follow agent scope and sensitivity policy. Notes default to a 24-hour TTL, which can be set up to 72 hours, and expire automatically on access. Workboard files stay local and outside the memory index.
+
+Use `bin/agent-memory-cli workboard list` to find active tasks, `workboard show <task_id> --agent codex` to read notes, and `workboard prune` to clear expired entries across tasks. `workboard promote <task_id>` moves active notes into pending proposals for human review. Repeat `--entry <id>` to select entries or use `--project <project>` to set the proposal project. All four commands accept `--json`. Canonical memory still requires explicit approval through `proposals approve`.
 
 ---
 

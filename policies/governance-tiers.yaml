@@ -1,0 +1,11 @@
+version: 1
+tiers:
+  L1:
+    review: confirmed_batch_or_individual
+    criteria: "Personal or global preferences from proposal-only agents, at most local-private, with no active similarity or conflict."
+  L2:
+    review: individual
+    criteria: "Proposals outside the L1 and L3 criteria."
+  L3:
+    review: local_individual
+    criteria: "Project rules, governing authority, external sources, or repo-wide or cross-project scope."

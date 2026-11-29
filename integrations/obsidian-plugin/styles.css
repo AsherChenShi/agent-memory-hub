@@ -30,6 +30,28 @@
 .amh-console [data-tone="project"] { --amh-tone: var(--amh-sky); }
 .amh-console [data-tone="secret"] { --amh-tone: var(--amh-pink); }
 
+.amh-emergency {
+    margin-bottom: 14px;
+    padding: 12px 16px;
+    border: 1px solid var(--amh-tone);
+    border-inline-start-width: 5px;
+    border-radius: 8px;
+    background: var(--amh-surface);
+    overflow-wrap: anywhere;
+}
+
+.amh-emergency strong { color: var(--amh-tone); }
+
+.amh-review-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+}
+
+.amh-batch-ids { max-height: 240px; overflow: auto; }
+
 .amh-header {
     padding: clamp(16px, 3vw, 28px);
     border: 1px solid var(--amh-border);
@@ -216,6 +238,14 @@
 
 .amh-card > .amh-muted { margin-top: 6px; }
 .amh-card > .amh-pills { margin-top: 8px; }
+
+.amh-active-card .amh-row { width: 100%; }
+.amh-anchor-paths {
+    margin: 8px 0 0;
+    padding-inline-start: 24px;
+    color: var(--text-error);
+    overflow-wrap: anywhere;
+}
 
 .amh-badge {
     display: inline-block;

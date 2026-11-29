@@ -25,6 +25,9 @@ writing/drafts/*
 reports/sessions/*
 !reports/sessions/.gitkeep
 
+# Zone W task handoffs expire locally.
+reports/workboard/
+
 # Local app caches — this is a single-user, single-Mac vault (see AGENTS.md),
 # so Obsidian's local UI/plugin state has no cross-machine value; ignore the
 # whole config dir rather than tracking machine-specific noise.

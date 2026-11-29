@@ -181,6 +181,10 @@ def access(mcp,event,agent):
     if not policy or 'project' not in policy.get('allowed_scopes',[]):
         return 'deny'
     sensitivity=event.get('sensitivity','confidential')
+    if hasattr(mcp, 'emergency_state'):
+        mode = mcp.emergency_state()['mode']
+        if mode == 'shutdown' or (mode == 'restricted' and sensitivity != 'public'):
+            return 'deny'
     if sensitivity not in LEVELS or sensitivity=='secret':
         return 'deny'
     if LEVELS[sensitivity]>LEVELS.get(policy.get('max_sensitivity','public'),0):

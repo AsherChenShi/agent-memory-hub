@@ -1,0 +1,6 @@
+version: 1
+# normal uses configured agent permissions.
+# restricted allows public reads and blocks agent mutations.
+# shutdown disables all MCP tool calls while keeping tool discovery available.
+# The local CLI overrides this default through logs/emergency-state.json.
+mode: normal

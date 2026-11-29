@@ -92,7 +92,7 @@ function empty(parent, message) {
 }
 
 function noteFilters() {
-    return { search: "", project: "", sensitivity: "", stale: false };
+    return { search: "", project: "", sensitivity: "", hygiene: "" };
 }
 
 class ReviewModal extends Modal {
@@ -144,6 +144,34 @@ class ReviewModal extends Modal {
     }
 }
 
+class BatchApprovalModal extends Modal {
+    constructor(app, ids, submit) {
+        super(app);
+        this.ids = ids;
+        this.submit = submit;
+    }
+
+    onOpen() {
+        this.setTitle("批量批准 L1");
+        const { contentEl } = this;
+        contentEl.addClass("amh-review-modal");
+        contentEl.createEl("p", { text: `当前有 ${this.ids.length} 条 L1 提案` });
+        const list = contentEl.createEl("ul", { cls: "amh-batch-ids" });
+        for (const id of this.ids) list.createEl("li").createEl("code", { text: id });
+        const actions = contentEl.createDiv({ cls: "amh-actions" });
+        button(actions, "取消", () => this.close()).focus();
+        const confirm = button(actions, "确认批量批准", () => {
+            confirm.disabled = true;
+            this.close();
+            void this.submit();
+        }, "amh-button mod-cta");
+    }
+
+    onClose() {
+        this.contentEl.empty();
+    }
+}
+
 class GovernanceView extends ItemView {
     constructor(leaf, plugin) {
         super(leaf);
@@ -176,14 +204,14 @@ class GovernanceView extends ItemView {
         this.contentEl.empty();
     }
 
-    async reload(sync, reviewArgs, successMessage) {
+    async reload(sync, actionArgs, successMessage) {
         if (this.busy || this.closed) return;
         this.busy = true;
         this.error = "";
         this.render();
         try {
-            if (reviewArgs) {
-                await this.plugin.cli(...reviewArgs);
+            if (actionArgs) {
+                await this.plugin.cli(...actionArgs);
                 new Notice(successMessage);
             }
             if (sync) await this.plugin.cli("obsidian", "sync");
@@ -213,16 +241,25 @@ class GovernanceView extends ItemView {
         button(parent, label, () => this.plugin.openGraph(this.leaf));
     }
 
-    changeTab(tab, queue, stale) {
+    changeTab(tab, queue, hygiene) {
         this.tab = tab;
         if (queue) this.queue = queue;
-        if (typeof stale === "boolean") this.activeFilters.stale = stale;
+        if (hygiene !== undefined) this.activeFilters.hygiene = hygiene;
         this.render();
     }
 
     render() {
         const { root, data } = this;
         root.empty();
+        const emergency = data?.emergency;
+        if (emergency?.mode && emergency.mode !== "normal") {
+            const banner = root.createDiv({ cls: "amh-emergency", attr: { role: "alert" } });
+            banner.dataset.tone = emergency.mode === "shutdown" ? "deny" : "reference";
+            banner.createEl("strong", {
+                text: emergency.mode === "shutdown" ? "紧急停用 · shutdown" : "紧急限制 · restricted",
+            });
+            if (emergency.reason) banner.createDiv({ text: emergency.reason });
+        }
         const header = root.createDiv({ cls: "amh-header" });
         header.createEl("h1", { text: "Agent Memory Hub · 可视化治理中心" });
         const subtitle = this.busy ? "正在读取本地治理数据…" : data
@@ -251,10 +288,10 @@ class GovernanceView extends ItemView {
     renderCounts(parent, counts) {
         const cards = parent.createDiv({ cls: "amh-kpis" });
         const stats = [
-            ["正式记忆 (Zone A)", counts.active, "allow", () => this.changeTab("active", null, false)],
+            ["正式记忆 (Zone A)", counts.active, "allow", () => this.changeTab("active", null, "")],
             ["待审提案 (Proposals)", counts.proposals, "reference", () => this.changeTab("review", "proposals")],
             ["采集待阅 (Captures)", counts.captures, "capture", () => this.changeTab("review", "captures")],
-            ["超期预警 (Stale)", counts.stale, counts.stale ? "deny" : "allow", () => this.changeTab("active", null, true)],
+            ["超期预警 (Stale)", counts.stale, counts.stale ? "deny" : "allow", () => this.changeTab("active", null, "stale")],
         ];
         for (const [label, value, tone, activate] of stats) {
             const card = button(cards, "", activate, "amh-kpi");
@@ -281,7 +318,7 @@ class GovernanceView extends ItemView {
         }
     }
 
-    filterNotes(parent, notes, filters, renderList, withStale) {
+    filterNotes(parent, notes, filters, renderList, withHygiene) {
         const controls = parent.createDiv({ cls: "amh-controls" });
         const fields = controls.createDiv({ cls: "amh-fields" });
         const search = fields.createEl("input", {
@@ -304,12 +341,14 @@ class GovernanceView extends ItemView {
             });
         };
         const filterRow = controls.createDiv();
-        if (withStale) {
-            const toggle = selectButton(fields, "⚠️ 仅看超期预警", filters.stale, () => {
-                filters.stale = !filters.stale;
-                toggle.setAttribute("aria-pressed", String(filters.stale));
-                update();
-            });
+        if (withHygiene) {
+            const choices = [["flagged", "⚠️ 仅看异常"], ["stale", "仅看超期预警"]];
+            for (const [key, label] of choices) {
+                selectButton(fields, label, key === filters.hygiene, () => {
+                    filters.hygiene = key === filters.hygiene ? "" : key;
+                    this.render();
+                });
+            }
         }
         const list = parent.createDiv({ cls: "amh-list" });
         const update = () => {
@@ -317,7 +356,8 @@ class GovernanceView extends ItemView {
             const visible = notes.filter(note =>
                 (!filters.project || note.project === filters.project)
                 && (!filters.sensitivity || note.sensitivity === filters.sensitivity)
-                && (!withStale || !filters.stale || note.stale_warning)
+                && (filters.hygiene !== "flagged" || note.flagged)
+                && (filters.hygiene !== "stale" || note.stale_warning)
                 && (!query || [note.title, note.summary, note.id].some(
                     value => String(value || "").toLocaleLowerCase().includes(query),
                 )),
@@ -347,14 +387,26 @@ class GovernanceView extends ItemView {
     }
 
     renderReview(parent) {
-        this.pills(parent, [["proposals", "待审提案 Proposals"], ["captures", "外部采集 Captures"]],
+        const toolbar = parent.createDiv({ cls: "amh-review-toolbar" });
+        this.pills(toolbar, [["proposals", "待审提案 Proposals"], ["captures", "外部采集 Captures"]],
             this.queue, queue => this.changeTab("review", queue));
         const proposals = this.queue === "proposals";
+        if (proposals) {
+            const ids = this.data.proposals.filter(item => item.tier === "L1").map(item => item.id);
+            button(toolbar, "⚡ 批量批准 L1", () => {
+                new BatchApprovalModal(this.app, ids, () => this.reload(false,
+                    ["proposals", "approve-batch", "--tier", "L1", "--confirmed", "--by", "obsidian_ui", "--json"],
+                    "L1 批量审批已完成")).open();
+            }).disabled = this.busy || ids.length === 0;
+        }
         this.filterNotes(parent, this.data[this.queue], this.reviewFilters, (list, items) => {
             for (const item of items) {
                 const card = list.createEl("article", { cls: "amh-card" });
                 card.createEl("h3", { text: item.title });
-                this.noteBadges(card, item);
+                const labels = this.noteBadges(card, item);
+                if (proposals && item.tier) {
+                    badge(labels, item.tier, { L1: "allow", L2: "reference", L3: "deny" }[item.tier]);
+                }
                 const meta = proposals
                     ? [item.proposed_by, item.created_at] : [item.captured_by, item.captured_at];
                 if (meta.some(Boolean)) card.createDiv({ cls: "amh-muted", text: meta.filter(Boolean).join(" · ") });
@@ -439,12 +491,33 @@ class GovernanceView extends ItemView {
     renderActive(parent) {
         this.filterNotes(parent, this.data.active_memories, this.activeFilters, (list, notes) => {
             for (const item of notes) {
-                const row = button(list, "", () => this.openNote(item.path), "amh-row");
+                const card = list.createEl("article", { cls: "amh-card amh-active-card" });
+                const row = button(card, "", () => this.openNote(item.path), "amh-row");
                 row.createEl("span", { cls: "amh-row-title", text: item.title });
                 const labels = this.noteBadges(row, item);
                 if (item.pack_id) badge(labels, `pack:${item.pack_id}`);
                 if (item.stale_warning) {
                     badge(labels, `超期 · ${item.stale_warning.days_since} 天（阈值 ${item.stale_warning.threshold_days} 天）`, "deny");
+                }
+                if (item.anchor_missing?.length) badge(labels, "锚点缺失", "deny");
+                if (item.invalid_anchors?.length) badge(labels, "锚点无效", "deny");
+                if (item.feedback?.misleading >= 2) badge(labels, "多次误导已降权", "deny");
+                const anchorIssues = [
+                    ["缺失锚点", item.anchor_missing || []], ["无效锚点", item.invalid_anchors || []],
+                ];
+                for (const [label, paths] of anchorIssues) {
+                    if (!paths.length) continue;
+                    const detail = card.createEl("ul", { cls: "amh-anchor-paths", attr: { "aria-label": label } });
+                    for (const anchor of paths) detail.createEl("li").createEl("code", { text: anchor || "（空路径）" });
+                }
+                const { helpful = 0, misleading = 0 } = item.feedback || {};
+                const actions = card.createDiv({ cls: "amh-actions" });
+                actions.createEl("span", { cls: "amh-muted", text: `有用 ${helpful} · 误导 ${misleading}` });
+                for (const [signal, label, notice] of [
+                    ["helpful", "👍 有用", "已记录有用反馈"], ["misleading", "👎 误导", "已记录误导反馈"],
+                ]) {
+                    button(actions, label, () => this.reload(false,
+                        ["hygiene", "feedback", item.id, "--signal", signal, "--json"], notice)).disabled = this.busy;
                 }
             }
         }, true);
