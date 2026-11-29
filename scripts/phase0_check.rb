@@ -48,9 +48,8 @@ def each_memory_file
   # hook + scripts/secret_scan.py, which has fewer false positives.
   Dir.glob(File.join(ROOT, "**", "*.{md,yaml}")).sort.each do |path|
     rel = path.sub(/^#{Regexp.escape(ROOT)}\//, "")
-    # docs/ and scripts/ are developer code/docs; reports/sessions/ is gitignored
-    # local operational scratch (session checkpoints). None are memory content.
-    next if rel.start_with?("docs/", "scripts/", "reports/sessions/")
+    # Skip developer files, session checkpoints, and local Obsidian artifacts.
+    next if rel.start_with?("docs/", "scripts/", "reports/sessions/", ".obsidian/", ".trash/", "obsidian/")
     yield path
   end
 end

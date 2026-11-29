@@ -2,6 +2,8 @@
 import datetime as dt
 import json
 from pathlib import Path
+import re
+import sys
 from memory_episodes import clean_content, digest, get_event, private_write, safe_path
 
 
@@ -31,6 +33,26 @@ def recover(root):
         private_write(path,json.dumps(entry,ensure_ascii=False,indent=2))
 
 
+def append_lineage(body, entries):
+    """Add missing links, preserving existing prose and link aliases."""
+    linked = {path.removesuffix(".md") for path in re.findall(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]", body)}
+    lines = [f"- {label}: {link}" for label, path, link in entries if path.removesuffix(".md") not in linked]
+    if not lines:
+        return body
+    bullets = "\n".join(lines)
+    # Approved destinations contain generated proposal IDs. The path and its
+    # ID form one high-entropy scanner token; validate other text as usual.
+    clean_content(re.sub(r"\bprop_\d{8}T\d{6}_[0-9a-f]{16}\b", "proposal-id", bullets))
+    heading = re.search(r"^## Lineage[ \t]*$", body, re.MULTILINE)
+    if heading:
+        tail = body[heading.end():]
+        next_heading = re.search(r"^#{1,2} ", tail, re.MULTILINE)
+        end = heading.end() + next_heading.start() if next_heading else len(body)
+        rest = body[end:]
+        return body[:end].rstrip() + "\n" + bullets + ("\n\n" + rest if rest else "\n")
+    return body.rstrip() + "\n\n## Lineage\n" + bullets + "\n"
+
+
 def approve(root,mcp,proposal,meta,body,target_dir,by):
     """Apply one reviewed proposal. Caller serializes via vault_lock()."""
     clean_content(body)
@@ -51,6 +73,13 @@ def approve(root,mcp,proposal,meta,body,target_dir,by):
         event=get_event(root,mcp,project,ref,meta.get('proposed_by','codex'))
         if event.get('access')!='allow' or event.get('content_hash')!=expected:
             raise ValueError('evidence unavailable or changed')
+    target=safe_path(root,str(target_dir.relative_to(Path(root).resolve()))+'/'+proposal.name)
+    if target.exists():
+        raise ValueError('approved target already exists')
+    destination=str(target.relative_to(Path(root).resolve()))
+    backlinks = [("Recalled by" if operation == "retract" else "Superseded by",
+                  destination, mcp.obsidian_wikilink(destination, meta["id"]))]
+    lineage = []
     changes={}
     for ident,target in targets.items():
         relative=target['path']
@@ -68,6 +97,8 @@ def approve(root,mcp,proposal,meta,body,target_dir,by):
         old['status']='recalled' if operation=='retract' else 'superseded'
         old['superseded_by']=meta['id']
         old['updated_at']=dt.date.today().isoformat()
+        old_body = append_lineage(old_body, backlinks)
+        lineage.append((operation.capitalize(), relative, mcp.obsidian_wikilink(relative, ident)))
         changes[relative]={'before':before,'after':mcp.markdown_with_frontmatter(old,old_body)}
     today=dt.date.today().isoformat()
     approved=dict(meta,status='recalled' if operation=='retract' else 'active',approved_by=by,
@@ -76,10 +107,7 @@ def approve(root,mcp,proposal,meta,body,target_dir,by):
     approved.setdefault('verification_kind','legacy_unchecked')
     if targets:
         approved['supersedes']=list(targets)
-    target=safe_path(root,str(target_dir.relative_to(Path(root).resolve()))+'/'+proposal.name)
-    if target.exists():
-        raise ValueError('approved target already exists')
-    destination=str(target.relative_to(Path(root).resolve()))
+        body = append_lineage(body, lineage)
     source=str(proposal.relative_to(Path(root).resolve()))
     changes[destination]={'before':None,'after':mcp.markdown_with_frontmatter(approved,body)}
     changes[source]={'before':proposal.read_text(),'after':None}
@@ -100,5 +128,11 @@ def approve(root,mcp,proposal,meta,body,target_dir,by):
         recover(root)
         mcp._refresh_index()
         raise
+    if (Path(root) / "obsidian").is_dir():
+        try:
+            from memory_obsidian import sync_views
+            sync_views(root, mcp, configure_vault=False)
+        except Exception as exc:
+            print(f"Obsidian view refresh failed after approval: {type(exc).__name__}", file=sys.stderr)
     return {'approved':meta['id'],'from':source,'to':destination,'status':approved['status'],
             'operation':operation,'indexed_total':result['total'],'similar':[]}

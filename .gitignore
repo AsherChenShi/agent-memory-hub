@@ -29,11 +29,16 @@ reports/sessions/*
 # so Obsidian's local UI/plugin state has no cross-machine value; ignore the
 # whole config dir rather than tracking machine-specific noise.
 .obsidian/
+.trash/
+
+# Rebuilt by agent-memory-cli obsidian sync.
+obsidian/
 
 # Obsidian's Daily Notes / Canvas / Bases core plugins write scaffolding
 # straight into the vault root, outside the A/B/machinery structure. These
 # are local UI artifacts, not memory content — never auto-commit them.
 /[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].md
+/Untitled*.md
 /Untitled*.canvas
 /Untitled*.base
 

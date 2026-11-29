@@ -116,6 +116,8 @@ See [`docs/secret-manager-recipes.md`](docs/secret-manager-recipes.md).
 
 See [`docs/local-memory-upgrade.md`](docs/local-memory-upgrade.md).
 
+Open the vault in Obsidian to review agent permissions, pending proposals, and memory lineage. See the [Obsidian integration guide](docs/obsidian-integration.md).
+
 ---
 
 ## All 15 MCP Tools

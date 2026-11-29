@@ -70,7 +70,8 @@ SENSITIVITY_ORDER = {
     "secret": 4,
 }
 
-EXCLUDED_DIRS = {
+OBSIDIAN_DIRS = {".obsidian", ".trash", "obsidian"}
+EXCLUDED_DIRS = OBSIDIAN_DIRS | {
     ".git",
     "exports",
     "indexes",
@@ -239,12 +240,34 @@ def rel_path(path: Path) -> str:
     return str(path.relative_to(ROOT))
 
 
+def is_obsidian_artifact(relative: Path) -> bool:
+    return bool(OBSIDIAN_DIRS.intersection(part.casefold() for part in relative.parts)) or (
+        len(relative.parts) == 1
+        and (relative.name.startswith("Untitled")
+             or re.fullmatch(r"\d{4}-\d{2}-\d{2}\.md", relative.name) is not None)
+    )
+
+
+def is_obsidian_path(path: Path) -> bool:
+    path = ROOT / path
+    if path.is_relative_to(ROOT) and is_obsidian_artifact(path.relative_to(ROOT)):
+        return True
+    root = ROOT.resolve()
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return resolved.is_relative_to(root) and is_obsidian_artifact(resolved.relative_to(root))
+
+
 def iter_indexable_files() -> Iterable[Path]:
     for path in ROOT.rglob("*"):
         if not path.is_file() or path.suffix.lower() not in INDEX_EXTENSIONS:
             continue
-        parts = set(path.relative_to(ROOT).parts)
-        if parts & EXCLUDED_DIRS:
+        relative = path.relative_to(ROOT)
+        if EXCLUDED_DIRS.intersection(relative.parts) or is_obsidian_artifact(relative):
+            continue
+        if path.is_symlink() and is_obsidian_path(path):
             continue
         yield path
 
@@ -742,6 +765,22 @@ def ensure_relative(path: Path) -> str:
     return str(path.relative_to(ROOT))
 
 
+def obsidian_wikilink(path: str, label: str) -> str:
+    target = path.removesuffix(".md")
+    alias = html.escape(" ".join(label.split()), quote=False)
+    alias = alias.replace("|", "&#124;").replace("[", "&#91;").replace("]", "&#93;")
+    return f"[[{target}|{alias}]]"
+
+
+def obsidian_project_link(project: str) -> Optional[str]:
+    if not project or project in {".", ".."} or re.search(r"[\\/|#\[\]\r\n]", project):
+        return None
+    relative = f"projects/{project}/overview.md"
+    if (ROOT / relative).is_file() and not is_obsidian_path(Path(relative)):
+        return obsidian_wikilink(relative, project)
+    return None
+
+
 def read_source_index() -> Dict[str, Any]:
     if not SOURCE_INDEX_PATH.exists():
         return {"version": 1, "sources": {}, "nodes": {}}
@@ -958,7 +997,11 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
     node_body.extend([
         "## Evidence",
         f"- Source: `{source_id}`",
+        f"- Source Link: {obsidian_wikilink(ensure_relative(source_path), source_id)}",
     ])
+    project_link = obsidian_project_link(project)
+    if project_link:
+        node_body.append(f"- Project: {project_link}")
     if url:
         node_body.append(f"- URL: {redact_url_secrets(url)}")
     node_body.extend(
@@ -1610,12 +1653,15 @@ def search_memories(args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
-    refresh_index()
     agent = str(args.get("agent") or "codex")
     identifier = str(args.get("id_or_path") or args.get("id") or args.get("path") or "")
     if not identifier:
         raise ValueError("id_or_path is required")
+    denied = {"id_or_path": identifier, "agent": agent, "access": "deny"}
+    if is_obsidian_path(Path(identifier)):
+        return denied
 
+    refresh_index()
     conn = connect_db()
     row = conn.execute(
         "SELECT * FROM memories WHERE id = ? OR path = ?", (identifier, identifier)
@@ -1623,10 +1669,12 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
     conn.close()
     if not row:
         raise KeyError(f"memory not found: {identifier}")
+    if is_obsidian_path(Path(row["path"])):
+        return denied
 
     item = row_to_item(row, agent, include_body=True)
     if item is None:
-        return {"id_or_path": identifier, "agent": agent, "access": "deny"}
+        return denied
     return {"agent": agent, "item": item}
 
 
@@ -1950,6 +1998,7 @@ def propose_write(args: Dict[str, Any]) -> Dict[str, Any]:
     }
     if review_scope:
         metadata["review_scope"] = review_scope
+    project_link = obsidian_project_link(metadata["project"])
     body_md = "\n".join([
         f"# {title}",
         "",
@@ -1962,6 +2011,7 @@ def propose_write(args: Dict[str, Any]) -> Dict[str, Any]:
         "## Provenance",
         f"- Proposed by `{agent}` from a session task.",
         f"- Task: {task or '(not provided)'}",
+        *([f"- Project: {project_link}"] if project_link else []),
         "",
         "## Review",
         "- Proposed durable memory; requires human approval to become canonical.",

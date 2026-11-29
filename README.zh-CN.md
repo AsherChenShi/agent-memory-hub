@@ -116,6 +116,8 @@ bin/agent-memory-cli secrets check
 
 详见 [`docs/local-memory-upgrade.md`](docs/local-memory-upgrade.md)。
 
+可以用 Obsidian 打开仓库，查看 Agent 权限、待审核提案与记忆演进关系。参见 [Obsidian 集成指南](docs/obsidian-integration.md)。
+
 ---
 
 ## 全部 15 个 MCP 工具
