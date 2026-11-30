@@ -39,6 +39,7 @@ ROTATION_LOG = ROOT / "logs" / "secret-rotation.ndjson"
 sys.path.insert(0, str(ROOT / "scripts"))
 import secret_backend as sb  # noqa: E402
 import memory_changes
+import memory_coauthor
 import memory_conflicts
 import memory_emergency
 import memory_delegation
@@ -357,18 +358,31 @@ def proposals_list(args: argparse.Namespace) -> int:
 
 
 def proposals_approve(args: argparse.Namespace) -> int:
-    with vault_lock(ROOT):
-        memory_changes.recover(ROOT)
-        return _proposals_approve(args)
+    try:
+        with vault_lock(ROOT):
+            memory_changes.recover(ROOT)
+            return _proposals_approve(args)
+    except ValueError as exc:
+        if getattr(args, "if_revision", None) is None:
+            raise
+        _print({"error": str(exc)})
+        return 1
 
 
 def _proposals_approve(args: argparse.Namespace) -> int:
     mcp = _mcp()
-    path = _find_proposal(args.id, getattr(args, "exact", False))
+    revision = getattr(args, "if_revision", None)
+    path = _find_proposal(args.id, getattr(args, "exact", False) or revision is not None)
     if not path:
         _print({"error": "not_found", "id": args.id})
         return 1
-    meta, body = mcp.split_frontmatter(path.read_text(encoding="utf-8"))
+    if revision is not None:
+        path, _, _ = memory_tiers.read_pending(ROOT, mcp, args.id)
+        raw = path.read_bytes()
+        memory_coauthor.check_revision(raw, revision)
+        meta, body = mcp.split_frontmatter(raw.decode("utf-8").replace("\r\n", "\n"))
+    else:
+        meta, body = mcp.split_frontmatter(path.read_text(encoding="utf-8"))
     if getattr(args, "exact", False) and meta.get("status") != "proposed":
         _print({"error": "not_pending", "id": args.id})
         return 1
@@ -391,6 +405,8 @@ def _proposals_approve(args: argparse.Namespace) -> int:
         return 2
     target_dir.mkdir(parents=True, exist_ok=True)
 
+    if revision is not None:
+        memory_coauthor.check_revision(path.read_bytes(), revision)
     result = memory_changes.approve(ROOT, mcp, path, meta, body, target_dir, getattr(args, "by", None) or "user")
     result["similar"] = similar
     _print(result)
@@ -427,6 +443,42 @@ def _review_output(args, result, message=None):
     else:
         print(message, file=sys.stderr if "error" in result else sys.stdout)
     return int("error" in result)
+
+
+def proposals_coauthor(args):
+    try:
+        mcp = _mcp()
+        if args.action == "refine" and args.reset_history:
+            with vault_lock(ROOT):
+                item = memory_coauthor.review_item(ROOT, mcp, args.id)
+                if not item["found"]:
+                    raise ValueError(item.get("readonly_reason") or "review item not found")
+                mcp.require_agent_access(write=True)
+                memory_coauthor.clear_history(ROOT, item["id"])
+            if args.input is None:
+                return _review_output(args, {"ok": True, "id": item["id"], "chat_history": []})
+        if args.input in (None, "-"):
+            raw = sys.stdin.buffer.read(memory_coauthor.MAX_JSON + 1)
+            if len(raw) > memory_coauthor.MAX_JSON:
+                raise ValueError("co-authoring JSON exceeds size limit")
+            payload = json.loads(raw)
+        else:
+            payload = memory_coauthor.read_json_file(args.input)
+        if args.action == "refine":
+            result = memory_coauthor.refine_draft(
+                ROOT, mcp, args.id, payload, backend=args.backend, endpoint=args.endpoint,
+                model=args.model, response_file=args.response,
+            )
+        else:
+            command = {"update": memory_coauthor.update_proposal,
+                       "promote-capture": memory_coauthor.promote_capture,
+                       "supersede": memory_coauthor.supersede_canonical}[args.action]
+            if isinstance(payload, dict) and "draft" in payload:
+                payload = payload["draft"]
+            result = command(ROOT, mcp, args.id, payload, if_revision=args.if_revision)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        result = {"error": str(exc)}
+    return _review_output(args, result)
 
 
 def emergency_command(args):
@@ -935,6 +987,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="skip the dedup/conflict similarity hints")
     p_app = psub.add_parser("approve", help="Approve a proposal into the canonical wiki")
     p_app.add_argument("id")
+    p_app.add_argument("--if-revision", help="Approve only the exact saved proposal revision")
     p_app.add_argument("--target", help="Target dir relative to repo root (default: by type)")
     p_app.add_argument("--by", default="user",
                        help="Approver identity for audit (default: user). "
@@ -946,6 +999,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_rej.add_argument("--reason", required=True)
     for review in (p_app, p_rej):
         review.add_argument("--exact", action="store_true", help="Require an exact pending proposal filename")
+
+    for name, help_text in (
+        ("refine", "Refine an open draft without saving it"),
+        ("update", "Save a pending proposal draft"),
+        ("promote-capture", "Create a pending proposal from a capture"),
+        ("supersede", "Draft a pending replacement for an active wiki memory"),
+    ):
+        command = psub.add_parser(name, help=help_text)
+        command.add_argument("id")
+        command.add_argument("--input", help="JSON input file or - for stdin (default)")
+        command.add_argument("--json", action="store_true")
+        if name == "refine":
+            command.add_argument("--backend", default="auto", choices=memory_coauthor.BACKENDS)
+            command.add_argument("--endpoint")
+            command.add_argument("--model")
+            command.add_argument("--response", help="Use a local JSON response fixture")
+            command.add_argument("--reset-history", action="store_true", help="Clear the item's local chat")
+        else:
+            command.add_argument("--if-revision", required=True)
 
     batch = psub.add_parser("approve-batch", allow_abbrev=False, help="Approve confirmed L1 proposals")
     batch.add_argument("--tier", choices=("L1",), required=True)
@@ -1099,6 +1171,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             _print(memory_obsidian.simulate_pack(_mcp(), args))
         elif args.action == "inspect":
             _print(memory_obsidian.inspect_note(ROOT, _mcp(), _resolve_approval_target, args.id_or_path, repo=args.repo))
+        elif args.action == "review-item":
+            try:
+                _print(memory_obsidian.review_item(ROOT, _mcp(), args.id_or_path))
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                return _review_output(args, {"error": str(exc)})
         else:
             _print(memory_obsidian.status(ROOT, _mcp()))
         return 0
@@ -1139,6 +1216,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return proposals_approve_batch(args)
         if args.action == "digest":
             return proposals_digest(args)
+        if args.action in ("refine", "update", "promote-capture", "supersede"):
+            return proposals_coauthor(args)
     if args.group == "hygiene":
         if args.action == "stale":
             return hygiene_stale(args)

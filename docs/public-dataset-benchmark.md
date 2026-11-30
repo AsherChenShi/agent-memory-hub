@@ -11,7 +11,7 @@ Run from the repository root with Python 3.9+ and SQLite FTS5 available.
 
 ```sh
 python3 scripts/evaluate_public_benchmarks.py --download
-python3 -B scripts/evaluate_public_benchmarks.py --download --json
+python3 -B scripts/evaluate_public_benchmarks.py --download --json > reports/public-benchmark-v2.json
 python3 -B scripts/evaluate_public_benchmarks.py --markdown
 python3 -B -m unittest discover -s tests -p test_public_benchmarks.py
 ```
@@ -24,39 +24,45 @@ requests. JSON output retains full-precision scores and dataset SHA-256 digests.
 
 ## Method
 
-Both variants index the same source documents with SQLite FTS5 BM25. The
-tokenizer deduplicates terms case-insensitively and selects up to 24, placing
-content terms first while keeping function words when space permits. Each
-LongMemEval question and each LoCoMo conversation gets a temporary vault per
-variant. The baseline stores each document as active with a constant
-`Conversation evidence` summary and performs flat BM25 retrieval. The governed
-variant extracts single-valued states from attributed clauses. It recognizes
-residence, jobs, performance
-times, routine frequency, counts, budgets, loan pre-approvals, named tools,
-projects, and favorites. The speaker, subject, and any qualifier such as a race
-distance or activity distinguish slots. The rules normalize values such as
-written counts, currency amounts, and race times before checking for change.
-In-turn context can resolve a reference such as “ones” when the same turn
-names the category.
+Each LongMemEval question and each LoCoMo conversation gets a temporary vault
+per variant. The baseline uses active documents, a constant
+`Conversation evidence` summary, and flat SQLite FTS5 BM25 with its original
+24 surface-term budget. Governed retrieval adds query stem variants within a
+32-term cap and indexes deduplicated stems in a companion FTS table. Surface
+terms keep their original BM25 length normalization. The stem index excludes
+secret notes.
 
-A different value observed in another session on a strictly later calendar
-day closes the older version. Same-day conflicts remain peers. A turn with
-multiple extracted states remains available until each has a replacement.
-The governed variant also uses same-session neighboring turns to generate
-summaries of up to 24 content words for conversational turns. A second pass
-can link observations across days and sessions when the speaker states a
-change and the context overlaps, or when overlapping assertions report a
-different scalar value. Multi-state turns retain the original replacement
-rule. Historical search uses each turn's inferred validity window and
-supersession links. Comparison queries at the final horizon can retrieve
-superseded turns alongside active turns.
+LongMemEval governance extracts single-valued states from attributed clauses,
+including residences, jobs, performance times, routine frequency, counts,
+budgets, loan pre-approvals, named tools, projects, and favorites. Speaker,
+subject, and qualifier distinguish slots. A different value on a strictly
+later day in a different session closes the older version. Same-day conflicts
+remain peers. A turn with multiple extracted states stays retrievable until
+each has a replacement. The surface index keeps local conversational
+neighbors in turn summaries. A second pass uses those neighbors and up to 32
+distinct content words from the same speaker's session, with their stems, to
+detect explicit and implicit updates on an overlapping topic. It also detects
+overlapping assertions with different scalar values.
 
-For current queries over conversational turns, the Hub combines BM25,
-IDF-weighted query coverage, attributed assertions, and source dates. A
-higher-ranked trusted turn may shadow a sufficiently overlapping turn
-from an older session for that query. This leaves the stored notes intact.
-Historical and comparison queries bypass this ranking. LoCoMo's structured
-summaries and observations continue to use BM25 with validity windows.
+Current-state retrieval combines BM25, IDF-weighted body and context coverage,
+sentence-level overlap, ordered stem pairs, trusted assertions and recency.
+Concrete trusted assertions receive extra weight, including a small preference
+for later turns within the same session. A newer attributed assertion can
+shadow an older turn when its context covers the older query terms or passes
+the topic-overlap and relevance checks. Present-state cues take precedence
+over subordinate timing clauses. Comparisons, historical offsets, and
+explicit cutoffs keep their historical intent. Counted offsets target a
+calendar date. Phrases such as “last week” target a calendar interval.
+Relative-date ranking adds up to 0.40 for passages in the target window, with
+exponential decay on a seven-day scale. LongMemEval normalizes the lexical
+score to a maximum of 0.16 for this ranking path.
+
+LoCoMo governance indexes the supplied summaries and observations plus speaker-
+attributed dialogue. Search summaries carry calendar terms from the session
+timestamp. Only passages in sessions at or before the cutoff enter ranking.
+Each session's score combines its strongest passage, support from a different
+representation, and coverage of additional query terms. Relative calendar
+proximity also contributes when the query specifies an offset.
 
 LongMemEval uses its question timestamp as the default horizon. LoCoMo uses the
 last conversation day since it supplies no QA timestamp. A supported absolute
@@ -72,9 +78,10 @@ scoring stage.
   fraction of questions with an older annotated answer turn in the first five
   results, among questions with both old and current labeled turns. Temporal
   Hit@5 uses the sessions containing marked evidence turns.
-- **LoCoMo.** The runner indexes the provided summaries and individual
-  observations, maps QA evidence IDs to their original sessions, and ranks each
-  session once by its first retrieved document. The evaluated categories are
+- **LoCoMo.** The runner maps QA evidence IDs to their original sessions.
+  Baseline BM25 uses the first retrieved document per session. The governed
+  variant aggregates passage evidence and emits one representative per
+  session. The evaluated categories are
   single-hop (1), multi-hop (2), and temporal (3). Temporal Recall@5 is the
   mean fraction of gold evidence sessions retrieved in the first five.
 - Hit@k needs at least one relevant result. MRR is the mean reciprocal rank of
@@ -83,66 +90,61 @@ scoring stage.
 
 ## Observed results
 
-Both runs used the same dataset snapshots on 2026-11-29. LongMemEval Oracle
-contains 500 rows, including 78 knowledge-update and 133 temporal-reasoning
-questions. LoCoMo contains 10 conversations and 1,986 QA rows, including 282
-single-hop, 321 multi-hop, and 96 temporal questions. The tables use the
-scorable denominators and the precision of the JSON output. The current
-baseline uses the 24-term tokenizer and a constant summary. The prior
-baseline used the 12-term tokenizer and body excerpts as summaries.
+The second-wave run used the same snapshots as the previous run. LongMemEval
+Oracle contains 500 rows, including 78 knowledge-update and 133
+temporal-reasoning questions. LoCoMo contains 10 conversations and 1,986 QA
+rows, including 282 single-hop, 321 multi-hop, and 96 temporal questions.
+The baseline retained the previous BM25 inputs and returned identical scores.
+The tables show scorable denominators and full precision from the JSON report.
 
 ### LongMemEval-Cleaned Oracle
 
-| Subset | Metric | N | Baseline before | Baseline after | Governed before | Governed after |
-|---|---|---:|---:|---:|---:|---:|
-| knowledge-update | Latest-Fact Hit@1 | 72 | 0.3055555555555556 | 0.3055555555555556 | 0.3055555555555556 | 0.5555555555555556 |
-| knowledge-update | Latest-Fact Hit@5 | 72 | 0.8333333333333334 | 0.8472222222222222 | 0.8333333333333334 | 0.8611111111111112 |
-| knowledge-update | MRR | 72 | 0.5204038880509468 | 0.5338633838021093 | 0.5227187028657617 | 0.6943834714668048 |
-| knowledge-update | Stale-Fact Contamination Rate@5 | 70 | 0.7571428571428571 | 0.7571428571428571 | 0.7142857142857143 | 0.3142857142857143 |
-| temporal-reasoning | Hit@1 | 132 | 0.9393939393939394 | 0.9242424242424242 | 0.9393939393939394 | 0.9696969696969697 |
-| temporal-reasoning | Hit@5 | 132 | 1 | 1 | 1 | 1 |
-| temporal-reasoning | MRR | 132 | 0.9684343434343434 | 0.9589646464646465 | 0.9684343434343434 | 0.9835858585858586 |
+| Subset | Metric | N | Baseline | Governed before | Governed after |
+|---|---|---:|---:|---:|---:|
+| knowledge-update | Latest-Fact Hit@1 | 72 | 0.3055555555555556 | 0.5555555555555556 | 0.625 |
+| knowledge-update | Latest-Fact Hit@5 | 72 | 0.8472222222222222 | 0.8611111111111112 | 0.9166666666666666 |
+| knowledge-update | MRR | 72 | 0.5338633838021093 | 0.6943834714668048 | 0.7623101934376444 |
+| knowledge-update | Stale-Fact Contamination Rate@5 | 70 | 0.7571428571428571 | 0.3142857142857143 | 0.14285714285714285 |
+| temporal-reasoning | Hit@1 | 132 | 0.9242424242424242 | 0.9696969696969697 | 0.9924242424242424 |
+| temporal-reasoning | Hit@5 | 132 | 1 | 1 | 1 |
+| temporal-reasoning | MRR | 132 | 0.9589646464646465 | 0.9835858585858586 | 0.9962121212121212 |
 
 ### LoCoMo
 
-| Subset | Metric | N | Baseline before | Baseline after | Governed before | Governed after |
-|---|---|---:|---:|---:|---:|---:|
-| single-hop | Hit@1 | 282 | 0.34397163120567376 | 0.32978723404255317 | 0.34397163120567376 | 0.35106382978723405 |
-| single-hop | Hit@5 | 282 | 0.7375886524822695 | 0.7375886524822695 | 0.7375886524822695 | 0.7375886524822695 |
-| single-hop | MRR | 282 | 0.5102195589074747 | 0.5067681573861174 | 0.5102195589074747 | 0.5173105667963549 |
-| multi-hop | Hit@1 | 320 | 0.54375 | 0.55625 | 0.54375 | 0.55625 |
-| multi-hop | Hit@5 | 320 | 0.815625 | 0.815625 | 0.815625 | 0.81875 |
-| multi-hop | MRR | 320 | 0.6685076144707084 | 0.6755370125531996 | 0.6679867811373751 | 0.6787582452837677 |
-| temporal | Hit@1 | 92 | 0.30434782608695654 | 0.30434782608695654 | 0.30434782608695654 | 0.30434782608695654 |
-| temporal | Hit@5 | 92 | 0.6195652173913043 | 0.6304347826086957 | 0.6195652173913043 | 0.6521739130434783 |
-| temporal | MRR | 92 | 0.43974691366138735 | 0.43760113445389226 | 0.43974691366138735 | 0.44450234844399605 |
-| temporal | Temporal Recall@5 | 92 | 0.4780020703933747 | 0.4847955486542443 | 0.4780020703933747 | 0.4997412008281574 |
+| Subset | Metric | N | Baseline | Governed before | Governed after |
+|---|---|---:|---:|---:|---:|
+| single-hop | Hit@1 | 282 | 0.32978723404255317 | 0.35106382978723405 | 0.5638297872340425 |
+| single-hop | Hit@5 | 282 | 0.7375886524822695 | 0.7375886524822695 | 0.8936170212765957 |
+| single-hop | MRR | 282 | 0.5067681573861174 | 0.5173105667963549 | 0.7025752796446905 |
+| multi-hop | Hit@1 | 320 | 0.55625 | 0.55625 | 0.71875 |
+| multi-hop | Hit@5 | 320 | 0.815625 | 0.81875 | 0.896875 |
+| multi-hop | MRR | 320 | 0.6755370125531996 | 0.6787582452837677 | 0.8045444743004244 |
+| temporal | Hit@1 | 92 | 0.30434782608695654 | 0.30434782608695654 | 0.41304347826086957 |
+| temporal | Hit@5 | 92 | 0.6304347826086957 | 0.6521739130434783 | 0.6739130434782609 |
+| temporal | MRR | 92 | 0.43760113445389226 | 0.44450234844399605 | 0.5395575747527239 |
+| temporal | Temporal Recall@5 | 92 | 0.4847955486542443 | 0.4997412008281574 | 0.5522774327122153 |
 
 ## Interpretation
 
-| Dataset | Documents | Topic-tagged before → after | Superseded before → after | Scored earlier cutoffs |
+| Dataset | Indexed documents before → after | Topic-tagged before → after | Superseded before → after | Scored earlier cutoffs |
 |---|---:|---:|---:|---:|
-| LongMemEval-Cleaned Oracle | 5,200 | 41 → 41 | 7 → 63 | 0 |
-| LoCoMo | 2,813 | 16 → 16 | 0 → 0 | 1 |
+| LongMemEval-Cleaned Oracle | 5,200 → 5,200 | 41 → 41 | 63 → 209 | 0 |
+| LoCoMo | 2,813 → 8,695 | 16 → 22 | 0 → 0 | 1 |
 
-Governed stale contamination fell from 50/70 to 22/70. Latest-Fact Hit@1
-increased from 22/72 to 40/72 and Hit@5 from 60/72 to 62/72. MRR exceeded
-the 0.68 acceptance threshold and remained below the 0.70 stretch target.
-Temporal-reasoning Hit@5 stayed at 1 and its MRR rose. Every reported
-LoCoMo governed metric held or improved relative to the previous run.
-The synthetic control still retrieves the older residence at its historical
-cutoff. Its current stale contamination is 0/1 with governance and 1/1
-under the baseline. The other synthetic scores are identical across runs.
+Governed stale contamination fell from 22/70 to 10/70. Latest-Fact Hit@1
+increased from 40/72 to 45/72 and Hit@5 from 62/72 to 66/72. Temporal
+Hit@5 stayed at 1, and temporal Hit@1 and MRR improved. All listed governed
+LoCoMo metrics improved. The synthetic control retrieves the old residence at
+its historical cutoff and records zero governed stale contamination at the current cutoff.
 
-LongMemEval Oracle already supplies evidence sessions, which makes its
-session-level top-five hit rate easier to saturate. LoCoMo session-level hits
-can give credit despite incomplete evidence within a session, and a multi-hop
-hit can cover only one supporting session. The adapter estimates start dates
-from session timestamps. Reporting delays can shift the estimated window.
-Overlap-based supersession and shadowing can suppress unrelated or still valid
-claims within a turn. The scores apply to these snapshots and preprocessing.
-The full JSON reports for this run are local under
-`reports/upgrade-checks/public-dataset-benchmark/`.
+LongMemEval Oracle supplies evidence sessions, which makes its session-level
+top-five hit rate easier to saturate. A LoCoMo multi-hop hit can cover only
+one supporting session. Source session dates approximate when an event took
+place. Reporting delays can weaken calendar proximity and inferred validity.
+Overlap-based supersession and shadowing can suppress unrelated or still-valid
+claims in the same turn. The scores describe these snapshots after retrieval
+tuning. The full JSON report is local at
+`reports/public-benchmark-v2.json`.
 
 ## Dataset provenance and redistribution
 

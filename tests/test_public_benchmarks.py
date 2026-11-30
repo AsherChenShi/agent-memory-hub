@@ -95,6 +95,34 @@ class PublicBenchmarksTest(unittest.TestCase):
         self.assertEqual(benchmark.score(questions[2], ["session_2", "session_1"])["temporal_recall_at_5"], 1.0)
         self.assertFalse(questions[3].gold)
 
+    def test_governed_locomo_indexes_attributed_dialogue_and_excludes_future_sessions(self):
+        _, rows = benchmark.synthetic_data()
+        row = rows[0]
+        row["conversation"]["session_1"][0]["text"] = "I painted a glockenspiel."
+        row["conversation"]["session_2"][0]["text"] = "I painted several glockenspiels."
+        source = IndexSource(
+            conversation=IndexSource(**{
+                key: [IndexSource(dia_id=turn["dia_id"], speaker=turn["speaker"], text=turn["text"])
+                      for turn in value] if isinstance(value, list) else value
+                for key, value in row["conversation"].items()
+            }),
+            session_summary=row["session_summary"],
+            observation=row["observation"],
+        )
+        docs, dialogs = benchmark.locomo_documents(source, include_dialogs=True)
+        self.assertEqual(len(docs), 6)
+        self.assertEqual(dialogs, {"D1:1": "session_1", "D2:1": "session_2"})
+        old, = (doc for doc in docs if doc.id == "s001-d-000")
+        self.assertEqual((old.speaker, old.body), ("Speaker A", "Speaker A: I painted a glockenspiel."))
+        metadata = benchmark.governed_metadata(docs)
+        early, dates = benchmark.vault_rankings(docs, [
+            ("glockenspiels", "2024-01-03"), ("8 January 2024", "2024-01-08"),
+        ], metadata=metadata, aggregate_sessions=True)
+        self.assertEqual(early[0], old.id)
+        self.assertTrue(all(ident.startswith("s001-") for ident in early))
+        sessions = {doc.id: doc.session for doc in docs}
+        self.assertEqual([sessions[ident] for ident in dates], ["session_2", "session_1"])
+
     def test_historical_lookup_recovers_old_note_and_excludes_future_note(self):
         rows, _ = benchmark.synthetic_data()
         docs = benchmark.longmemeval_documents(rows[0])
@@ -210,8 +238,9 @@ class PublicBenchmarksTest(unittest.TestCase):
         docs = benchmark.longmemeval_documents(row)
         old, _, _, new, _, question = docs
         summary = benchmark.session_context_summary(list(reversed(docs)))
-        self.assertEqual("", summary[old.id])
-        self.assertEqual("", summary[question.id])
+        self.assertIn("kiln temperature setting low", summary[old.id])
+        self.assertIn("kiln temperature setting", summary[question.id])
+        self.assertIn("set", summary[new.id].split())
         self.assertIn("kiln temperature setting", summary[new.id])
         self.assertIn("suitable", summary[new.id])
         self.assertNotIn("extraneous", summary[new.id])
@@ -238,6 +267,15 @@ class PublicBenchmarksTest(unittest.TestCase):
                       replace(new, body="Is the kiln temperature setting 325?"), replace(new, speaker=""),
                       replace(new, body=old.body)):
             self.assertNotIn("status", benchmark.governed_metadata([old, other])["a"])
+
+    def test_implicit_mutation_requires_concrete_assertions_and_shared_topic(self):
+        old = benchmark.Document("a", "early", datetime(2024, 1, 1),
+                                 "My workshop clay storage rack held 12 bins.", "I")
+        updated = benchmark.Document("b", "later", datetime(2024, 1, 2),
+                                     "I recently bought a workshop clay storage rack with 18 bins.", "I")
+        self.assertEqual("b", benchmark.governed_metadata([old, updated])["a"]["superseded_by"])
+        unrelated = replace(updated, body="I recently bought a reading chair with 3 cushions.")
+        self.assertNotIn("superseded_by", benchmark.governed_metadata([old, unrelated])["a"])
 
     def test_cli_emits_json_without_accessing_cache(self):
         with TemporaryDirectory() as directory:

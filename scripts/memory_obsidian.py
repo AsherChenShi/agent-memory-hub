@@ -14,6 +14,7 @@ import subprocess
 import time
 
 import memory_delegation
+from memory_coauthor import review_item
 from memory_conflicts import active_canonical, conflict_groups
 from memory_episodes import private_write, vault_lock
 from memory_review import active_pool, rank_candidates
@@ -818,5 +819,8 @@ def add_parser(groups):
     inspect = sub.add_parser("inspect", help="Report a memory or proposal's governance metadata as JSON")
     inspect.add_argument("id_or_path")
     inspect.add_argument("--json", action="store_true")
+    review = sub.add_parser("review-item", help="Open one Studio draft by exact ID or path")
+    review.add_argument("id_or_path")
+    review.add_argument("--json", action="store_true")
     for parser in (sync, data_parser, inspect):
         parser.add_argument("--repo", help="Repository directory for anchor checks (defaults to the vault)")

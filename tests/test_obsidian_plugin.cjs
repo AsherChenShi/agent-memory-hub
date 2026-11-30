@@ -20,6 +20,14 @@ class Element {
         this.listeners = {};
         this.dataset = {};
         this.style = {};
+        this.classList = {
+            toggle: (name, present) => {
+                const classes = new Set(this.cls.split(" "));
+                if (present) classes.add(name);
+                else classes.delete(name);
+                this.cls = [...classes].join(" ");
+            },
+        };
     }
 
     createEl(tag, options) {
@@ -37,10 +45,11 @@ class Element {
     empty() { this.children.length = 0; }
     setAttribute(key, value) { this.attr[key] = value; }
     addEventListener(event, callback) { this.listeners[event] = callback; }
-    dispatch(event) { if (!this.disabled) this.listeners[event](); }
+    dispatch(event, detail) { if (!this.disabled) this.listeners[event](detail); }
     get firstElementChild() { return this.children[0]; }
     get textContent() { return this.text + this.children.map(child => child.textContent).join(" "); }
     set innerHTML(_) { assert.fail("Vault content must be rendered as text"); }
+    set outerHTML(_) { assert.fail("Vault content must be rendered as text"); }
 
     find(predicate) {
         if (predicate(this)) return this;
@@ -168,8 +177,24 @@ function fixture() {
                 fs: { accessSync() {}, constants: { X_OK: 1 } },
                 path,
                 child_process: { execFile: (program, args, options, callback) => {
-                    state.calls.push({ program, args: Array.from(args), options });
+                    const call = { program, args: Array.from(args), options };
+                    state.calls.push(call);
                     const reply = result => queueMicrotask(() => callback(null, JSON.stringify(result), ""));
+                    const fail = message => queueMicrotask(() => callback(
+                        new Error("CLI exited"), JSON.stringify({ error: message }), "",
+                    ));
+                    const command = args.slice(1);
+                    if (command.includes("--input")) {
+                        return { stdin: {
+                            on: (event, listener) => assert.equal(event, "error"),
+                            end: (input, encoding) => {
+                                assert.equal(encoding, "utf8");
+                                call.stdin = input;
+                                assert.ok(state.studioCommand?.(command, reply, fail, JSON.parse(input)), command.join(" "));
+                            },
+                        } };
+                    }
+                    if (state.studioCommand?.(command, reply, fail)) return;
                     if (args[1] === "obsidian" && args[2] === "simulate-pack") {
                         reply(args.includes("--delegation-sensitivity") ? state.delegatedPack : state.pack);
                         return;
@@ -684,4 +709,305 @@ test("timeline filters projects and opens both lineage views", async () => {
     root.click("打开全景关系图谱");
     await turn();
     assert.equal(workspace.getLeavesOfType("graph").length, 1);
+});
+
+function studioReview(item, options = {}) {
+    return {
+        found: true, editable: true, kind: "proposal", id: item.id, path: item.path,
+        revision: "revision-1", target_path: item.approval_target, chat_history: [],
+        draft: {
+            title: item.title, type: item.type, scope: "project", project: item.project,
+            sensitivity: item.sensitivity, topic_key: "reviews/example", applies_when: "",
+            valid_from: "2026-01-01", valid_until: "", body: "Prelude\nOriginal\nClosing",
+        },
+        ...options,
+    };
+}
+
+function control(root, label) {
+    const field = root.find(node => node.attr["aria-label"] === label);
+    assert.ok(field, label);
+    return field;
+}
+
+function edit(root, label, value) {
+    const field = control(root, label);
+    field.value = value;
+    field.dispatch(field.tag === "select" ? "change" : "input");
+}
+
+function buttonNamed(root, label) {
+    const element = root.find(node => node.tag === "button" && node.text === label);
+    assert.ok(element, label);
+    return element;
+}
+
+const detailPane = root => root.find(node => node.cls === "amh-detail-pane");
+const commands = state => state.calls.map(call => call.args.slice(1));
+
+test("selects only one review detail, switches it by keyboard, and removes it when filtered out", async () => {
+    const second = { ...proposal, id: "second", title: "Second item", path: "inbox/proposals/second.md", scope: "project" };
+    const { state, root } = await openConsole(state => state.proposals = [proposal, second]);
+    const split = root.find(node => node.cls === "amh-split-layout");
+    const row = split.find(node => node.attr.role === "button" && node.textContent.includes(second.title));
+    assert.equal(row.attr["aria-pressed"], "false");
+    assert.match(detailPane(root).textContent, /评审标题/);
+    let prevented = false;
+    row.dispatch("keydown", { key: "Enter", preventDefault: () => { prevented = true; } });
+    assert.ok(prevented);
+    assert.equal(row.attr["aria-pressed"], "true");
+    assert.match(row.cls, /is-selected/);
+    assert.match(detailPane(root).textContent, /Second item/);
+    root.click("查看原文件");
+    assert.equal(state.links.at(-1)[0], second.path);
+    edit(root, "搜索记忆", "absent");
+    assert.equal(detailPane(root), undefined);
+    edit(root, "搜索记忆", "评审标题");
+    assert.match(detailPane(root).textContent, /评审标题/);
+    assert.deepEqual(commands(state), [["obsidian", "data"]]);
+});
+
+test("refines across turns, previews and undoes AI changes, then saves and approves the exact new revision", async () => {
+    const review = studioReview(proposal);
+    let saved = review;
+    let round = 0;
+    const { state, root } = await openConsole(state => {
+        state.studioCommand = (command, reply, fail, input) => {
+            if (command[1] === "review-item") reply(saved);
+            else if (command[1] === "refine") {
+                round++;
+                const expected = round === 1 ? [] : [
+                    { role: "user", content: "精炼为规则要点" }, { role: "assistant", content: "第一轮" },
+                ];
+                assert.deepEqual(input.history, expected);
+                assert.equal(input.draft.applies_when, "Manual boundary");
+                assert.equal(input.draft.valid_from, "2026-01-01");
+                assert.equal(input.draft.body, round === 1 ? review.draft.body : "Prelude\nFirst AI edit\nClosing");
+                reply({
+                    revision: saved.revision, assistant_reply: round === 1 ? "第一轮" : "第二轮",
+                    backend_used: "rule-assist", changed_fields: ["body"],
+                    draft: { ...input.draft, body: `Prelude\n${round === 1 ? "First AI edit" : "Second AI edit"}\nClosing` },
+                });
+            } else if (command[1] === "update") {
+                assert.equal(command[4], saved.revision);
+                const revision = saved.revision === "revision-1" ? "revision-2" : "revision-3";
+                const target_path = revision === "revision-3" ? "wiki/pitfalls/proposal.md" : review.target_path;
+                saved = { ...review, revision, target_path, draft: input.draft };
+                reply(saved);
+            } else if (command[1] === "approve") {
+                assert.equal(saved.draft.body, "Exact final Markdown");
+                assert.equal(saved.draft.type, "pitfall");
+                state.proposals = [];
+                reply({ ok: true });
+            } else return false;
+            return true;
+        };
+    });
+    root.click("✨ 对话改写 / 编辑定稿");
+    await turn();
+    edit(root, "适用条件", "Manual boundary");
+    root.click("精炼为规则要点");
+    assert.equal(control(root, "AI 改写指令").value, "精炼为规则要点");
+    root.click("发送给 AI 改写");
+    await turn();
+    assert.match(root.textContent, /rule-assist/);
+    assert.match(root.textContent, /已修改（未保存）/);
+    edit(root, "AI 改写指令", "继续改写");
+    control(root, "AI 改写指令").dispatch("keydown", { key: "Enter", ctrlKey: true, preventDefault() {} });
+    await turn();
+    assert.ok(root.find(node => node.dataset.diff === "del" && node.text === "- Original"));
+    assert.ok(root.find(node => node.dataset.diff === "add" && node.text === "+ Second AI edit"));
+    assert.ok(root.find(node => node.dataset.diff === "ctx" && node.text === "  Closing"));
+    const secondTurn = root.find(node => node.dataset.role === "assistant" && node.textContent.includes("第二轮"));
+    secondTurn.click("撤回此轮改写");
+    assert.equal(control(root, "正文 Markdown").value, "Prelude\nFirst AI edit\nClosing");
+    assert.doesNotMatch(root.textContent, /第二轮/);
+    root.click("保存待审稿");
+    await turn();
+    assert.ok(state.notices.includes("已保存提案修改"));
+    assert.match(root.textContent, /无未保存修改/);
+    edit(root, "正文 Markdown", "Exact final Markdown");
+    edit(root, "类型", "pitfall");
+    edit(root, "标题", "Final title");
+    root.click("保存并批准入库");
+    assert.match(state.modal.contentEl.textContent, /Final title.*wiki\/pitfalls\/proposal.md/);
+    assert.equal(state.calls.length, 6);
+    state.modal.contentEl.click("确认批准");
+    await turn();
+    assert.deepEqual(commands(state), [
+        ["obsidian", "data"],
+        ["obsidian", "review-item", proposal.path, "--json"],
+        ["proposals", "refine", proposal.id, "--input", "-", "--json"],
+        ["proposals", "refine", proposal.id, "--input", "-", "--json"],
+        ["proposals", "update", proposal.id, "--if-revision", "revision-1", "--input", "-", "--json"],
+        ["obsidian", "data"],
+        ["proposals", "update", proposal.id, "--if-revision", "revision-2", "--input", "-", "--json"],
+        ["proposals", "approve", proposal.id, "--by", "obsidian_ui", "--exact", "--if-revision", "revision-3"],
+        ["obsidian", "data"],
+    ]);
+    assert.ok(state.notices.includes("已按改写定稿批准入库"));
+    assert.equal(detailPane(root), undefined);
+});
+
+for (const [kind, item, action, label] of [
+    ["capture", capture, "promote-capture", "定稿并生成待审提案"],
+    ["canonical", privateNote, "supersede", "生成替代提案"],
+]) {
+    test(`opens the ${kind} Studio and selects the new pending proposal after ${action}`, async () => {
+        const newItem = { ...proposal, id: "new-proposal", title: "New pending proposal" };
+        const review = studioReview(item, { kind });
+        const { state, root } = await openConsole(state => {
+            state.studioCommand = (command, reply, fail, input) => {
+                if (command[1] === "review-item") reply(review);
+                else if (command[1] === "refine") {
+                    reply({ revision: review.revision, draft: { ...input.draft, body: "AI finalized Markdown" },
+                        assistant_reply: "已定稿", backend_used: "rule-assist", changed_fields: ["body"] });
+                } else if (command[1] === action) {
+                    assert.deepEqual(input.draft, { ...review.draft, body: "AI finalized Markdown" });
+                    state.proposals = [proposal, newItem];
+                    reply({ ok: true, proposal_id: newItem.id });
+                } else return false;
+                return true;
+            };
+        });
+        if (kind === "capture") {
+            root.click("外部采集 Captures");
+            root.click("对话改写并入库");
+        } else {
+            root.click("正式记忆巡检");
+            root.click("对话改写提案");
+        }
+        await turn();
+        edit(root, "AI 改写指令", "Rewrite it");
+        root.click("发送给 AI 改写");
+        await turn();
+        root.click(label);
+        await turn();
+        assert.deepEqual(commands(state).slice(1), [
+            ["obsidian", "review-item", item.path, "--json"],
+            ["proposals", "refine", item.id, "--input", "-", "--json"],
+            ["proposals", action, item.id, "--if-revision", "revision-1", "--input", "-", "--json"],
+            ["obsidian", "data"],
+        ]);
+        assert.ok(state.notices.includes(`已${kind === "capture" ? "生成待审提案" : "生成替代提案"} ${newItem.id}`));
+        assert.match(detailPane(root).textContent, /New pending proposal/);
+        assert.equal(root.find(node => node.cls.includes("is-selected")).attr["aria-pressed"], "true");
+    });
+}
+
+test("protects local edits on a revision conflict, reloads for comparison, and retries against the new revision", async () => {
+    let review = studioReview(proposal);
+    const { state, root } = await openConsole(state => {
+        state.studioCommand = (command, reply, fail, input) => {
+            if (command[1] === "review-item") reply(review);
+            else if (command[1] === "update") {
+                if (command[4] === "revision-1") fail("REVISION_CONFLICT: changed externally");
+                else reply({ ...review, revision: "revision-3", draft: input.draft });
+            } else return false;
+            return true;
+        };
+    });
+    root.click("编辑定稿");
+    await turn();
+    edit(root, "正文 Markdown", "My unsaved Markdown");
+    root.click("保存并批准入库");
+    state.modal.contentEl.click("确认批准");
+    await turn();
+    assert.match(root.find(node => node.attr.role === "alert").textContent, /草稿已保留/);
+    assert.equal(control(root, "正文 Markdown").value, "My unsaved Markdown");
+    assert.equal(commands(state).some(command => command[1] === "approve"), false);
+    assert.ok(buttonNamed(root, "💾 保存待审稿").disabled);
+    review = { ...review, revision: "revision-2", draft: { ...review.draft, body: "Externally changed" } };
+    root.click("重新加载最新文件");
+    await turn();
+    assert.equal(control(root, "正文 Markdown").value, "My unsaved Markdown");
+    assert.ok(root.find(node => node.dataset.diff === "del" && node.text === "- Externally changed"));
+    root.click("保存待审稿");
+    await turn();
+    assert.deepEqual(commands(state).slice(-2), [
+        ["proposals", "update", proposal.id, "--if-revision", "revision-2", "--input", "-", "--json"],
+        ["obsidian", "data"],
+    ]);
+});
+
+test("renders chat and diff payloads as literal text, passes input only over stdin, and clears persisted chat", async () => {
+    const payload = '<img src=x onerror="evil()"> $(false)';
+    const review = studioReview(proposal, { chat_history: [{ role: "assistant", content: "<script>previous()</script>" }] });
+    const { state, root } = await openConsole(state => {
+        state.studioCommand = (command, reply, fail, input) => {
+            if (command[1] === "review-item") reply(review);
+            else if (command.includes("--reset-history")) reply({ ok: true, chat_history: [] });
+            else if (command[1] === "refine") {
+                assert.equal(input.instruction, payload);
+                assert.equal(input.history[0].content, review.chat_history[0].content);
+                reply({ revision: review.revision, assistant_reply: payload, backend_used: "rule-assist",
+                    changed_fields: ["body"], draft: { ...review.draft, body: payload } });
+            } else return false;
+            return true;
+        };
+    });
+    root.click("编辑定稿");
+    await turn();
+    assert.match(root.textContent, /<script>previous\(\)<\/script>/);
+    edit(root, "AI 改写指令", payload);
+    root.click("发送给 AI 改写");
+    await turn();
+    assert.ok(root.find(node => node.tag === "p" && node.text === payload));
+    assert.ok(root.find(node => node.dataset.diff === "add" && node.text === "+ " + payload));
+    assert.equal(root.find(node => ["img", "script"].includes(node.tag)), undefined);
+    assert.ok(state.calls.every(call => call.options.shell === undefined && !call.args.includes(payload)));
+    assert.equal(JSON.parse(state.calls.at(-1).stdin).instruction, payload);
+    root.click("清空对话");
+    await turn();
+    assert.deepEqual(commands(state).at(-1), ["proposals", "refine", proposal.id, "--reset-history", "--json"]);
+    assert.equal(root.find(node => node.cls === "amh-chat-thread").children.length, 0);
+    root.click("还原初始稿");
+    assert.equal(control(root, "正文 Markdown").value, review.draft.body);
+});
+
+test("keeps stale Studio responses out of the selected item and displays a read-only draft", async () => {
+    const second = { ...proposal, id: "second", title: "Readonly item", path: "inbox/proposals/second.md" };
+    const deferred = {};
+    const { root } = await openConsole(state => {
+        state.proposals = [proposal, second];
+        state.studioCommand = (command, reply) => {
+            if (command[1] !== "review-item") return false;
+            deferred[command[2]] = reply;
+            return true;
+        };
+    });
+    root.click("编辑定稿");
+    root.find(node => node.attr.role === "button" && node.textContent.includes(second.title)).dispatch("click");
+    root.click("编辑定稿");
+    deferred[second.path](studioReview(second, { editable: false, readonly_reason: "Governance rule" }));
+    await turn();
+    deferred[proposal.path](studioReview(proposal));
+    await turn();
+    assert.match(detailPane(root).textContent, /Governance rule/);
+    assert.equal(control(root, "标题").value, second.title);
+    assert.equal(control(root, "正文 Markdown").readOnly, true);
+    assert.equal(root.find(node => node.text === "✨ 发送给 AI 改写"), undefined);
+});
+
+test("opens the Studio for the current indexed wiki note from the Inspector", async () => {
+    const { state, root, workspace } = await openConsole(state => {
+        state.inspections[privateNote.path] = {
+            ...privateNote, found: true, status: "active", agent_visibility: [], feedback: { helpful: 0, misleading: 0 },
+            anchor_missing: [], anchor_invalid: [], lineage: { supersedes: [], superseded_by: [] },
+        };
+        state.studioCommand = (command, reply) => {
+            if (command[1] !== "review-item") return false;
+            reply(studioReview(privateNote, { kind: "canonical" }));
+            return true;
+        };
+    });
+    await state.activateNote(privateNote.path);
+    await state.commands["open-inspector-sidebar"].callback();
+    await turn();
+    state.inspector.contentEl.click("在工作台中对话改写");
+    await turn();
+    assert.equal(workspace.getLeavesOfType(viewType).length, 1);
+    assert.equal(control(root, "标题").value, privateNote.title);
+    assert.deepEqual(commands(state).at(-1), ["obsidian", "review-item", privateNote.path, "--json"]);
+    assert.ok(buttonNamed(root, "📝 生成替代提案"));
 });

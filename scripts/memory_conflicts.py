@@ -1,9 +1,10 @@
 """Topic conflicts, validity windows, and reviewed resolution plans."""
 
+from calendar import monthrange
 from collections import Counter, defaultdict
-from datetime import date
+from datetime import date, datetime, timedelta
 import json
-from math import log
+from math import exp, log
 import re
 
 from memory_episodes import LEVELS, clean_content, digest, identifier, safe_path
@@ -32,13 +33,53 @@ CONTENT_STOP = QUERY_FUNCTION_WORDS | frozenset(
     "currently recently just still also really quite very more some any one ones there "
     "then here all up out get got like want know think thanks please".split()
 )
-HISTORICAL_OR_MULTI_QUERY = re.compile(
-    r"\b(?:when\b|what (?:date|day|month|year|all|activities|hobbies|books|movies|places|events|things|items|countries|cities)\b"
-    r"|which (?:books|movies|places|events|activities|cities|countries|items|ones|things)\b"
-    r"|how (?:long|many (?:days|weeks|months|years))\b|which .* (?:first|last|earlier|later)\b"
-    r"|first time\b|initial(?:ly)?\b|original(?:ly)?\b|previous(?:ly)?\b|former(?:ly)?\b"
-    r"|used to\b|before\b|after\b|between\b|prior to\b|order\b|both\b|all the\b)", re.I,
+PRESENT_STATE_CUE = re.compile(
+    r"\b(?:right now|currently|these days|at present|so far|to date|in total|up to now|as of now|"
+    r"my (?:current|new|latest|updated))\b|"
+    r"\bwhat day of the week (?:do|does)\b|"
+    r"\bhow long (?:have|has)\b(?:(?!\bsince\b)[^?])*\b(?:been|had)\b|"
+    r"\b(?:what|where|who|which|how (?:many|much|often))\b[^?]*"
+    r"\b(?:now|currently|these days|at present|so far|to date)\s*\??$", re.I,
 )
+COMPARISON_OR_DELTA_CUE = re.compile(
+    r"\b(?:how (?:much|many) (?:more|fewer|less|longer|faster)|change(?:d)? from|"
+    r"compared (?:to|with)|difference between|before and after|both)\b", re.I,
+)
+OFFSET_NUMBERS = dict(zip(
+    "one two three four five six seven eight nine ten eleven twelve".split(), range(1, 13),
+))
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+RELATIVE_PAST = re.compile(
+    rf"\b(?:(?P<count>[0-9]+|{'|'.join(OFFSET_NUMBERS)})\s+"
+    r"(?P<unit>day|week|month|year)s?\s+ago|"
+    r"(?P<yesterday>yesterday)|(?:past|last) (?P<period>weekend|week|month|year)|"
+    rf"last (?P<weekday>{'|'.join(WEEKDAYS)}))\b", re.I,
+)
+HISTORICAL_OR_MULTI_QUERY = re.compile(
+    r"\b(?:how (?:long|many (?:days|weeks|months|years))|what (?:date|day|month|year)|"
+    r"when (?:did|was|were|have|had)|in what order|chronolog(?:y|ical(?:ly)?)|"
+    r"(?:which|who) [^?]*\b(?:first|last|earlier|later|oldest)|the (?:earliest|oldest)|"
+    r"first time|initial(?:ly)?|original(?:ly)?|previous(?:ly)?|former(?:ly)?|used to|"
+    r"prior to|last time|both)\b|"
+    r"\b(?:between\b[^?]+\band|(?:the )?order (?:of|in which|did|were|was)|"
+    r"(?:what|which) (?:happened|occurred) (?:before|after|when))\b|"
+    r"\b(?:in|during|since|until|before|after|from|through)\s+(?:"
+    r"20[0-9]{2}|19[0-9]{2}|january|february|march|april|may|june|"
+    r"july|august|september|october|november|december)\b|"
+    r"\b(?:on|during)\s+(?:[a-z][\w'’-]*\s+){1,4}day\b", re.I,
+)
+STATE_CHANGE_CUE = re.compile(
+    r"\b(?:switched|moved|now|currently|up to|making it|per week|times a week|"
+    r"instead of|no longer|promoted|pre[- ]?approved|bumped|increased|decreased|changed)\b", re.I,
+)
+STATE_QUANTITY = re.compile(
+    r"\$|\b(?:[0-9]+|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|once|twice)\b", re.I,
+)
+NAMED_ENTITY = re.compile(
+    r"\b[A-Z][a-z]+(?:[ -][A-Z][a-z]+)+\b|(?<=[a-z] )\b(?:[A-Z][a-z]{2,}|[A-Z]{2,})\b",
+)
+QUANTITY_QUERY = re.compile(r"\bhow (?:many|much|often|long)\b", re.I)
 ASSERTION_BOUNDARY = re.compile(r"(?<=[!?;])\s*|(?<=\.)\s+|\n+")
 
 
@@ -115,7 +156,71 @@ def episodic_metadata(meta):
 
 
 def is_historical_or_multi_query(query: str, *, explicit_as_of: bool = False) -> bool:
-    return explicit_as_of or bool(HISTORICAL_OR_MULTI_QUERY.search(query))
+    if explicit_as_of or COMPARISON_OR_DELTA_CUE.search(query) or RELATIVE_PAST.search(query):
+        return True
+    if PRESENT_STATE_CUE.search(query):
+        return False
+    return bool(HISTORICAL_OR_MULTI_QUERY.search(query))
+
+
+def calendar_window(query, reference_date):
+    """Resolve a past offset against the caller's calendar date."""
+    match = RELATIVE_PAST.search(query)
+    if not match or not reference_date:
+        return None
+    ref = date.fromisoformat(reference_date) if isinstance(reference_date, str) else reference_date
+    if isinstance(ref, datetime):
+        ref = ref.date()
+    count = (match["count"] or "one").lower()
+    if count.isdecimal():
+        count = count.lstrip("0") or "0"
+        if len(count) > 7:
+            return None
+        offset = int(count)
+    else:
+        offset = OFFSET_NUMBERS[count]
+    unit = (match["unit"] or match["period"] or "day").lower()
+    try:
+        if match["weekday"]:
+            weekday = WEEKDAYS.index(match["weekday"].lower())
+            target = ref - timedelta(days=(ref.weekday() - weekday) % 7 or 7)
+            return target, target
+        if unit == "day":
+            target = ref - timedelta(days=offset)
+            return target, target
+        if unit == "weekend":
+            sunday = ref - timedelta(days=ref.weekday() + 1)
+            return sunday - timedelta(days=1), sunday
+        if unit == "week":
+            target = ref - timedelta(weeks=offset)
+            if match["count"]:
+                return target, target
+            monday = target - timedelta(days=target.weekday())
+            return monday, monday + timedelta(days=6)
+        if unit == "month":
+            year, month = divmod(ref.year * 12 + ref.month - 1 - offset, 12)
+            month += 1
+            end = monthrange(year, month)[1]
+            if match["count"]:
+                target = date(year, month, min(ref.day, end))
+                return target, target
+            return date(year, month, 1), date(year, month, end)
+        year = ref.year - offset
+        if match["count"]:
+            target = date(year, ref.month, min(ref.day, monthrange(year, ref.month)[1]))
+            return target, target
+        return date(year, 1, 1), date(year, 12, 31)
+    except (ValueError, OverflowError):
+        return None
+
+
+def calendar_bonus(value, window):
+    if not value or not window:
+        return 0.0
+    observed = date.fromisoformat(value)
+    start, end = window
+    distance = max((start - observed).days, (observed - end).days, 0)
+    return 0.40 * exp(-distance / 7.0)
 
 
 def stem_lite(word):
@@ -123,9 +228,16 @@ def stem_lite(word):
         return word
     if len(word) > 4 and word.endswith(("ies", "ied")):
         return word[:-3] + "y"
+    if len(word) > 4 and word.endswith("es") and word[:-2].endswith(("ch", "sh", "ss", "x", "z")):
+        return word[:-2]
+    if word.endswith("s") and word.endswith(("ss", "us", "is")):
+        return word
     for suffix in ("ing", "ed", "s"):
         if len(word) - len(suffix) >= 3 and word.endswith(suffix):
-            return word[:-len(suffix)]
+            root = word[:-len(suffix)]
+            if suffix in ("ing", "ed") and root[-1] == root[-2] and root[-1] in "bdfgmnprt":
+                root = root[:-1]
+            return root
     return word
 
 
@@ -148,9 +260,20 @@ def assertion_sentences(text):
             if sentence.strip() and not sentence.rstrip().endswith("?")]
 
 
-def rank_and_shadow_episodic(items, query: str, *, explicit_as_of: bool = False):
+def informative_assertion(sentences):
+    return any(STATE_QUANTITY.search(sentence) or STATE_CHANGE_CUE.search(sentence)
+               or NAMED_ENTITY.search(sentence) for sentence in sentences)
+
+
+def stem_pairs(stems):
+    return set(zip(stems, stems[1:]))
+
+
+def rank_and_shadow_episodic(items, query: str, *, explicit_as_of: bool = False, reference_date=None):
     """Prefer relevant recent evidence and hide overlapping earlier observations."""
-    if not query.strip() or is_historical_or_multi_query(query, explicit_as_of=explicit_as_of):
+    historical = is_historical_or_multi_query(query, explicit_as_of=explicit_as_of)
+    window = calendar_window(query, reference_date)
+    if not query.strip() or (historical and window is None):
         return items, {}
     fixed, episodes = [], []
     for item in items:
@@ -163,7 +286,9 @@ def rank_and_shadow_episodic(items, query: str, *, explicit_as_of: bool = False)
     full_stems = [stems | content_stems(item.get("summary") or "")
                   for item, stems in zip(episodes, body_stems)]
     idf = corpus_idf(full_stems)
-    query_stems = content_stems(query)
+    query_sequence = [stem_lite(word) for word in content_words(query)]
+    query_stems = set(query_sequence)
+    pairs = stem_pairs(query_sequence)
     unseen_idf = 1 + log(1 + len(episodes))
 
     def weight(stems):
@@ -175,36 +300,65 @@ def rank_and_shadow_episodic(items, query: str, *, explicit_as_of: bool = False)
     max_bm = max(bm) or 1.0
     dates = sorted({item["valid_from"] for item in episodes if item.get("valid_from")})
     date_pos = {day: rank / max(1, len(dates) - 1) for rank, day in enumerate(dates)}
+    assertions = [assertion_sentences(body) for body in bodies]
+    concrete = [informative_assertion(sentences) for sentences in assertions]
+    asks_quantity = QUANTITY_QUERY.search(query) is not None
+    session_positions = {}
+    for item in sorted(episodes, key=lambda item: item["id"]):
+        positions = session_positions.setdefault(item["session_id"], {})
+        positions[item["id"]] = len(positions)
     scores = []
     for idx, item in enumerate(episodes):
         bm_norm = bm[idx] / max_bm
         body_ratio = weight(query_stems & body_stems[idx]) / query_weight
         full_ratio = weight(query_stems & full_stems[idx]) / query_weight
-        score = 0.45 * bm_norm + 0.40 * body_ratio + 0.15 * full_ratio
+        bonus = calendar_bonus(item.get("valid_from"), window)
+        if historical:
+            scores.append(0.16 * bm_norm + bonus)
+            continue
+        sentences = [[stem_lite(word) for word in content_words(sentence)]
+                     for sentence in ASSERTION_BOUNDARY.split(bodies[idx])]
+        dense_ratio = max((weight(query_stems.intersection(sentence)) / query_weight
+                           for sentence in sentences), default=0.0)
+        found_pairs = set().union(*(stem_pairs(sentence) for sentence in sentences))
+        pair_ratio = len(pairs & found_pairs) / max(1, len(pairs))
+        score = (0.31 * bm_norm + 0.25 * body_ratio + 0.24 * full_ratio
+                 + 0.14 * dense_ratio + 0.06 * pair_ratio + bonus)
         if item.get("authority_level") == "trusted_source":
-            score += 0.30 if assertion_sentences(bodies[idx]) else 0.10
+            score += 0.30 if assertions[idx] else 0.04
+            if concrete[idx] and full_ratio:
+                positions = session_positions[item["session_id"]]
+                score += 0.18 + 0.08 * positions[item["id"]] / max(1, len(positions) - 1)
+                if asks_quantity and any(STATE_QUANTITY.search(sentence) for sentence in assertions[idx]):
+                    score += 0.08
+            if assertions[idx] and "?" in bodies[idx]:
+                score -= 0.05
         if full_ratio >= 0.20 or bm_norm >= 0.30:
             score += 0.32 * date_pos.get(item.get("valid_from"), 0.0)
         scores.append(score)
 
     order = sorted(range(len(episodes)), key=lambda idx: -scores[idx])
-    kept, overrides = [], {}
+    if historical:
+        return fixed + [episodes[idx] for idx in order], {}
+    successors = [idx for idx in order
+                  if episodes[idx].get("authority_level") == "trusted_source" and assertions[idx]]
+    overrides = {}
     for idx in order:
         item = episodes[idx]
         old_query = query_stems & full_stems[idx]
-        for newer in kept:
+        for newer in successors:
             successor = episodes[newer]
-            if (successor.get("authority_level") != "trusted_source"
-                    or successor["session_id"] == item["session_id"]
+            if (successor["session_id"] == item["session_id"]
                     or (successor.get("valid_from") or "") <= (item.get("valid_from") or "")):
                 continue
             shared = full_stems[idx] & full_stems[newer]
-            if ((len(shared) >= 2 and weight(shared) >= 0.18 * min(doc_weights[idx], doc_weights[newer]))
-                    or (shared and old_query and old_query <= full_stems[newer])):
+            covers_old_query = shared and old_query and old_query <= full_stems[newer]
+            successor_relevant = scores[newer] >= scores[idx] or (concrete[newer] and query_stems & full_stems[newer])
+            relevant_overlap = (successor_relevant and len(shared) >= 2
+                                and weight(shared) >= 0.15 * min(doc_weights[idx], doc_weights[newer]))
+            if covers_old_query or relevant_overlap:
                 overrides[item["id"]] = "superseded_by_newer_evidence"
                 break
-        else:
-            kept.append(idx)
     return fixed + [episodes[idx] for idx in order], overrides
 
 

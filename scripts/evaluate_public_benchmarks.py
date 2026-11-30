@@ -7,6 +7,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
+from functools import lru_cache
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -131,6 +132,10 @@ MUTATION_CUE = re.compile(
     r"updated (?:to|from)|moved (?:to|from)|relocated|increased (?:to|from)|"
     r"decreased (?:to|from)|(?:now|currently) (?:have|use|take|pay|own|live|work|do|[a-z]+ing))\b", re.I,
 )
+IMPLICIT_MUTATION_CUE = re.compile(
+    r"\b(?:now|recently|actually|lately|just|finally|already|ended up|decided to|started|finished|"
+    r"bought|got|switched|changed|moved)\b", re.I,
+)
 SCALAR = re.compile(rf"(?<!\w)(?:\d+(?:[,:.]\d+)*|{'|'.join(NUMBER_WORDS)})(?!\w)", re.I)
 TURN_ID = re.compile(r"s\d+-t\d+")
 
@@ -245,7 +250,7 @@ def longmemeval_question(row, documents):
     return Question(category, row["question"], question_cutoff(row["question"], horizon), gold, stale)
 
 
-def locomo_documents(row):
+def locomo_documents(row, *, include_dialogs=False):
     documents, dialogs = [], {}
     section = row["conversation"]
     for session in sorted((key for key in section if SESSION.fullmatch(key)), key=lambda key: int(key[8:])):
@@ -253,8 +258,13 @@ def locomo_documents(row):
         prefix = f"s{int(session[8:]):03d}"
         summary = row["session_summary"][f"{session}_summary"]
         documents.append(Document(f"{prefix}-summary", session, recorded, summary))
-        for turn in section[session]:
+        for index, turn in enumerate(section[session]):
             dialogs[turn["dia_id"]] = session
+            if include_dialogs:
+                speaker = turn["speaker"]
+                documents.append(Document(
+                    f"{prefix}-d-{index:03d}", session, recorded, f"{speaker}: {turn['text']}", speaker,
+                ))
         speakers = row["observation"][f"{session}_observation"]
         for number, speaker in enumerate(sorted(speakers)):
             for index, (body, _) in enumerate(speakers[speaker]):
@@ -408,7 +418,7 @@ def has_turn_stream(documents):
     return any(TURN_ID.fullmatch(doc.id) for doc in documents)
 
 
-def session_context_summary(documents):
+def session_context_summary(documents, *, include_topics=True):
     """Build a source-only search summary from the local conversational context."""
     if not has_turn_stream(documents):
         return {}
@@ -418,6 +428,10 @@ def session_context_summary(documents):
     summaries = {}
     for turns in sessions.values():
         turns.sort(key=lambda doc: (doc.recorded, doc.id))
+        speaker_topics = defaultdict(dict)
+        for doc in turns:
+            if doc.speaker:
+                speaker_topics[doc.speaker].update(dict.fromkeys(memory_conflicts.content_words(doc.body)))
         for pos, doc in enumerate(turns):
             neighbors = []
             if pos >= 1:
@@ -426,8 +440,12 @@ def session_context_summary(documents):
                 neighbors.append(turns[pos - 2].body)
             if doc.speaker == "I" and pos + 1 < len(turns) and not turns[pos + 1].speaker:
                 neighbors.append(turns[pos + 1].body[:160])
-            words = dict.fromkeys(memory_conflicts.content_words(" ".join(neighbors)))
-            summaries[doc.id] = " ".join(list(words)[:24])
+            words = list(dict.fromkeys(memory_conflicts.content_words(" ".join(neighbors))))[:24]
+            if include_topics:
+                topics = list(speaker_topics.get(doc.speaker, ()))[:32]
+                stems = (memory_conflicts.stem_lite(word) for word in (*words, *topics))
+                words = dict.fromkeys((*words, *topics, *stems))
+            summaries[doc.id] = " ".join(words)
     return summaries
 
 
@@ -449,6 +467,8 @@ def consolidate_session_mutations(documents, metadata):
     idf = memory_conflicts.corpus_idf(full)
     scalars = [scalar_values(text) for text in assertions]
     cues = [bool(MUTATION_CUE.search(text)) for text in assertions]
+    implicit = [bool(IMPLICIT_MUTATION_CUE.search(text)) for text in assertions]
+    concrete = [memory_conflicts.informative_assertion([text]) for text in assertions]
 
     def weight(stems):
         return sum(idf[stem] for stem in sorted(stems))
@@ -472,7 +492,9 @@ def consolidate_session_mutations(documents, metadata):
             scalar_changed = (scalars[idx] and scalars[later] and scalars[idx] != scalars[later])
             scalar_match = (scalar_changed and len(shared_body) >= 2
                             and weight(shared_body) >= 0.28 * min(body_weights[idx], body_weights[later]))
-            if (mutation or scalar_match) and shared_weight > best:
+            implicit_match = (implicit[later] and concrete[idx] and concrete[later] and len(shared_full) >= 3
+                              and shared_weight >= 0.28 * min(full_weights[idx], full_weights[later]))
+            if (mutation or scalar_match or implicit_match) and shared_weight > best:
                 best, successor = shared_weight, new
         if successor is not None:
             record_supersession(metadata, old.id, successor.id, successor.recorded.date())
@@ -536,14 +558,70 @@ def governed_metadata(documents):
     return metadata
 
 
-def vault_rankings(documents, queries, *, metadata=None):
+def locomo_representation(ident):
+    if ident.endswith("-summary"):
+        return "summary"
+    return "dialogue" if "-d-" in ident else "observation"
+
+
+def rank_sessions(items, text, passage_stems, idf, cutoff):
+    """Combine the best passage, cross-representation support and additional facets."""
+    sequence = [memory_conflicts.stem_lite(word) for word in memory_conflicts.content_words(text)]
+    query = set(sequence)
+    query_pairs = memory_conflicts.stem_pairs(sequence)
+
+    def weight(stems):
+        return sum(idf.get(stem, 1.0) for stem in sorted(stems))
+
+    query_weight = weight(query) or 1.0
+    max_bm = max((-(item.get("_bm25_score") or 0.0) for item in items), default=0.0) or 1.0
+    window = memory_conflicts.calendar_window(text, cutoff)
+    sessions = defaultdict(list)
+    for item in items:
+        ident = item["id"]
+        stems, pairs = passage_stems[ident]
+        facets = query & stems
+        coverage = weight(facets) / query_weight
+        ordered = len(query_pairs & pairs) / max(1, len(query_pairs))
+        bm = -(item.get("_bm25_score") or 0.0) / max_bm
+        strength = 0.51 * bm + 0.42 * coverage + 0.07 * ordered
+        sessions[item["session_id"]].append((strength, ident, facets, item["valid_from"]))
+
+    def session_score(passages):
+        passages.sort(key=lambda passage: (-passage[0], passage[1]))
+        peak, representative, facets, observed = passages[0]
+        best_by_representation = {}
+        for strength, ident, _, _ in passages:
+            best_by_representation.setdefault(locomo_representation(ident), strength)
+        corroboration = max((strength for kind, strength in best_by_representation.items()
+                             if kind != locomo_representation(representative)), default=0.0)
+        other_facets = set().union(*(passage[2] for passage in passages[:5])) - facets
+        score = peak + 0.15 * corroboration + 0.17 * weight(other_facets) / query_weight
+        return score + memory_conflicts.calendar_bonus(observed, window), representative
+
+    return [ident for _, ident in sorted(map(session_score, sessions.values()),
+                                         key=lambda result: (-result[0], result[1]))]
+
+
+def vault_rankings(documents, queries, *, metadata=None, aggregate_sessions=False):
     if not documents or not queries:
         return [[] for _ in queries]
     latest_doc_day = max(day(doc.recorded) for doc in documents)
     turn_stream = metadata is not None and has_turn_stream(documents)
     summaries = session_context_summary(documents) if turn_stream else {}
+    lexical_context = session_context_summary(documents, include_topics=False) if turn_stream else {}
+    passage_stems = {}
+    cutoff_idf = {}
+    if aggregate_sessions:
+        for doc in documents:
+            stems = [memory_conflicts.stem_lite(word) for word in memory_conflicts.content_words(doc.body)]
+            passage_stems[doc.id] = set(stems), memory_conflicts.stem_pairs(stems)
+    expand_stems = metadata is not None
     with TemporaryDirectory(prefix="memory-public-benchmark-") as directory:
         mcp = load_mcp(Path(directory))
+        # This private, short-lived vault has no concurrent policy writers.
+        # Reuse its resolved emergency state while authorizing indexed rows.
+        mcp.emergency_state = lru_cache(maxsize=1)(mcp.emergency_state)
         with closing(mcp.connect_db()) as conn:
             mcp.init_db(conn)
             for doc in documents:
@@ -553,27 +631,41 @@ def vault_rankings(documents, queries, *, metadata=None):
                     fields["summary"] = "Conversation evidence"
                 elif turn_stream:
                     fields.update(authority_level="trusted_source" if doc.speaker else "inferred",
-                                  session_id=doc.session, summary=summaries[doc.id])
+                                  session_id=doc.session, summary=lexical_context[doc.id])
+                elif aggregate_sessions:
+                    fields.update(session_id=doc.session, summary=doc.recorded.strftime("%d %B %Y %Y-%m-%d"))
                 write_note(mcp, "wiki/decisions", doc.id, "Conversation evidence", doc.body,
                            type="knowledge_node", **fields)
                 path = mcp.ROOT / "wiki/decisions" / f"{doc.id}.md"
-                mcp.index_file(conn, path)
+                mcp.index_file(conn, path, expand_stems=expand_stems)
             conn.commit()
             rankings = []
             for text, cutoff in queries:
                 args = {"query": text, "status": "active" if metadata is None else None, "limit": 100}
-                if not mcp.safe_fts_query(text):
+                if not mcp.safe_fts_query(text, expand_stems=expand_stems):
                     rankings.append([])
                     continue
                 as_of = cutoff if metadata is not None else None
                 explicit_as_of = bool(AS_OF.search(text)) or cutoff < latest_doc_day
                 span = turn_stream and not explicit_as_of and memory_conflicts.is_historical_or_multi_query(text)
-                result = mcp.search_candidates(conn, args, as_of=None if span else as_of, include_superseded=span)
+                result = mcp.search_candidates(conn, args, as_of=as_of, include_superseded=span,
+                                               expand_stems=expand_stems)
+                if aggregate_sessions:
+                    if cutoff not in cutoff_idf:
+                        cutoff_idf[cutoff] = memory_conflicts.corpus_idf([
+                            passage_stems[doc.id][0] for doc in documents if day(doc.recorded) <= cutoff
+                        ])
+                    rankings.append(rank_sessions(result["items"], text, passage_stems, cutoff_idf[cutoff], cutoff))
+                    continue
                 overrides, conflicts = {}, {}
                 if metadata is not None:
                     overrides, conflicts = mcp.memory_conflicts.adjudicate(result["items"])
-                if turn_stream and not explicit_as_of and not span:
-                    result["items"], shadowed = memory_conflicts.rank_and_shadow_episodic(result["items"], text)
+                if turn_stream:
+                    for item in result["items"]:
+                        item["summary"] = summaries[item["id"]]
+                    result["items"], shadowed = memory_conflicts.rank_and_shadow_episodic(
+                        result["items"], text, explicit_as_of=explicit_as_of, reference_date=cutoff,
+                    )
                     overrides.update(shadowed)
                 # Keep production ordering and peer grouping. Process further pages
                 # only to compute full-rank MRR for corpora larger than the CLI cap.
@@ -608,23 +700,25 @@ def evaluate(groups):
     totals = defaultdict(lambda: {"questions": 0, "scored": 0, "stale_scored": 0,
                                   "baseline": defaultdict(list), "governed": defaultdict(list)})
     coverage = dict(documents=0, topic_tagged=0, superseded=0, scored_earlier_cutoffs=0)
-    for documents, questions in groups:
+    for documents, governed_documents, questions in groups:
         for question in questions:
             group = totals[question.category]
             group["questions"] += 1
             group["scored"] += bool(question.gold)
             group["stale_scored"] += bool(question.stale)
         scorable = [question for question in questions if question.gold]
-        sessions = {doc.id: doc.session for doc in documents}
+        sessions = {doc.id: doc.session for doc in governed_documents}
         queries = [(question.text, question.as_of) for question in scorable]
-        metadata = governed_metadata(documents)
+        aggregate_sessions = governed_documents is not documents
+        metadata = governed_metadata(governed_documents)
         latest = max(day(doc.recorded) for doc in documents)
-        coverage["documents"] += len(documents)
+        coverage["documents"] += len(governed_documents)
         coverage["topic_tagged"] += sum("topic_key" in item or "topic_keys" in item for item in metadata.values())
         coverage["superseded"] += sum(item.get("status") == "superseded" for item in metadata.values())
         coverage["scored_earlier_cutoffs"] += sum(cutoff < latest for _, cutoff in queries)
-        for variant, overlay in (("baseline", None), ("governed", metadata)):
-            rankings = vault_rankings(documents, queries, metadata=overlay)
+        for variant, source, overlay in (("baseline", documents, None), ("governed", governed_documents, metadata)):
+            rankings = vault_rankings(source, queries, metadata=overlay,
+                                      aggregate_sessions=aggregate_sessions and overlay is not None)
             for question, ranking in zip(scorable, rankings):
                 if question.category != "knowledge-update":
                     ranking = list(dict.fromkeys(sessions[ident] for ident in ranking))
@@ -641,14 +735,15 @@ def longmemeval_groups(rows):
     for row in rows:
         if row["question_type"] in LONGMEMEVAL:
             documents = longmemeval_documents(row)
-            yield documents, [longmemeval_question(row, documents)]
+            yield documents, documents, [longmemeval_question(row, documents)]
 
 
 def locomo_groups(rows):
     for row in rows:
         documents, dialogs = locomo_documents(row)
         recorded = max(doc.recorded for doc in documents)
-        yield documents, list(locomo_questions(row, dialogs, recorded))
+        governed, _ = locomo_documents(row, include_dialogs=True)
+        yield documents, governed, list(locomo_questions(row, dialogs, recorded))
 
 
 def synthetic_data():

@@ -100,6 +100,7 @@ NESTED_EXCLUDED_DIRS = EXCLUDED_DIRS - {"packs"}
 
 INDEX_EXTENSIONS = {".md", ".yaml", ".yml"}
 EVIDENCE_INDEX_VERSION = 3
+STEM_INDEX_VERSION = 4
 MISLEADING_THRESHOLD = 2
 FEEDBACK_SIGNALS = ("helpful", "misleading")
 
@@ -1305,6 +1306,11 @@ def init_db(conn: sqlite3.Connection) -> None:
           path UNINDEXED
         );
 
+        CREATE VIRTUAL TABLE IF NOT EXISTS memory_stems_fts USING fts5(
+          stems,
+          memory_id UNINDEXED
+        );
+
         CREATE TABLE IF NOT EXISTS memory_feedback (
           memory_id TEXT PRIMARY KEY,
           helpful INTEGER NOT NULL DEFAULT 0,
@@ -1330,11 +1336,19 @@ def remove_memory_for_path(conn: sqlite3.Connection, relative_path: str) -> None
     row = conn.execute("SELECT id FROM memories WHERE path = ?", (relative_path,)).fetchone()
     if row:
         conn.execute("DELETE FROM memory_fts WHERE memory_id = ?", (row["id"],))
+        conn.execute("DELETE FROM memory_stems_fts WHERE memory_id = ?", (row["id"],))
     conn.execute("DELETE FROM memories WHERE path = ?", (relative_path,))
     conn.execute("DELETE FROM files WHERE path = ?", (relative_path,))
 
 
-def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool = False) -> bool:
+def fts_stems(title, body):
+    stems = dict.fromkeys(stem for word in memory_conflicts.content_words(f"{title} {body}")
+                          if (stem := memory_conflicts.stem_lite(word)) != word)
+    return " ".join(stems)
+
+
+def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool = False,
+               expand_stems: bool = True) -> bool:
     relative_path = rel_path(path)
     if memory_workboard.is_workboard_path(ROOT, path):
         remove_memory_for_path(conn, relative_path)
@@ -1467,6 +1481,9 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
         "INSERT INTO memory_fts (title, summary, body, memory_id, path) VALUES (?, ?, ?, ?, ?)",
         (title, fts_summary, fts_body, memory_id, relative_path),
     )
+    if expand_stems and sensitivity != "secret":
+        conn.execute("INSERT INTO memory_stems_fts (stems, memory_id) VALUES (?, ?)",
+                     (fts_stems(title, stored_body), memory_id))
     conn.execute(
         """
         INSERT OR REPLACE INTO files (
@@ -1497,7 +1514,15 @@ def _refresh_index() -> Dict[str, Any]:
     conn = connect_db()
     init_db(conn)
     replay_memory_feedback(conn)
-    backfill_metadata = conn.execute("PRAGMA user_version").fetchone()[0] < EVIDENCE_INDEX_VERSION
+    index_version = conn.execute("PRAGMA user_version").fetchone()[0]
+    backfill_metadata = index_version < EVIDENCE_INDEX_VERSION
+    backfill_stems = index_version < STEM_INDEX_VERSION
+    if backfill_stems:
+        conn.execute("DELETE FROM memory_stems_fts")
+        rows = conn.execute("SELECT id, title, body FROM memories WHERE sensitivity <> 'secret'").fetchall()
+        conn.executemany("INSERT INTO memory_stems_fts (stems, memory_id) VALUES (?, ?)", (
+            (fts_stems(title, body), ident) for ident, title, body in rows
+        ))
     seen = set()
     indexed = 0
     skipped = 0
@@ -1524,8 +1549,8 @@ def _refresh_index() -> Dict[str, Any]:
         remove_memory_for_path(conn, missing)
         removed += 1
 
-    if backfill_metadata:
-        conn.execute(f"PRAGMA user_version = {EVIDENCE_INDEX_VERSION}")
+    if backfill_stems:
+        conn.execute(f"PRAGMA user_version = {STEM_INDEX_VERSION}")
     conn.commit()
     total = conn.execute("SELECT COUNT(*) AS count FROM memories").fetchone()["count"]
     conn.close()
@@ -1906,7 +1931,7 @@ def row_to_item(row: sqlite3.Row, agent: str, include_body: bool = False,
 QUERY_FUNCTION_WORDS = memory_conflicts.QUERY_FUNCTION_WORDS
 
 
-def fts_terms(query: str) -> List[str]:
+def fts_terms(query: str, *, expand_stems: bool = True) -> List[str]:
     raw = re.findall(r"[\w\u4e00-\u9fff]+", query, flags=re.UNICODE)
     content, func, seen = [], [], set()
     for word in raw:
@@ -1915,11 +1940,17 @@ def fts_terms(query: str) -> List[str]:
             continue
         seen.add(folded)
         (func if folded in QUERY_FUNCTION_WORDS else content).append(word)
-    return (content + func)[:24]
+    surface = (content + func)[:24]
+    if not expand_stems:
+        return surface
+    variants = dict.fromkeys(stem for word in content[:24]
+                             if (stem := memory_conflicts.stem_lite(word.casefold())) not in seen
+                             and stem != word.casefold())
+    return (surface[:len(content)] + list(variants) + surface[len(content):])[:32]
 
 
-def safe_fts_query(query: str) -> str:
-    return " OR ".join(f'"{term}"' for term in fts_terms(query))
+def safe_fts_query(query: str, *, expand_stems: bool = True) -> str:
+    return " OR ".join(f'"{term}"' for term in fts_terms(query, expand_stems=expand_stems))
 
 
 def apply_filters(row: sqlite3.Row, filters: Dict[str, Any]) -> bool:
@@ -1959,16 +1990,18 @@ def search_memories(args: Dict[str, Any], *, record_hashes: bool = False, as_of:
     overrides, conflicts = memory_conflicts.adjudicate(
         item for item in result["items"] if item["status"] == "active" or as_of is not None
     )
-    if as_of is None and not memory_delegation.active.get():
+    if not memory_delegation.active.get():
         ranked, shadowed = memory_conflicts.rank_and_shadow_episodic(
             [item for item in result["items"] if item["id"] not in overrides], result["query"],
+            explicit_as_of=as_of is not None, reference_date=as_of or dt.date.today(),
         )
         result["items"] = ranked + [item for item in result["items"] if item["id"] in overrides]
         overrides.update(shadowed)
     return finish_search(result, args, overrides, conflicts)
 
 
-def search_candidates(conn, args, *, record_hashes=False, as_of=None, include_superseded=False):
+def search_candidates(conn, args, *, record_hashes=False, as_of=None, include_superseded=False,
+                      expand_stems=True):
     agent = str(args.get("agent") or "codex")
     query = str(args.get("query") or "").strip()
     explain = truthy(args.get("explain"))
@@ -1998,8 +2031,33 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, include_su
         where.append("m.status IN ('active', 'superseded', 'recalled')")
     elif include_superseded:
         where.append("m.status IN ('active', 'superseded')")
-    fts_query = safe_fts_query(query)
-    if fts_query:
+    terms = fts_terms(query, expand_stems=expand_stems)
+    fts_query = " OR ".join(f'"{term}"' for term in terms)
+    stem_query = " OR ".join(f'"{term}"' for term in dict.fromkeys(
+        memory_conflicts.stem_lite(word) for word in memory_conflicts.content_words(" ".join(terms))
+    )) if expand_stems else ""
+    prefix = ""
+    if stem_query:
+        # Score variants separately so unrelated stem terms do not change
+        # surface BM25 through document length normalization.
+        prefix = """
+            WITH surface AS (
+                SELECT memory_id, bm25(memory_fts) AS score FROM memory_fts
+                WHERE memory_fts MATCH ? LIMIT -1
+            ), morphology AS (
+                SELECT memory_id, bm25(memory_stems_fts) AS score FROM memory_stems_fts
+                WHERE memory_stems_fts MATCH ? LIMIT -1
+            ), hits AS (
+                SELECT memory_id FROM surface UNION SELECT memory_id FROM morphology
+            )
+        """
+        params[:0] = [fts_query, stem_query]
+        source = ("hits JOIN memories m ON m.id = hits.memory_id "
+                  "LEFT JOIN surface ON surface.memory_id = hits.memory_id "
+                  "LEFT JOIN morphology ON morphology.memory_id = hits.memory_id")
+        score = "coalesce(surface.score, 0) + 0.35 * coalesce(morphology.score, 0)"
+        order = "m.path" if memory_delegation.active.get() else "bm25_score, m.path"
+    elif fts_query:
         where.insert(0, "memory_fts MATCH ?")
         params.insert(0, fts_query)
         source = "memory_fts f JOIN memories m ON m.id = f.memory_id"
@@ -2011,7 +2069,7 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, include_su
         if as_of is not None and query:
             where.append("0")  # a nonempty query with no searchable terms
     hashes = ", files.file_hash" if record_hashes else ""
-    sql = (f"SELECT m.*, fb.helpful, fb.misleading, {score} AS bm25_score{hashes} FROM {source} "
+    sql = (f"{prefix}SELECT m.*, fb.helpful, fb.misleading, {score} AS bm25_score{hashes} FROM {source} "
            "LEFT JOIN memory_feedback fb ON fb.memory_id = m.id")
     if record_hashes:
         sql += " LEFT JOIN files ON files.path = m.path"
@@ -2020,7 +2078,7 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, include_su
     sql += " ORDER BY " + order
     items, flagged, denied = [], [], 0
     filtered, source_hashes = [], {}
-    terms = list(dict.fromkeys(term.casefold() for term in fts_terms(query)))
+    terms = list(dict.fromkeys(term.casefold() for term in terms))
     for row in conn.execute(sql, params):
         item = row_to_item(row, agent, include_body=as_of is not None, repo_root=repo_root,
                            allow_historical=as_of is not None or include_superseded)
@@ -2029,10 +2087,10 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, include_su
             continue
         evidence = json.loads(row["evidence_meta"] or "{}")
         include_older = (include_superseded and row["status"] == "superseded"
-                         and as_of is None and evidence.get("valid_from", "") <= day)
-        if (not include_older and not memory_conflicts.valid_on(evidence, day)) or (
+                         and evidence.get("valid_from", "") <= day)
+        if not include_older and (not memory_conflicts.valid_on(evidence, day) or (
             as_of is not None and not memory_conflicts.historical_on(conn, row, evidence, day)
-        ):
+        )):
             if explain:
                 filtered.append({"id": item["id"], "path": item["path"], "reason": "outside_validity_window"})
             continue
@@ -2297,7 +2355,9 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
     # Compare candidates across sections before applying their individual limits.
     with closing(connect_db()) as conn:
         conn.execute("BEGIN")
-        matches = [search_candidates(conn, payload, record_hashes=record_log) for _, payload in requests]
+        # The pack's fixed section prompts use surface BM25 for stable context budgets.
+        matches = [search_candidates(conn, payload, record_hashes=record_log, expand_stems=False)
+                   for _, payload in requests]
     unique_items = {item["id"]: item for result in matches for item in result["items"]}
     overrides, conflicts = memory_conflicts.adjudicate(unique_items.values())
     for (title, payload), result in zip(requests, matches):

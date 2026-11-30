@@ -9,6 +9,24 @@ const VIEW_TITLE = "Agent Memory Hub 治理台";
 const DASHBOARD = "obsidian/Dashboard.md";
 const LINEAGE_CANVAS = "obsidian/Lineage.canvas";
 const SENSITIVITIES = ["local-private", "project-public", "public"];
+const TARGET_DIRECTORIES = {
+    decision: "wiki/decisions", knowledge_node: "wiki/nodes", procedural: "wiki/runbooks",
+    preference: "wiki/preferences", profile: "wiki/profiles", pitfall: "wiki/pitfalls",
+    project_rule: "wiki/project-rules",
+};
+const STUDIO_FIELDS = [
+    ["title", "标题"],
+    ["type", "类型", Object.keys(TARGET_DIRECTORIES)],
+    ["scope", "作用域", ["global", "project"]],
+    ["project", "项目"],
+    ["sensitivity", "敏感级别", ["public", "project-public", "local-private", "confidential"]],
+    ["topic_key", "主题键"],
+    ["applies_when", "适用条件"],
+    ["valid_from", "生效时间"],
+    ["valid_until", "失效时间"],
+];
+const QUICK_PROMPTS = ["精炼为规则要点", "补充适用边界", "转为踩坑记录 Pitfall", "收敛敏感内容"];
+const CONFLICT_MESSAGE = "底层文件已在外部更新，您的草稿已保留，可复制或重新加载最新文件后合并";
 const LEVEL_COLORS = {
     public: "public",
     "project-public": "project",
@@ -48,7 +66,7 @@ function cliError(error, stdout, stderr) {
     return stderr.trim().split("\n").pop() || error.message;
 }
 
-function runCli(basePath, args) {
+function runCli(basePath, args, stdinText) {
     let python = "python3";
     try {
         accessSync("/usr/bin/python3", constants.X_OK);
@@ -57,7 +75,7 @@ function runCli(basePath, args) {
         // Fall back to the augmented PATH on other desktop installations.
     }
     return new Promise((resolve, reject) => {
-        execFile(python, [path.join(basePath, "bin", "agent-memory-cli"), ...args], {
+        const child = execFile(python, [path.join(basePath, "bin", "agent-memory-cli"), ...args], {
             cwd: basePath,
             encoding: "utf8",
             maxBuffer: 32 * 1024 * 1024,
@@ -73,12 +91,81 @@ function runCli(basePath, args) {
                 return;
             }
             try {
-                resolve(JSON.parse(stdout));
+                const result = JSON.parse(stdout);
+                if (result?.error) reject(new Error(result.message || result.error));
+                else resolve(result);
             } catch {
                 reject(new Error("CLI 未返回有效的 JSON。"));
             }
         });
+        if (stdinText !== undefined) {
+            // The CLI may exit before reading stdin. Its callback supplies the exit error.
+            child.stdin.on("error", error => {
+                if (error.code !== "EPIPE") reject(error);
+            });
+            child.stdin.end(stdinText, "utf8");
+        }
     });
+}
+
+function studioArgs(action, id, ...flags) {
+    return id.startsWith("-")
+        ? ["proposals", action, ...flags, "--", id]
+        : ["proposals", action, id, ...flags];
+}
+
+function draftChanged(before, after) {
+    return before.body !== after.body || STUDIO_FIELDS.some(([key]) => before[key] !== after[key]);
+}
+
+function bodyDiff(before, after) {
+    const lines = [];
+    const oldLines = before ? before.split("\n") : [];
+    const newLines = after ? after.split("\n") : [];
+    let start = 0;
+    let oldEnd = oldLines.length;
+    let newEnd = newLines.length;
+    while (start < oldEnd && start < newEnd && oldLines[start] === newLines[start]) {
+        lines.push(["ctx", oldLines[start++]]);
+    }
+    while (oldEnd > start && newEnd > start && oldLines[oldEnd - 1] === newLines[newEnd - 1]) {
+        oldEnd--;
+        newEnd--;
+    }
+    const width = newEnd - start + 1;
+    const cells = (oldEnd - start + 1) * width;
+    if (cells <= 250000) {
+        const lengths = new Uint16Array(cells);
+        const index = (i, j) => (i - start) * width + j - start;
+        for (let i = oldEnd - 1; i >= start; i--) {
+            for (let j = newEnd - 1; j >= start; j--) {
+                lengths[index(i, j)] = oldLines[i] === newLines[j] ? 1 + lengths[index(i + 1, j + 1)]
+                    : Math.max(lengths[index(i + 1, j)], lengths[index(i, j + 1)]);
+            }
+        }
+        let i = start;
+        let j = start;
+        while (i < oldEnd || j < newEnd) {
+            if (i < oldEnd && j < newEnd && oldLines[i] === newLines[j]) {
+                lines.push(["ctx", oldLines[i++]]);
+                j++;
+            } else if (i < oldEnd && (j === newEnd || lengths[index(i + 1, j)] >= lengths[index(i, j + 1)])) {
+                lines.push(["del", oldLines[i++]]);
+            } else {
+                lines.push(["add", newLines[j++]]);
+            }
+        }
+    } else {
+        for (let i = start; i < oldEnd; i++) lines.push(["del", oldLines[i]]);
+        for (let j = start; j < newEnd; j++) lines.push(["add", newLines[j]]);
+    }
+    for (let i = oldEnd; i < oldLines.length; i++) lines.push(["ctx", oldLines[i]]);
+    return lines;
+}
+
+function diffLine(parent, kind, text) {
+    const line = parent.createDiv({ cls: "amh-diff-line", text: { add: "+ ", del: "- ", ctx: "  " }[kind] + text });
+    line.dataset.diff = kind;
 }
 
 function button(parent, label, callback, css = "amh-button") {
@@ -241,6 +328,370 @@ class ConflictModal extends Modal {
     onClose() { this.contentEl.empty(); }
 }
 
+class CoauthorStudio {
+    constructor(view, item, key) {
+        this.view = view;
+        this.item = item;
+        this.key = key;
+        this.request = 0;
+        this.review = null;
+        this.loading = false;
+        this.busy = false;
+        this.conflict = false;
+        this.error = "";
+        this.instruction = "";
+        this.history = [];
+        this.hasSavedHistory = false;
+        this.showDiff = false;
+    }
+
+    get dirty() { return this.draft && draftChanged(this.saved, this.draft); }
+
+    get editable() {
+        return this.review?.editable === true && Boolean(this.draft);
+    }
+
+    get locked() { return this.loading || this.busy || this.view.busy; }
+
+    mount(parent) {
+        this.root = parent.createDiv({ cls: "amh-studio" });
+        this.render();
+    }
+
+    unmount() { this.root = null; }
+
+    async load(keepDraft = false) {
+        const request = ++this.request;
+        this.loading = true;
+        this.error = "";
+        this.view.render();
+        try {
+            const arg = this.key.startsWith("-") ? ["--json", "--", this.key] : [this.key, "--json"];
+            const result = await this.view.plugin.cli("obsidian", "review-item", ...arg);
+            if (this.view.closed || request !== this.request) return;
+            if (!result.found && !result.readonly_reason) throw new Error("未找到可审阅条目。");
+            const previous = this.draft;
+            this.review = result;
+            this.saved = result.draft ? { ...result.draft } : null;
+            this.initial = previous && keepDraft ? this.initial : this.saved;
+            this.draft = keepDraft && previous ? previous : this.saved && { ...this.saved };
+            // A removed or newly restricted item still leaves the local draft available to copy.
+            if (!this.saved && this.draft) this.saved = this.draft;
+            this.history = result.chat_history || [];
+            this.hasSavedHistory = this.history.length > 0;
+            this.conflict = false;
+            if (keepDraft && this.dirty) this.showDiff = true;
+        } catch (error) {
+            if (request === this.request) this.error = error.message;
+        } finally {
+            if (request === this.request) {
+                this.loading = false;
+                if (this.root && !this.view.closed) this.view.render();
+            }
+        }
+    }
+
+    target() {
+        const { draft, review } = this;
+        if (review.kind !== "proposal" || !review.target_path || !draft) return review.target_path;
+        if (review.operation === "keep" || draft.type === this.saved.type) return review.target_path;
+        const directory = Object.hasOwn(TARGET_DIRECTORIES, draft.type) && TARGET_DIRECTORIES[draft.type];
+        return directory ? directory + "/" + review.target_path.split("/").pop() : review.target_path;
+    }
+
+    fail(error) {
+        this.conflict = error.message.includes("REVISION_CONFLICT");
+        this.error = this.conflict ? "" : error.message;
+    }
+
+    render() {
+        const root = this.root;
+        if (!root) return;
+        root.empty();
+        if (this.loading) {
+            root.createDiv({ text: "正在读取定稿工作台…", attr: { role: "status" } });
+            return;
+        }
+        if (this.conflict) {
+            const alert = root.createDiv({ cls: "amh-error", text: CONFLICT_MESSAGE, attr: { role: "alert" } });
+            button(alert, "重新加载最新文件", () => this.load(true)).disabled = this.locked;
+        }
+        if (this.error) root.createDiv({ cls: "amh-error", text: this.error, attr: { role: "alert" } });
+        if (!this.review) {
+            button(root, "重新加载最新文件", () => this.load()).disabled = this.locked;
+            return;
+        }
+        if (!this.editable) {
+            root.createDiv({ cls: "amh-readonly", text: this.review.readonly_reason || "此条目仅供查阅。", attr: { role: "status" } });
+        }
+        const provenance = this.review.provenance || {};
+        const evidence = new Set([provenance.source_path, ...(provenance.evidence_refs || [])]
+            .filter(ref => typeof ref === "string" && ref.endsWith(".md")));
+        if (provenance.source_trust || evidence.size) {
+            const links = root.createDiv({ cls: "amh-pills amh-studio-evidence" });
+            if (provenance.source_trust) badge(links, provenance.source_trust);
+            for (const ref of evidence) button(links, "证据 · " + ref, () => this.view.openNote(ref), "amh-pill");
+        }
+        if (!this.draft) return;
+        const top = root.createDiv({ cls: "amh-actions amh-studio-top" });
+        const dirty = top.createEl("span", { cls: "amh-dirty", attr: { role: "status" } });
+        const destination = badge(top, "", "project");
+        const reset = button(top, "↺ 还原初始稿", () => {
+            this.draft = { ...this.initial };
+            this.render();
+        });
+        selectButton(top, "🔍 查看改动对比", this.showDiff, () => {
+            this.showDiff = !this.showDiff;
+            this.render();
+        });
+        const columns = root.createDiv({ cls: "amh-studio-columns" });
+        const editor = columns.createDiv({ cls: "amh-studio-editor" });
+        editor.createEl("h4", { text: "定稿编辑器" });
+        const fields = editor.createDiv({ cls: "amh-studio-fields" });
+        const readonly = !this.editable || this.locked;
+        const changed = () => {
+            dirty.setText(this.dirty ? "已修改（未保存）" : "无未保存修改");
+            const target = this.target();
+            destination.hidden = this.review.kind !== "proposal" || !target;
+            destination.setText(target ? "→ " + target : "");
+            reset.disabled = readonly || !draftChanged(this.initial, this.draft);
+            if (save) save.disabled = readonly || this.conflict || !this.dirty;
+            if (approve) approve.disabled = readonly || this.conflict || !target;
+            if (this.showDiff) this.renderDiff(diff);
+        };
+        for (const [key, label, choices] of STUDIO_FIELDS) {
+            const field = fields.createEl("label", { text: label });
+            const control = field.createEl(choices ? "select" : "input", {
+                attr: { "aria-label": label, ...(choices ? {} : { type: "text" }) },
+            });
+            const value = this.draft[key] || "";
+            if (choices) {
+                for (const option of new Set([...choices, value])) control.createEl("option", { value: option, text: option });
+                control.disabled = readonly;
+            } else {
+                control.readOnly = readonly;
+            }
+            control.value = value;
+            control.addEventListener(choices ? "change" : "input", () => {
+                if (readonly) return;
+                this.draft[key] = control.value;
+                changed();
+            });
+        }
+        const body = editor.createEl("label", { text: "正文 Markdown" }).createEl("textarea", {
+            cls: "amh-studio-body",
+            attr: { "aria-label": "正文 Markdown", rows: "12", maxlength: "32000", spellcheck: "false" },
+        });
+        body.value = this.draft.body;
+        body.readOnly = readonly;
+        body.addEventListener("input", () => {
+            if (readonly) return;
+            this.draft.body = body.value;
+            changed();
+        });
+        this.renderChat(columns.createDiv({ cls: "amh-studio-chat" }), readonly);
+        const diff = root.createDiv({ cls: "amh-diff" });
+        diff.hidden = !this.showDiff;
+        const actions = root.createDiv({ cls: "amh-actions amh-studio-actions" });
+        let save;
+        let approve;
+        if (this.editable) {
+            if (this.review.kind === "proposal") {
+                save = button(actions, "💾 保存待审稿", () => this.commit("update"));
+                approve = button(actions, "✅ 保存并批准入库", () => this.confirmApproval(), "amh-button mod-cta");
+            } else {
+                const capture = this.review.kind === "capture";
+                button(actions, capture ? "📥 定稿并生成待审提案" : "📝 生成替代提案",
+                    () => this.commit(capture ? "promote-capture" : "supersede"), "amh-button mod-cta")
+                    .disabled = readonly || this.conflict;
+            }
+        }
+        changed();
+    }
+
+    renderChat(parent, readonly) {
+        parent.createEl("h4", { text: "💬 与 AI 对话改写" });
+        const thread = parent.createDiv({ cls: "amh-chat-thread", attr: { "aria-label": "改写对话" } });
+        for (const turn of this.history) {
+            const entry = thread.createDiv({ cls: "amh-chat-turn" });
+            entry.dataset.role = turn.role;
+            entry.createEl("strong", { text: turn.role === "user" ? "你" : "AI" });
+            entry.createEl("p", { text: turn.content });
+            const labels = entry.createDiv({ cls: "amh-pills" });
+            if (turn.backend_used) badge(labels, turn.backend_used, "project");
+            for (const field of turn.changed_fields || turn.applied_Summary?.split(", ").filter(Boolean) || []) {
+                badge(labels, field);
+            }
+            if (turn.before) {
+                button(labels, "↩ 撤回此轮改写", () => {
+                    this.draft = { ...turn.before };
+                    this.history = this.history.slice(0, this.history.indexOf(turn) - 1);
+                    this.showDiff = true;
+                    this.render();
+                }).disabled = readonly;
+            }
+        }
+        thread.scrollTop = thread.scrollHeight;
+        if (!this.editable) return;
+        const disabled = readonly || this.conflict;
+        const prompts = parent.createDiv({ cls: "amh-pills amh-chat-prompts" });
+        const input = parent.createEl("textarea", { attr: { "aria-label": "AI 改写指令", rows: "3", maxlength: "4000" } });
+        input.value = this.instruction;
+        input.disabled = disabled;
+        for (const prompt of QUICK_PROMPTS) {
+            button(prompts, prompt, () => {
+                this.instruction = input.value = prompt;
+                send.disabled = false;
+                input.focus();
+            }, "amh-pill").disabled = disabled;
+        }
+        const actions = parent.createDiv({ cls: "amh-actions" });
+        const send = button(actions, "✨ 发送给 AI 改写", () => this.chat(false), "amh-button mod-cta");
+        send.disabled = disabled || !this.instruction.trim();
+        input.addEventListener("input", () => {
+            this.instruction = input.value;
+            send.disabled = disabled || !input.value.trim();
+        });
+        input.addEventListener("keydown", event => {
+            if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.isComposing) {
+                event.preventDefault();
+                void this.chat(false);
+            }
+        });
+        button(actions, "清空对话", () => this.chat(true)).disabled = disabled || !this.hasSavedHistory;
+        if (this.busy) parent.createDiv({ cls: "amh-muted", text: "正在处理对话…", attr: { role: "status" } });
+    }
+
+    renderDiff(parent) {
+        parent.empty();
+        parent.createEl("h4", { text: "与磁盘版本对比" });
+        if (!this.dirty) {
+            empty(parent, "当前草稿与磁盘版本一致。");
+            return;
+        }
+        for (const [key, label] of STUDIO_FIELDS) {
+            if (this.saved[key] === this.draft[key]) continue;
+            diffLine(parent, "del", label + " · " + (this.saved[key] || "—"));
+            diffLine(parent, "add", label + " · " + (this.draft[key] || "—"));
+        }
+        if (this.saved.body !== this.draft.body) {
+            for (const [kind, line] of bodyDiff(this.saved.body, this.draft.body)) diffLine(parent, kind, line);
+        }
+    }
+
+    async chat(reset) {
+        const instruction = this.instruction.trim();
+        if (this.locked || this.conflict || !this.editable || (!reset && !instruction)) return;
+        this.busy = true;
+        this.error = "";
+        this.render();
+        try {
+            const { id, revision } = this.review;
+            if (reset) {
+                await this.view.plugin.cli(...studioArgs("refine", id, "--reset-history", "--json"));
+                this.history = [];
+                this.hasSavedHistory = false;
+                this.instruction = "";
+            } else {
+                const history = this.history.slice(-12).map(({ role, content }) => ({ role, content }));
+                const result = await this.inputCommand("refine", { instruction, draft: this.draft, history });
+                this.hasSavedHistory = true;
+                if (result.revision !== revision) throw new Error("REVISION_CONFLICT");
+                this.history = [...this.history, { role: "user", content: instruction }, {
+                    role: "assistant", content: result.assistant_reply, backend_used: result.backend_used,
+                    changed_fields: result.changed_fields, before: { ...this.draft },
+                }].slice(-20);
+                this.draft = { ...result.draft };
+                this.instruction = "";
+                this.showDiff = true;
+            }
+        } catch (error) {
+            this.fail(error);
+        } finally {
+            this.busy = false;
+            this.render();
+        }
+    }
+
+    inputCommand(action, payload, ...flags) {
+        const args = studioArgs(action, this.review.id, ...flags, "--input", "-", "--json");
+        return this.view.plugin.cliWithInput(args, JSON.stringify(payload));
+    }
+
+    confirmApproval() {
+        const target = this.target();
+        if (this.locked || this.conflict || !this.editable || !target) return;
+        const draft = { ...this.draft };
+        const revision = this.review.revision;
+        const title = draft.title.trim();
+        if (!title || !draft.body.trim()) {
+            this.fail(new Error("标题和正文不能为空。"));
+            this.render();
+            return;
+        }
+        new ReviewModal(this.view.app, { id: this.review.id, title, approval_target: target }, "approve", () => {
+            if (this.review.revision !== revision || draftChanged(draft, this.draft)) {
+                this.fail(new Error("草稿已更新，请重新确认批准。"));
+                this.render();
+                return;
+            }
+            return this.commit("approve", { target, title });
+        }).open();
+    }
+
+    async commit(action, confirmation) {
+        if (this.locked || this.conflict || !this.editable) return;
+        const { view } = this;
+        view.busy = true;
+        view.error = "";
+        this.error = "";
+        view.render();
+        let message;
+        let changedDisk = false;
+        try {
+            const approving = action === "approve";
+            if (!approving || this.dirty) {
+                const result = await this.inputCommand(approving ? "update" : action, { draft: this.draft },
+                    "--if-revision", this.review.revision);
+                changedDisk = true;
+                if (approving || action === "update") {
+                    this.review = { ...this.review, revision: result.revision, target_path: result.target_path };
+                    this.saved = { ...result.draft };
+                    this.draft = { ...this.saved };
+                    message = "已保存提案修改";
+                    if (approving && (result.target_path !== confirmation.target || this.draft.title !== confirmation.title)) {
+                        throw new Error("已保存，但最终标题或入库位置已变更，请重新确认批准。");
+                    }
+                } else {
+                    view.finishStudio(this);
+                    view.selectNewProposal(result.proposal_id);
+                    message = (action === "supersede" ? "已生成替代提案 " : "已生成待审提案 ") + result.proposal_id;
+                }
+            }
+            if (approving) {
+                await view.plugin.cli(...studioArgs("approve", this.review.id,
+                    "--by", "obsidian_ui", "--exact", "--if-revision", this.review.revision));
+                changedDisk = true;
+                view.finishStudio(this);
+                message = "已按改写定稿批准入库";
+            }
+            if (message) new Notice(message);
+        } catch (error) {
+            this.fail(error);
+        } finally {
+            if (changedDisk) {
+                try {
+                    view.data = await view.plugin.loadGovernanceData();
+                } catch (error) {
+                    view.error = "刷新治理数据失败：" + error.message;
+                }
+            }
+            view.busy = false;
+            if (!view.closed) view.render();
+        }
+    }
+}
+
 class GovernanceView extends ItemView {
     constructor(leaf, plugin) {
         super(leaf);
@@ -248,6 +699,10 @@ class GovernanceView extends ItemView {
         this.tab = "review";
         this.queue = "proposals";
         this.reviewFilters = noteFilters();
+        this.reviewSelection = {};
+        this.studios = new Map();
+        this.openStudioKey = null;
+        this.focusedStudioKey = null;
         this.activeFilters = noteFilters();
         this.agent = "codex";
         this.access = "";
@@ -275,6 +730,7 @@ class GovernanceView extends ItemView {
 
     async onClose() {
         this.closed = true;
+        for (const studio of this.studios.values()) studio.unmount();
         this.contentEl.empty();
     }
 
@@ -311,6 +767,7 @@ class GovernanceView extends ItemView {
 
     changeTab(tab, queue, hygiene) {
         this.tab = tab;
+        this.focusedStudioKey = null;
         if (queue) this.queue = queue;
         if (hygiene !== undefined) this.activeFilters.hygiene = hygiene;
         this.render();
@@ -318,6 +775,8 @@ class GovernanceView extends ItemView {
 
     render() {
         const { root, data } = this;
+        this.visibleStudio?.unmount();
+        this.visibleStudio = null;
         root.empty();
         const emergency = data?.emergency;
         if (emergency?.mode && emergency.mode !== "normal") {
@@ -407,7 +866,8 @@ class GovernanceView extends ItemView {
         for (const name of projects) project.createEl("option", { value: name, text: name });
         if (!projects.includes(filters.project)) filters.project = "";
         project.value = filters.project;
-        const choices = [["", "全部"], ...SENSITIVITIES.map(level => [level, level])];
+        const levels = new Set([...SENSITIVITIES, ...notes.map(note => note.sensitivity).filter(Boolean)]);
+        const choices = [["", "全部"], ...[...levels].map(level => [level, level])];
         const drawPills = () => {
             filterRow.empty();
             this.pills(filterRow, choices, filters.sensitivity, value => {
@@ -439,8 +899,8 @@ class GovernanceView extends ItemView {
                 )),
             );
             list.empty();
-            if (visible.length) renderList(list, visible);
-            else empty(list, "没有符合条件的条目。");
+            if (!visible.length) empty(list, "没有符合条件的条目。");
+            renderList(list, visible);
         };
         search.addEventListener("input", () => {
             filters.search = search.value;
@@ -463,8 +923,23 @@ class GovernanceView extends ItemView {
     }
 
     renderReview(parent) {
-        const toolbar = parent.createDiv({ cls: "amh-review-toolbar" });
-        this.pills(toolbar, [["proposals", "待审提案 Proposals"], ["captures", "外部采集 Captures"]],
+        if (this.focusedStudioKey) {
+            const studio = this.studios.get(this.focusedStudioKey);
+            const detail = parent.createDiv({ cls: "amh-detail-pane amh-focused-detail" });
+            button(detail, "返回队列", () => this.changeTab("review"));
+            detail.createEl("h3", { text: studio.item.title });
+            button(detail, "📄 查看原文件", () => this.openNote(studio.item.path));
+            this.mountStudio(detail, studio);
+            return;
+        }
+        const split = parent.createDiv({ cls: "amh-split-layout" });
+        const master = split.createDiv({ cls: "amh-master-pane" });
+        const detail = split.createDiv({ cls: "amh-detail-slot" });
+        const toolbar = master.createDiv({ cls: "amh-review-toolbar" });
+        this.pills(toolbar, [
+            ["proposals", `待审批提案 (${this.data.proposals.length})`],
+            ["captures", `外部采集 Captures (${this.data.captures.length})`],
+        ],
             this.queue, queue => this.changeTab("review", queue));
         const proposals = this.queue === "proposals";
         if (proposals) {
@@ -475,42 +950,121 @@ class GovernanceView extends ItemView {
                     "L1 批量审批已完成")).open();
             }).disabled = this.busy || ids.length === 0;
         }
-        this.filterNotes(parent, this.data[this.queue], this.reviewFilters, (list, items) => {
+        this.filterNotes(master, this.data[this.queue], this.reviewFilters, (list, items) => {
+            let selected = items.find(item => item.id === this.reviewSelection[this.queue]) || items[0];
+            const rows = [];
+            const showDetail = () => {
+                this.visibleStudio?.unmount();
+                this.visibleStudio = null;
+                detail.empty();
+                if (selected) this.renderReviewDetail(detail, selected, proposals);
+            };
+            const markSelection = () => {
+                for (const [item, card] of rows) {
+                    card.classList.toggle("is-selected", item === selected);
+                    card.setAttribute("aria-pressed", String(item === selected));
+                }
+            };
+            const queue = list.createDiv({ cls: "amh-master-list" });
             for (const item of items) {
-                const card = list.createEl("article", { cls: "amh-card" });
+                const card = queue.createEl("article", {
+                    cls: "amh-master-card", attr: { role: "button", tabindex: "0" },
+                });
+                const select = () => {
+                    this.reviewSelection[this.queue] = item.id;
+                    selected = item;
+                    markSelection();
+                    showDetail();
+                };
+                card.addEventListener("click", select);
+                card.addEventListener("keydown", event => {
+                    if (event.key !== "Enter" && event.key !== " ") return;
+                    event.preventDefault();
+                    select();
+                });
+                rows.push([item, card]);
                 card.createEl("h3", { text: item.title });
                 const labels = this.noteBadges(card, item);
-                if (proposals && item.tier) {
-                    badge(labels, item.tier, { L1: "allow", L2: "reference", L3: "deny" }[item.tier]);
-                }
-                const meta = proposals
-                    ? [item.proposed_by, item.created_at] : [item.captured_by, item.captured_at];
-                if (meta.some(Boolean)) card.createDiv({ cls: "amh-muted", text: meta.filter(Boolean).join(" · ") });
-                if (!proposals && item.source_id) {
-                    button(card, item.source_id, () => this.openNote(item.source_path), "amh-link")
-                        .disabled = !item.source_path;
-                }
+                badge(labels, item.scope || (item.project ? "project" : "global"));
+                if (item.tier) badge(labels, item.tier, { L1: "allow", L2: "reference", L3: "deny" }[item.tier]);
                 if (item.summary) card.createEl("p", { cls: "amh-summary", text: item.summary });
-                if (item.similar.length) {
-                    const similar = card.createDiv({ cls: "amh-pills amh-similar" });
-                    similar.createEl("span", { cls: "amh-muted", text: "相似记忆" });
-                    for (const match of item.similar) {
-                        button(similar, match.id, () => this.openNote(match.path), "amh-pill");
-                    }
-                }
-                const actions = card.createDiv({ cls: "amh-actions" });
-                if (proposals) {
-                    const review = (action, label, css) =>
-                        button(actions, label, () => this.confirmReview(item, action), css);
-                    review("approve", "✓ 批准入库", "amh-button mod-cta").disabled = this.busy || !item.approval_target;
-                    review("reject", "✕ 驳回", "amh-button amh-reject").disabled = this.busy;
-                    button(actions, "📄 查看原文件", () => this.openNote(item.path));
-                } else {
-                    button(actions, "📄 打开采集节点", () => this.openNote(item.path));
-                    button(actions, "🔗 打开原始来源", () => this.openNote(item.source_path)).disabled = !item.source_path;
-                }
             }
+            markSelection();
+            showDetail();
         });
+    }
+
+    renderReviewDetail(parent, item, proposals) {
+        const detail = parent.createDiv({ cls: "amh-detail-pane" });
+        detail.createEl("h3", { text: item.title });
+        const labels = this.noteBadges(detail, item);
+        if (item.approval_target) badge(labels, `→ ${item.approval_target}`);
+        const provenance = proposals ? [item.proposed_by, item.created_at] : [item.captured_by, item.captured_at];
+        if (provenance.some(Boolean)) badge(labels, provenance.filter(Boolean).join(" · "));
+        if (item.summary) detail.createEl("p", { cls: "amh-summary", text: item.summary });
+        const key = item.path || item.id;
+        const session = this.studios.get(key);
+        const studio = this.openStudioKey === key ? session : null;
+        const actions = detail.createDiv({ cls: "amh-actions" });
+        button(actions, studio ? "收起定稿工作台" : proposals ? "✨ 对话改写 / 编辑定稿" : "✨ 对话改写并入库", () => {
+            if (studio) {
+                this.openStudioKey = null;
+                this.render();
+            } else {
+                this.openStudio(item);
+            }
+        }).disabled = this.busy;
+        if (proposals) {
+            button(actions, "✓ 批准入库", () => this.confirmReview(item, "approve"), "amh-button mod-cta")
+                .disabled = this.busy || !item.approval_target
+                    || Boolean(session?.loading || session?.busy || session?.dirty || session?.conflict || studio?.editable);
+            button(actions, "✕ 驳回", () => this.confirmReview(item, "reject"), "amh-button amh-reject")
+                .disabled = this.busy;
+        } else {
+            button(actions, "🔗 打开原始来源", () => this.openNote(item.source_path)).disabled = !item.source_path;
+        }
+        button(actions, "📄 查看原文件", () => this.openNote(item.path));
+        const related = detail.createDiv({ cls: "amh-pills amh-similar" });
+        if (item.source_id && item.source_path) {
+            button(related, item.source_id, () => this.openNote(item.source_path), "amh-pill");
+        }
+        if (item.similar?.length) {
+            related.createEl("span", { cls: "amh-muted", text: "相似记忆" });
+            for (const match of item.similar) button(related, match.id, () => this.openNote(match.path), "amh-pill");
+        }
+        if (studio) this.mountStudio(detail, studio);
+    }
+
+    mountStudio(parent, studio) {
+        this.visibleStudio = studio;
+        studio.mount(parent);
+    }
+
+    openStudio(item, focused = false) {
+        if (this.closed) return;
+        const key = item.path || item.id;
+        if (!this.studios.has(key)) this.studios.set(key, new CoauthorStudio(this, item, key));
+        const studio = this.studios.get(key);
+        this.tab = "review";
+        this.openStudioKey = focused ? null : key;
+        this.focusedStudioKey = focused ? key : null;
+        if (!studio.review && !studio.loading) void studio.load();
+        else this.render();
+    }
+
+    finishStudio(studio) {
+        this.studios.delete(studio.key);
+        if (this.openStudioKey === studio.key) this.openStudioKey = null;
+        if (this.focusedStudioKey === studio.key) this.focusedStudioKey = null;
+    }
+
+    selectNewProposal(id) {
+        this.tab = "review";
+        this.queue = "proposals";
+        this.reviewFilters = noteFilters();
+        this.reviewSelection.proposals = id;
+        this.openStudioKey = null;
+        this.focusedStudioKey = null;
     }
 
     confirmReview(item, action) {
@@ -751,6 +1305,9 @@ class GovernanceView extends ItemView {
                 }
                 const { helpful = 0, misleading = 0 } = item.feedback || {};
                 const actions = card.createDiv({ cls: "amh-actions" });
+                if (item.path.startsWith("wiki/")) {
+                    button(actions, "✨ 对话改写提案", () => this.openStudio(item, true)).disabled = this.busy;
+                }
                 actions.createEl("span", { cls: "amh-muted", text: `有用 ${helpful} · 误导 ${misleading}` });
                 for (const [signal, label, notice] of [
                     ["helpful", "👍 有用", "已记录有用反馈"], ["misleading", "👎 误导", "已记录误导反馈"],
@@ -864,6 +1421,10 @@ class InspectorView extends ItemView {
         badge(labels, item.sensitivity, LEVEL_COLORS[item.sensitivity]);
         badge(labels, item.type);
         if (item.topic_key) badge(labels, item.topic_key);
+        button(root, "✨ 在工作台中对话改写", () => this.plugin.runCommand(async () => {
+            const leaf = await this.plugin.activateView();
+            leaf.view.openStudio(item, true);
+        }));
         root.createEl("h3", { text: "Agent 可见性" });
         for (const { agent, role, access } of item.agent_visibility) {
             const row = root.createDiv({ cls: "amh-inspector-agent" });
@@ -1052,6 +1613,10 @@ module.exports = class AgentMemoryHubPlugin extends Plugin {
     cli(...args) {
         const basePath = this.app.vault.adapter.getBasePath();
         return runCli(basePath, args);
+    }
+
+    cliWithInput(args, stdinText) {
+        return runCli(this.app.vault.adapter.getBasePath(), args, stdinText);
     }
 
     async activateView() {

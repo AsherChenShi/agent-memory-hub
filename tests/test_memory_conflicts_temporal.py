@@ -344,11 +344,79 @@ class MemoryConflictsTemporalTests(unittest.TestCase):
         ranked, overrides = rank(candidates, "studio lighting budget")
         self.assertEqual([canonical, rule, new, old], ranked)
         self.assertEqual({"old": "superseded_by_newer_evidence"}, overrides)
-        for query in ("When did the lighting change?", "Which events happened?", "What was the previous budget?"):
+        for query in ("When did the lighting change?", "Which event happened first?", "What was the previous budget?"):
             self.assertEqual((candidates, {}), rank(candidates, query))
         self.assertEqual((candidates, {}), rank(candidates, "studio lighting budget", explicit_as_of=True))
         self.assertEqual({}, rank([old, {**new, "session_id": "one"}], "studio lighting")[1])
         self.assertEqual({}, rank([old, {**new, "authority_level": "inferred"}], "studio lighting")[1])
+
+    def test_current_intent_and_relative_calendar_offsets(self):
+        conflicts = self.m.memory_conflicts
+        for query in ("What books do I read?", "Which events happened?", "Where do I live now after moving?",
+                      "What is my current role after getting promoted?", "How many books have I read so far?"):
+            with self.subTest(query=query):
+                self.assertFalse(conflicts.is_historical_or_multi_query(query))
+        for query in ("How much more do I pay now?", "What did I pay two weeks ago?",
+                      "What is my current role compared with the old one?", "What happened last month?",
+                      "How often did I practice between January and June?"):
+            with self.subTest(query=query):
+                self.assertTrue(conflicts.is_historical_or_multi_query(query))
+        self.assertTrue(conflicts.is_historical_or_multi_query("Where did I live?", explicit_as_of=True))
+        for query, expected in (
+            ("yesterday", ("2024-03-05", "2024-03-05")),
+            ("last weekend", ("2024-03-02", "2024-03-03")),
+            ("last Saturday", ("2024-03-02", "2024-03-02")),
+            ("two weeks ago", ("2024-02-21", "2024-02-21")),
+            ("last week", ("2024-02-26", "2024-03-03")),
+            ("last month", ("2024-02-01", "2024-02-29")),
+            ("one year ago", ("2023-03-06", "2023-03-06")),
+            ("last year", ("2023-01-01", "2023-12-31")),
+        ):
+            with self.subTest(query=query):
+                window = conflicts.calendar_window(query, "2024-03-06")
+                self.assertEqual(tuple(date.isoformat() for date in window), expected)
+        self.assertIsNone(conflicts.calendar_window("99999999999 years ago", "2024-03-06"))
+
+    def test_temporal_proximity_reranks_without_shadowing_and_setup_loses_to_assertion(self):
+        rank = self.m.memory_conflicts.rank_and_shadow_episodic
+        first = dict(id="first", session_id="early", valid_from="2024-01-03",
+                     authority_level="trusted_source", _body_text="The kiln setting was 300.", _bm25_score=-1.8)
+        later = dict(id="later", session_id="late", valid_from="2024-01-15",
+                     authority_level="trusted_source", _body_text="The kiln setting was 325.", _bm25_score=-2)
+        ranked, shadowed = rank([later, first], "What was the kiln setting yesterday?",
+                                reference_date="2024-01-04", explicit_as_of=True)
+        self.assertEqual(([first, later], {}), (ranked, shadowed))
+        setup = {**later, "id": "turn-00", "_body_text": "What about the kiln setting?", "_bm25_score": -3}
+        update = {**later, "id": "turn-01", "_body_text": "I bumped it up to 325.", "summary": "kiln setting"}
+        ranked, _ = rank([setup, update, first], "What is my current kiln setting?")
+        self.assertLess(ranked.index(update), ranked.index(setup))
+        self.assertEqual({}, rank([first, {**setup, "_bm25_score": -30}], "kiln setting")[1])
+
+    def test_stem_recall_and_migration_keep_surface_terms_and_secret_bodies_private(self):
+        nouns = ["painting", "borrowed", "glockenspiels", "cafes"]
+        self.assertEqual(nouns + ["paint", "borrow", "glockenspiel", "cafe"],
+                         self.m.fts_terms(" ".join(nouns)))
+        self.assertEqual(nouns, self.m.fts_terms(" ".join(nouns), expand_stems=False))
+        self.assertLessEqual(len(self.m.fts_terms(" ".join(["topic%d" % i for i in range(40)]))), 32)
+        for ident, text, sensitivity in (
+            ("surface", "I borrowed a kiln.", "project-public"),
+            ("secret", "I painted something.", "secret"),
+        ):
+            note = self.memory(ident, sensitivity=sensitivity)
+            note.write_text(note.read_text() + text + "\n")
+        self.m.refresh_index()
+        with closing(self.m.connect_db()) as conn, conn:
+            conn.execute("DELETE FROM memory_stems_fts")
+            conn.execute("PRAGMA user_version = 3")
+        self.assertEqual({"surface"}, self.item_ids(self.search(query="borrow")))
+        with closing(self.m.connect_db()) as conn:
+            summary, body = conn.execute(
+                "SELECT summary, body FROM memory_fts WHERE memory_id = 'secret'"
+            ).fetchone()
+            self.assertEqual((summary, body), ("", ""))
+            self.assertIsNone(conn.execute(
+                "SELECT stems FROM memory_stems_fts WHERE memory_id = 'secret'"
+            ).fetchone())
 
     def test_search_indexes_session_ids_and_emits_no_private_ranking_fields(self):
         for ident, session, start, budget in (
