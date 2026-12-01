@@ -71,6 +71,7 @@ required_dirs = %w[
   exports/codex
   exports/claude
   exports/antigravity
+  exports/workbuddy
   exports/gemini
   exports/hermes
   exports/openclaw
@@ -100,6 +101,7 @@ required_files = %w[
   exports/codex/AGENTS.md
   exports/claude/CLAUDE.md
   exports/antigravity/AGENTS.md
+  exports/workbuddy/AGENTS.md
   exports/gemini/GEMINI.md
   exports/hermes/HERMES.md
   exports/openclaw/MEMORY.md
@@ -146,7 +148,7 @@ check("agent permissions are least-privilege for ChatGPT and Gemini App/Web") do
     assert(entry["write_mode"] == "none", "#{name} write_mode must be none")
     assert(entry["export_targets"].empty?, "#{name} export_targets must be empty")
   end
-  %w[antigravity gemini_cli].each do |name|
+  %w[antigravity gemini_cli workbuddy].each do |name|
     entry = agents.fetch(name)
     assert(entry["max_sensitivity"] == "local-private", "#{name} max_sensitivity must be local-private")
     assert(entry["write_mode"] == "proposal_only", "#{name} write_mode must be proposal_only")
@@ -160,6 +162,22 @@ check("export rules block private content from repo exports") do
   assert(repo.fetch("deny").include?("confidential"), "repo_agents_md must deny confidential")
   assert(repo.fetch("deny").include?("secret"), "repo_agents_md must deny secret")
   assert(!repo.fetch("allow").include?("local-private"), "repo_agents_md must not allow local-private")
+  targets = rules.fetch("targets")
+  assert(targets.fetch("workbuddy_rules_md").reject { |key, _| key == "description" } ==
+         targets.fetch("antigravity_rules_md").reject { |key, _| key == "description" },
+         "WorkBuddy rules must match Antigravity sensitivity filtering")
+end
+
+check("WorkBuddy startup export and skill have valid frontmatter") do
+  export = read(File.join(ROOT, "exports/workbuddy/AGENTS.md"))
+  source = read(File.join(ROOT, "docs/startup/workbuddy.md"))
+  expected = "---\nenabled: true\nalwaysApply: true\n---\n" \
+             "<!-- agent-memory:workbuddy:start -->\n#{source.rstrip}\n<!-- agent-memory:workbuddy:end -->\n"
+  assert(export == expected, "WorkBuddy export differs from the canonical startup rule")
+  skill = read(File.join(ROOT, "docs/startup/workbuddy-skill.md"))
+  frontmatter = YAML.safe_load(skill.split(/^---\s*$/, 3).fetch(1))
+  assert(frontmatter.fetch("name") == "agent-memory", "WorkBuddy skill name must be agent-memory")
+  assert(frontmatter.fetch("description").is_a?(String), "WorkBuddy skill description must be a string")
 end
 
 check("doctor script runs clean and prints MCP registration") do
@@ -168,6 +186,7 @@ check("doctor script runs clean and prints MCP registration") do
   assert(output.include?("[mcp_servers.agent_memory]"), "doctor should print the Codex registration block")
   assert(output.include?("Gemini CLI"), "doctor should print the Gemini CLI registration block")
   assert(output.include?("Antigravity"), "doctor should print the Antigravity registration block")
+  assert(output.include?("AGENT_MEMORY_BOUND_AGENT"), "doctor should print the WorkBuddy identity binding")
 end
 
 check("Codex startup file installed", skip_in_ci: true) do

@@ -23,7 +23,7 @@ class StartupTests(unittest.TestCase):
             (self.root / profile['source']).write_text(body, encoding='utf-8')
             export = self.root / profile['export']
             export.parent.mkdir(parents=True, exist_ok=True)
-            export.write_text(startup.render(body, name), encoding='utf-8')
+            export.write_text(startup.render_export(body, name), encoding='utf-8')
         skill = (foundation.ROOT / 'docs/startup/antigravity-skill.md').read_text(encoding='utf-8')
         (self.root / 'docs/startup/antigravity-skill.md').write_text(skill, encoding='utf-8')
         self.body = (self.root / 'docs/startup/codex.md').read_text(encoding='utf-8')

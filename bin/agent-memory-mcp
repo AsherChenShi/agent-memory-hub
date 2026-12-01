@@ -51,6 +51,7 @@ from memory_capture_summary import summarize_capture, text_capture_heading
 import memory_emergency
 import memory_conflicts
 import memory_workboard
+import memory_handoff
 import memory_delegation
 from memory_episodes import local_path, private_write
 
@@ -1749,6 +1750,9 @@ AGENT_ALIASES = {
     "gemini_app": "gemini",
     "gemini-web": "gemini",
     "gemini_web": "gemini",
+    "workbuddy-ai": "workbuddy",
+    "workbuddy_ai": "workbuddy",
+    "codebuddy": "workbuddy",
 }
 
 
@@ -1757,6 +1761,18 @@ def canonical_agent_id(agent: str) -> str:
     if not raw:
         return "codex"
     return AGENT_ALIASES.get(raw) or raw.replace("-", "_")
+
+
+def mcp_session_agent(variable):
+    value = os.environ.get(variable, "").strip()
+    return canonical_agent_id(value) if value else None
+
+
+def check_mcp_bound_agent(raw, bound):
+    if raw is not None and not isinstance(raw, str):
+        raise ValueError("MCP agent must be a string")
+    if bound and raw and raw.strip() and canonical_agent_id(raw) != bound:
+        raise PermissionError(f"MCP session is bound to agent {bound!r}; got {raw!r}")
 
 
 def emergency_state() -> Dict[str, Any]:
@@ -2315,7 +2331,7 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
     # task-type budget; keep them small and fixed.
     add_section(
         "Agent Context",
-        "codex claude antigravity gemini hermes openclaw agent",
+        "codex claude antigravity workbuddy gemini hermes openclaw agent",
         {"scope": "global", "type": "agent_profile"},
         limit=4,
     )
@@ -3072,6 +3088,16 @@ def tool_schemas() -> List[Dict[str, Any]]:
             },
         },
         {
+            "name": "memory.handoff_read",
+            "description": "Read one task delivery using its recipient grant.",
+            "inputSchema": memory_handoff.delivery_schema(),
+        },
+        {
+            "name": "memory.handoff_ack",
+            "description": "Acknowledge one previously delivered revision and its full evidence hash map using the recipient grant.",
+            "inputSchema": memory_handoff.delivery_schema(receipt=True),
+        },
+        {
             "name": "memory.task_post",
             "description": "Post an expiring, policy-scoped note to a Zone W task workboard.",
             "inputSchema": {
@@ -3203,22 +3229,47 @@ def tool_schemas() -> List[Dict[str, Any]]:
             },
         },
     ]
+    default_agent = (mcp_session_agent("AGENT_MEMORY_BOUND_AGENT")
+                     or mcp_session_agent("AGENT_MEMORY_DEFAULT_AGENT"))
     for schema in schemas:
-        schema["inputSchema"].setdefault("properties", {})["delegation_token"] = {
+        if schema["name"] in {"memory.handoff_read", "memory.handoff_ack"}:
+            continue
+        inputs = schema["inputSchema"]
+        props = inputs.setdefault("properties", {})
+        props["delegation_token"] = {
             "type": "string", "description": "When present, enforces the worker's delegated read bounds.",
         }
+        if default_agent and "agent" in props:
+            props["agent"]["default"] = default_agent
+            if "agent" in inputs.get("required", ()):
+                inputs["required"].remove("agent")
     return schemas
 
 
 READ_TOOLS = {
     "memory.search", "memory.get", "memory.context_pack", "memory.answer", "memory.task_read",
     "memory.navigation", "memory.episodes_search", "memory.episodes_get", "memory.dream_read",
+    "memory.handoff_read",
 }
 
 
 def call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    bound = mcp_session_agent("AGENT_MEMORY_BOUND_AGENT")
+    default_agent = bound or mcp_session_agent("AGENT_MEMORY_DEFAULT_AGENT")
+    if default_agent and isinstance(name, str):
+        raw = arguments.get("agent")
+        check_mcp_bound_agent(raw, bound)
+        if name not in {"memory.handoff_read", "memory.handoff_ack",
+                        "memory.dream_read", "memory.dream_refine", "memory.dream_submit"}:
+            arguments = {**arguments, "agent": canonical_agent_id(raw) if raw and raw.strip() else default_agent}
+        elif bound and name in {"memory.handoff_read", "memory.handoff_ack"}:
+            check_mcp_bound_agent(arguments.get("recipient"), bound)
+            arguments = {**arguments, "recipient": bound}
     read = isinstance(name, str) and name in DELEGATED_READ_TOOLS
     with memory_delegation.bind(ROOT, arguments, read=read) as scoped:
+        # A delegation token can replace the requested agent with its issuer.
+        if bound:
+            check_mcp_bound_agent(scoped.get("agent"), bound)
         require_agent_access()
         return dispatch_tool(name, scoped)
 
@@ -3227,19 +3278,26 @@ def dispatch_tool(name, arguments):
     if name == "memory.delegate_pack":
         return content_result(delegate_pack(arguments))
     require_agent_access(write=not isinstance(name, str) or name not in READ_TOOLS)
+    if name in {"memory.handoff_read", "memory.handoff_ack"}:
+        operation = memory_handoff.read if name == "memory.handoff_read" else memory_handoff.ack
+        from types import SimpleNamespace
+        return content_result(operation(ROOT, SimpleNamespace(**globals()), **arguments))
     if name in {"memory.dream_next", "memory.dream_read", "memory.dream_refine", "memory.dream_submit"}:
         import memory_native_task
         from types import SimpleNamespace
         reader = SimpleNamespace(**globals())
+        bound = mcp_session_agent("AGENT_MEMORY_BOUND_AGENT")
         if name == "memory.dream_next":
             result = memory_native_task.next_job(ROOT, reader, arguments.get("project"), arguments.get("agent", "codex"))
         elif name == "memory.dream_read":
             result = memory_native_task.read_page(ROOT, reader, arguments["run_id"], arguments.get("cursor", 0),
-                                                  arguments.get("limit", 3000), arguments.get("input_hash"))
+                                                  arguments.get("limit", 3000), arguments.get("input_hash"), agent=bound)
         elif name == "memory.dream_refine":
-            result = memory_native_task.refine(ROOT, reader, arguments["run_id"], arguments["input_hash"], arguments["queries"])
+            result = memory_native_task.refine(ROOT, reader, arguments["run_id"], arguments["input_hash"],
+                                               arguments["queries"], agent=bound)
         else:
-            result = memory_native_task.submit(ROOT, reader, arguments["run_id"], arguments["input_hash"], arguments["response"])
+            result = memory_native_task.submit(ROOT, reader, arguments["run_id"], arguments["input_hash"],
+                                               arguments["response"], agent=bound)
         return content_result(result)
     if name == "memory.navigation":
         import memory_views
@@ -3255,21 +3313,24 @@ def dispatch_tool(name, arguments):
         policy_reader = module or SimpleNamespace(load_policy=load_policy, emergency_state=emergency_state)
         project, agent = arguments["project"], arguments.get("agent", "codex")
         if name == "memory.episodes_search":
-            result = {"items": memory_episodes.search(ROOT, policy_reader, project, arguments["query"], agent)}
-        else:
-            result = memory_episodes.get_event(ROOT, policy_reader, project, arguments["ref"], agent)
-        return content_result(result)
+            return content_result({"items": memory_episodes.search(
+                ROOT, policy_reader, project, arguments["query"], agent)})
+        event = memory_episodes.get_event(ROOT, policy_reader, project, arguments["ref"], agent)
+        if "content" not in event:
+            return content_result(event)
+        body = event.pop("content")
+        return {"content": [{"type": "text", "text": body}, *content_result(event)["content"]]}
     if name == "memory.search":
         return content_result(search_memories(arguments))
     if name == "memory.get":
         return content_result(get_memory(arguments))
     if name == "memory.context_pack":
         pack = context_pack(arguments)
-        if "explanations" in pack:
-            markdown = pack.pop("content")
-            # Keep the legacy Markdown block first on MCP clients that only read text.
-            return {"content": [{"type": "text", "text": markdown}, *content_result(pack)["content"]]}
-        return content_result(pack)
+        markdown = pack.pop("content")
+        pack["content_sha256"] = text_hash(markdown)
+        # Keep Markdown first and expose its machine-readable revision separately.
+        metadata = content_result(pack)["content"]
+        return {"content": ([{"type": "text", "text": markdown}] if markdown else []) + metadata}
     if name == "memory.task_post":
         return content_result(task_post(arguments))
     if name == "memory.task_read":
@@ -3377,6 +3438,11 @@ def serve() -> None:
     except PolicyLoadError as exc:
         sys.stderr.write(f"POLICY_LOAD_FAILED: {exc}\n")
         raise SystemExit(2)
+    session_agent = (mcp_session_agent("AGENT_MEMORY_BOUND_AGENT")
+                     or mcp_session_agent("AGENT_MEMORY_DEFAULT_AGENT"))
+    if session_agent and not configured_agent_policy(session_agent, allow_fallback=False):
+        sys.stderr.write(f"MCP session agent {session_agent!r} has no configured policy\n")
+        raise SystemExit(2)
     while True:
         message = read_mcp_message()
         if message is None:
@@ -3467,7 +3533,9 @@ def main() -> int:
     for field in memory_conflicts.TOPIC_FIELDS:
         propose_parser.add_argument("--" + field.replace("_", "-"))
 
-    subparsers.add_parser("serve", help="Run MCP stdio server")
+    serve_parser = subparsers.add_parser("serve", help="Run MCP stdio server")
+    serve_parser.add_argument("--default-agent", help="Default MCP caller identity")
+    serve_parser.add_argument("--bound-agent", help="Restrict MCP calls to this agent identity")
 
     args = parser.parse_args()
     if args.command == "lint-policies":
@@ -3509,6 +3577,13 @@ def main() -> int:
     elif args.command == "propose-write":
         json_response(propose_write(vars(args)))
     elif args.command in (None, "serve"):
+        if args.command == "serve":
+            for field in ("default_agent", "bound_agent"):
+                value = getattr(args, field)
+                if value is not None:
+                    if not value.strip():
+                        parser.error(f"--{field.replace('_', '-')} must be nonempty")
+                    os.environ["AGENT_MEMORY_" + field.upper()] = value
         serve()
     return 0
 

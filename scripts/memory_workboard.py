@@ -212,6 +212,8 @@ def promote(root, mcp, task_id, entry_ids=None, project=None, *, now=None):
 
 
 def add_parser(groups):
+    import memory_handoff
+
     workboard = groups.add_parser("workboard", help="Manage expiring Zone W task handoffs")
     actions = workboard.add_subparsers(dest="action", required=True)
     listing = actions.add_parser("list", help="List task IDs with unexpired entries")
@@ -225,9 +227,13 @@ def add_parser(groups):
     promotion.add_argument("--project", help="Override the proposal project")
     for command in (listing, show, prune, promotion):
         command.add_argument("--json", action="store_true", help="Emit JSON")
+    memory_handoff.add_parser(actions)
 
 
 def dispatch(args, root, load_mcp):
+    if args.action.startswith("handoff-"):
+        import memory_handoff
+        return memory_handoff.dispatch(args, root, load_mcp())
     try:
         if args.action == "show":
             result = read(root, load_mcp(), args.agent, args.task_id)

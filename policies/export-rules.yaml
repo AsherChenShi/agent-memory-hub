@@ -56,6 +56,17 @@ targets:
       - confidential
     deny:
       - secret
+  workbuddy_rules_md:
+    description: "WorkBuddy or WorkBuddy AI global rules file."
+    allow:
+      - public
+      - project-public
+    redact:
+      - local-private
+    reference_only:
+      - confidential
+    deny:
+      - secret
   context_pack:
     description: "Runtime context returned to an agent."
     allow:

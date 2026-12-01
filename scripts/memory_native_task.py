@@ -17,8 +17,12 @@ REFINEMENT_INSTRUCTIONS = (
 )
 
 
-def _assert_remote(root,mcp,run_id):
+def _assert_remote(root,mcp,run_id,*,agent=None):
     directory,status,snapshot=dream.read_run(root,run_id)
+    if agent is not None:
+        agents=mcp.load_policy().get('agents',{})
+        if resolve_agent(agents,snapshot['agent']) != agent:
+            raise PermissionError('Dreaming run belongs to a different agent')
     dream.assert_live(root,mcp,snapshot)
     authorize_remote(mcp,snapshot,load_config(root,mcp))
     return directory,status,snapshot
@@ -98,9 +102,9 @@ def _offer(root,run_id):
             **({'refinement_instructions': REFINEMENT_INSTRUCTIONS} if can_refine else {})}
 
 
-def read_page(root,mcp,run_id,cursor=0,limit=3000,input_hash=None):
+def read_page(root,mcp,run_id,cursor=0,limit=3000,input_hash=None,*,agent=None):
     mcp.require_agent_access()
-    directory,status,snapshot=_assert_remote(root,mcp,run_id)
+    directory,status,snapshot=_assert_remote(root,mcp,run_id,agent=agent)
     if input_hash is not None and input_hash != status['input_hash']:
         raise ValueError('input snapshot changed; restart reading at cursor zero')
     text=dream.snapshot_text(directory,status)
@@ -131,13 +135,13 @@ def _search_phrases(queries):
     return list(dict.fromkeys(terms))
 
 
-def refine(root, mcp, run_id, input_hash, queries):
+def refine(root, mcp, run_id, input_hash, queries, *, agent=None):
     """Retrieve additional authorized candidates for one prepared run."""
     mcp.require_agent_access(write=True)
     phrases = _search_phrases(queries)
     query_hash = digest(json.dumps(phrases, ensure_ascii=False))
     with vault_lock(root):
-        directory, status, snapshot = _assert_remote(root, mcp, run_id)
+        directory, status, snapshot = _assert_remote(root, mcp, run_id, agent=agent)
         if status['state'] != 'prepared':
             raise ValueError('only a prepared run can be refined')
         previous = status.get('refinement')
@@ -180,10 +184,10 @@ def refine(root, mcp, run_id, input_hash, queries):
         return {'run_id': run_id, 'input_hash': status['input_hash'], 'added': added, 'duplicate': False}
 
 
-def submit(root,mcp,run_id,input_hash,response):
+def submit(root,mcp,run_id,input_hash,response,*,agent=None):
     with vault_lock(root):
         mcp.require_agent_access(write=True)
-        directory,status,snapshot=_assert_remote(root,mcp,run_id)
+        directory,status,snapshot=_assert_remote(root,mcp,run_id,agent=agent)
         if input_hash!=status['input_hash']:
             raise ValueError('response does not match the selected input snapshot')
         plan=dream.validate(snapshot,response)

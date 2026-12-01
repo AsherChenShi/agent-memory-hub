@@ -30,6 +30,7 @@ truth) lives under `exports/<agent>/`.
 | Codex | yes, daily | Repo edits, tests, code review, local automation | `exports/codex/AGENTS.md` |
 | Claude Code | yes, daily | Long-context design, architecture review, refactor plans | `exports/claude/CLAUDE.md` |
 | Antigravity | yes, daily | Agentic IDE / App / `agy` CLI engineering, multi-step & browser workflows | `exports/antigravity/AGENTS.md` |
+| WorkBuddy | yes | Desktop and CLI workflows in WorkBuddy and WorkBuddy AI | `exports/workbuddy/AGENTS.md` |
 | Gemini CLI | yes, daily | Terminal coding, fast repo exploration, CLI-driven edits & reviews | `exports/gemini/GEMINI.md` |
 | Hermes | candidate | Always-on assistant / messaging entry point | `exports/hermes/HERMES.md` |
 | OpenClaw | candidate | Local automation, memory-wiki experiments | `exports/openclaw/MEMORY.md` |
@@ -66,6 +67,12 @@ truth) lives under `exports/<agent>/`.
   non-trivial tasks; propose durable learnings with `memory.propose_write`
   (never direct `wiki/` edits); keep remote Dreaming disabled
   (`cloud_processing: false`).
+
+### WorkBuddy
+
+- WorkBuddy (`~/.workbuddy`) and WorkBuddy AI (`~/.workbuddy-ai`) use the `workbuddy` identity on the local MCP server.
+- The bundle installs an always-on rule, the `agent-memory` skill, and a `UserPromptSubmit` hook for task recall. The episode normalizer imports explicitly selected session JSONL as evidence.
+- Proposals follow the same human approval process as other coding agents. Remote Dreaming stays disabled.
 
 ## Candidates (not yet in daily use — one line until they are)
 

@@ -34,6 +34,17 @@ agents:
     export_targets:
       - antigravity_rules_md
     cloud_processing: false
+  workbuddy:
+    allowed_scopes:
+      - global
+      - project
+      - repo
+    max_sensitivity: local-private
+    sensitive_access: reference_only
+    write_mode: proposal_only
+    export_targets:
+      - workbuddy_rules_md
+    cloud_processing: false
   gemini_cli:
     allowed_scopes:
       - global

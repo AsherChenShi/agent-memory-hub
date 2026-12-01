@@ -69,8 +69,13 @@ def check_paths(root, paths, deny=()):
     return findings
 
 
-def check_templates(root, manifest):
-    findings = []
+def check_templates(root, manifest, paths=()):
+    findings = [
+        (relative, 'unpinned-public-template')
+        for relative in paths
+        if (relative == 'agents/registry.md' or relative.startswith('exports/'))
+        and relative not in manifest and (root / relative).exists()
+    ]
     for relative, expected in manifest.items():
         path = root / relative
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
@@ -89,7 +94,7 @@ def main():
     raw = subprocess.check_output(['git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'], cwd=root)
     paths = sorted(set(p for p in raw.decode().split('\0') if p))
     manifest = json.loads((root / 'public-templates.json').read_text())
-    findings = check_paths(root, paths, deny) + check_templates(root, manifest)
+    findings = check_paths(root, paths, deny) + check_templates(root, manifest, paths)
     for path, rule in findings:
         print('BLOCK ' + rule + ': ' + path)
     print(('FAIL' if findings else 'PASS') + ' public distribution: ' + str(len(paths)) + ' files inspected')

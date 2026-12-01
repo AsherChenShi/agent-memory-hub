@@ -89,8 +89,8 @@ check("get command reads project rules") do
   assert(item.fetch("body").include?("Do not store secrets"), "project rules body missing expected safety rule")
 end
 
-check("antigravity and gemini_cli read project rules while gemini web/app is denied") do
-  %w[antigravity agy gemini_cli gemini-cli].each do |agent_id|
+check("antigravity, workbuddy and gemini_cli read project rules while gemini web/app is denied") do
+  %w[antigravity agy workbuddy workbuddy-ai gemini_cli gemini-cli].each do |agent_id|
     res = run_json(BIN, "get", "project_example_rules", "--agent", agent_id)
     assert(res.dig("item", "access") == "allow", "#{agent_id} should read project-public rules")
   end

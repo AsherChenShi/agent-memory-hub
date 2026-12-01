@@ -19,7 +19,7 @@ INDEX_TARGETS = (
     Path('indexes/memory-write.lock'),
 )
 OBSIDIAN_APP = Path('/Applications/Obsidian.app')
-AGENTS = ('codex', 'claude', 'antigravity', 'gemini')
+AGENTS = ('codex', 'claude', 'antigravity', 'gemini', 'workbuddy')
 OBSIDIAN_TARGETS = (
     *(Path('obsidian') / name for name in obsidian.VIEWS),
     *(Path('.obsidian') / name for name in ('graph.json', 'bookmarks.json', obsidian.COMMUNITY_PLUGINS)),
@@ -37,7 +37,9 @@ MCP_CHECK = {
 }
 
 
-def installed_agents(home):
+def installed_agents(home=None):
+    workbuddy = startup.workbuddy_roots(home, installed_only=True)
+    home = Path(home or Path.home()).expanduser().absolute()
     gemini = home / '.gemini'
     bundle = startup.plugin_directory(home)
     antigravity = (gemini / 'antigravity').is_dir() or bundle.is_dir()
@@ -50,6 +52,7 @@ def installed_agents(home):
         'claude': (home / '.claude').is_dir() or (home / '.claude.json').is_file(),
         'antigravity': antigravity,
         'gemini': gemini_cli,
+        'workbuddy': bool(workbuddy),
     }
     return [agent for agent in AGENTS if present[agent]]
 
@@ -99,8 +102,9 @@ def install_hook(root):
 def init(root, get_mcp, *, home=None, agents=None, with_obsidian=None, with_packs=None,
          yes=False, dry_run=False):
     root = Path(root).resolve()
+    workbuddy_home = home
     home = Path(home or Path.home()).expanduser().absolute()
-    selected = select_agents(home, agents)
+    selected = select_agents(workbuddy_home, agents)
     if with_obsidian is None:
         with_obsidian = (root / '.obsidian').exists() or OBSIDIAN_APP.exists()
     apply = yes and not dry_run
@@ -122,14 +126,19 @@ def init(root, get_mcp, *, home=None, agents=None, with_obsidian=None, with_pack
     external = []
     internal = [*(root / path for path in INDEX_TARGETS), root / HOOK, startup.backup_path(root / HOOK)]
     for agent in selected:
-        target = startup.default_target(agent, home)
         export = root / startup.PROFILES[agent]['export']
+        internal.append(export)
+        if agent == 'workbuddy':
+            targets = [path for config in startup.workbuddy_roots(workbuddy_home)
+                       for path in startup.workbuddy_bundle_paths(config)]
+            client_plans[agent] = plan('startup_bundle', [export, *targets], agent=agent)
+            continue
+        target = startup.default_target(agent, home)
         config = mcp_targets(root, home, agent)
         rules = plan('startup', [target, export], agent=agent)
         registration = plan('mcp_config', config, agent=agent)
         client_plans[agent] = (target, rules, registration)
         external.extend([target, *config])
-        internal.append(export)
 
     obsidian_files = [root / path for path in OBSIDIAN_TARGETS]
     obsidian_plan = plan('obsidian_sync', obsidian_files, enabled=with_obsidian)
@@ -150,7 +159,12 @@ def init(root, get_mcp, *, home=None, agents=None, with_obsidian=None, with_pack
             index_result = mcp.refresh_index()
         index.update(status='refreshed', result=index_result)
         hook['status'] = install_hook(root)
-        for agent, (target, rules, registration) in client_plans.items():
+        for agent, client_plan in client_plans.items():
+            if agent == 'workbuddy':
+                bundle = startup.workbuddy_bundle_sync(root, home=workbuddy_home, backup=True)
+                client_plan.update(status='synced', result=bundle)
+                continue
+            target, rules, registration = client_plan
             if agent == 'antigravity':
                 bundle = startup.plugin_sync(root, home=home, backup=True)
                 registration.update(status='synced', result=bundle)
@@ -241,12 +255,16 @@ def check_hook(root):
 def check_clients(root, home):
     clients = {}
     for agent in installed_agents(home):
-        target = startup.default_target(agent, home)
         try:
-            startup.reject_symlinks(home, [target, *mcp_targets(root, home, agent)])
+            if agent == 'workbuddy':
+                clients[agent] = startup.workbuddy_bundle_check(root, home=home, stdio=True)
+                continue
+            client_home = Path(home or Path.home()).expanduser().absolute()
+            target = startup.default_target(agent, client_home)
+            startup.reject_symlinks(client_home, [target, *mcp_targets(root, client_home, agent)])
             rules = startup.check(root, target, agent)
-            config = (startup.plugin_check(root, home=home) if agent == 'antigravity'
-                      else MCP_CHECK[agent](root, home=home))
+            config = (startup.plugin_check(root, home=client_home) if agent == 'antigravity'
+                      else MCP_CHECK[agent](root, home=client_home))
             clients[agent] = {'ok': rules['ok'] and config['ok'], 'startup': rules, 'mcp_config': config}
         except (OSError, ValueError) as error:
             clients[agent] = {'ok': False, 'error': str(error)}
@@ -255,7 +273,6 @@ def check_clients(root, home):
 
 def doctor(root, get_mcp, *, home=None, portable=False):
     root = Path(root).resolve()
-    home = Path(home or Path.home()).expanduser().absolute()
     checks = {}
 
     def run(name, check, *args, skip=False):
@@ -280,7 +297,7 @@ def doctor(root, get_mcp, *, home=None, portable=False):
 
 def add_parser(groups):
     setup = groups.add_parser('init', help='Preview or apply local agent setup')
-    setup.add_argument('--agents', help='Comma-separated list of codex, claude, antigravity, gemini')
+    setup.add_argument('--agents', help='Comma-separated list of codex, claude, antigravity, gemini, workbuddy')
     setup.add_argument('--with-packs', '--install-packs', nargs='?', const='all', metavar='PACKS',
                        help='Install a comma-separated list of starter packs or all packs')
     mode = setup.add_mutually_exclusive_group()
@@ -327,8 +344,12 @@ def dispatch(args, root, get_mcp):
                 print(f"    {outcome['error']}")
             for agent, client in outcome.get('agents', {}).items():
                 if not client['ok']:
-                    messages = [client['error']] if 'error' in client else dict.fromkeys(
-                        client['startup']['problems'] + client['mcp_config']['problems'])
+                    if 'error' in client:
+                        messages = [client['error']]
+                    elif 'problems' in client:
+                        messages = client['problems']
+                    else:
+                        messages = dict.fromkeys(client['startup']['problems'] + client['mcp_config']['problems'])
                     for message in messages:
                         print(f'    {agent}: {message}')
     return 0 if result['ok'] else 1

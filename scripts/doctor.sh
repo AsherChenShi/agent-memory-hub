@@ -83,6 +83,15 @@ echo "      \"command\": \"$MCP\","
 echo "      \"args\": [\"serve\"]"
 echo "    }"
 echo "    Plugin bundle (MCP + rules + skill): bin/agent-memory-cli startup plugin-sync"
+echo
+echo "  WorkBuddy / WorkBuddy AI — ~/.workbuddy/mcp.json and ~/.workbuddy-ai/mcp.json:"
+echo "    \"agent_memory\": {"
+echo "      \"type\": \"stdio\","
+echo "      \"command\": \"$MCP\","
+echo "      \"args\": [\"serve\"],"
+echo "      \"env\": { \"AGENT_MEMORY_DEFAULT_AGENT\": \"workbuddy\", \"AGENT_MEMORY_BOUND_AGENT\": \"workbuddy\" }"
+echo "    }"
+echo "    Bundle (honors WORKBUDDY_CONFIG_DIR): bin/agent-memory-cli startup workbuddy-sync --backup"
 
 echo
 printf 'Summary: %d ok, %d warn, %d fail\n' "$ok" "$warn" "$fail"

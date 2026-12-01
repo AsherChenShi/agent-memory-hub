@@ -1,7 +1,7 @@
 {
   "id": "agent-memory-wechat-capture",
   "name": "Agent Memory WeChat Capture",
-  "description": "Save explicitly shared links to the local Agent Memory collection.",
+  "description": "Collect shared links and knowledge-rich text in Agent Memory and return a local summary.",
   "activation": {"onStartup": true},
   "configSchema": {
     "type": "object",

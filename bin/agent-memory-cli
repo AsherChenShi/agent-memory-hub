@@ -1181,7 +1181,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     if args.group == "startup":
         import memory_startup
-        result = memory_startup.dispatch(args, ROOT)
+        try:
+            result = memory_startup.dispatch(args, ROOT)
+        except (OSError, ValueError) as exc:
+            result = {"ok": False, "error": str(exc)}
         _print(result)
         return 0 if result["ok"] else 1
     if args.group == "views":
@@ -1194,7 +1197,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     if args.group == "episodes":
         import memory_episodes
-        _print(memory_episodes.dispatch(args, ROOT, _mcp()))
+        try:
+            mcp = _mcp() if args.action in ("search", "get") else None
+            result = memory_episodes.dispatch(args, ROOT, mcp)
+        except (OSError, ValueError, KeyError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if isinstance(result, str):
+            sys.stdout.write(result)
+        else:
+            _print(result)
         return 0
     if args.group == "secrets":
         if args.action == "check":

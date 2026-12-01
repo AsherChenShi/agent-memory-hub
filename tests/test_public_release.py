@@ -62,3 +62,17 @@ class PublicReleaseTests(unittest.TestCase):
             self.assertEqual(check_templates(root, manifest), [('template.md', 'changed-public-template')])
             path.unlink()
             self.assertEqual(check_templates(root, manifest), [('template.md', 'changed-public-template')])
+
+    def test_registry_and_startup_exports_require_manifest_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = ['agents/registry.md', 'exports/workbuddy/AGENTS.md']
+            contents = b'Reviewed public template'
+            for relative in paths:
+                path = root / relative
+                path.parent.mkdir(parents=True)
+                path.write_bytes(contents)
+            self.assertEqual(check_templates(root, {}, paths),
+                             [(relative, 'unpinned-public-template') for relative in paths])
+            manifest = {relative: hashlib.sha256(contents).hexdigest() for relative in paths}
+            self.assertEqual(check_templates(root, manifest, paths), [])

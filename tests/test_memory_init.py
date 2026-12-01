@@ -32,7 +32,7 @@ class MemoryInitTests(unittest.TestCase):
             (self.root / directory).mkdir(parents=True)
         for relative in ('.gitignore', 'agents/registry.md', 'profile/preferences.md',
                          'bin/agent-memory-cli', 'bin/agent-memory-mcp', 'scripts/hooks/pre-commit',
-                         'secrets/refs.yaml'):
+                         startup.WORKBUDDY_HOOK_SOURCE, 'secrets/refs.yaml'):
             dest = self.root / relative
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(foundation.ROOT / relative, dest)
@@ -42,8 +42,10 @@ class MemoryInitTests(unittest.TestCase):
         home_override.start()
         self.addCleanup(home_override.stop)
         self.env = dict(os.environ, HOME=str(self.env_home), PYTHONDONTWRITEBYTECODE='1')
+        self.env.pop('WORKBUDDY_CONFIG_DIR', None)
+        self.env.pop('CODEBUDDY_CONFIG_DIR', None)
 
-    def cli(self, *args, code=0, home=True, json_output=True, env=None):
+    def cli(self, *args, code=0, home=True, json_output=True, env=None, result_json=False):
         command = [sys.executable, '-B', str(self.root / 'bin/agent-memory-cli'), *args]
         if home:
             command.extend(('--home', str(self.home)))
@@ -54,7 +56,7 @@ class MemoryInitTests(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         self.assertEqual(result.stderr, '')
         self.assertEqual(list(self.env_home.iterdir()), [])
-        return json.loads(result.stdout) if json_output else result.stdout
+        return json.loads(result.stdout) if json_output or result_json else result.stdout
 
     def write(self, relative, content):
         path = self.home / relative
@@ -63,7 +65,7 @@ class MemoryInitTests(unittest.TestCase):
         return path
 
     def set_up_all(self):
-        return self.cli('init', '--yes', '--no-obsidian', '--agents', 'codex,claude,antigravity,gemini')
+        return self.cli('init', '--yes', '--no-obsidian', '--agents', 'codex,claude,antigravity,gemini,workbuddy')
 
     def snapshot(self, directory):
         return {
@@ -80,10 +82,10 @@ class MemoryInitTests(unittest.TestCase):
         self.assertFalse(report['applied'])
         self.assertCountEqual(report['agents'], startup.PROFILES)
         actions = report['actions']
-        self.assertEqual(len(actions), 11)
+        self.assertEqual(len(actions), 12)
         self.assertEqual(
             {item['action'] for item in actions},
-            {'index_refresh', 'git_hooks', 'startup', 'mcp_config', 'obsidian_sync'},
+            {'index_refresh', 'git_hooks', 'startup', 'startup_bundle', 'mcp_config', 'obsidian_sync'},
         )
         for item in actions:
             self.assertEqual(item['status'], 'planned')
@@ -154,6 +156,129 @@ class MemoryInitTests(unittest.TestCase):
         self.assertCountEqual(health['checks']['client_wiring']['agents'], startup.PROFILES)
         self.assertGreater(health['checks']['index_and_recall']['recalled'], 0)
         self.assertIn('Memory Hub health', self.cli('doctor', json_output=False))
+
+    def test_workbuddy_full_bundle_dual_roots_preserves_settings_rules_and_mcp_backups(self):
+        originals = {}
+        custom_hook = {'type': 'command', 'command': 'python3 /tmp/user/auto_recall.py', 'timeout': 3}
+        other_hook = {'matcher': 'shell', 'hooks': [{'type': 'command', 'command': 'echo done'}]}
+        original_settings = {
+            'sandbox': {'mode': 'sandboxed'}, 'claw': {'enabled': False}, 'enabledPlugins': ['custom'],
+            'hooks': {
+                'PostToolUse': [other_hook],
+                'UserPromptSubmit': [
+                    {'matcher': '*', 'hooks': [custom_hook, {'type': 'command',
+                                                             'command': 'python3 ./hooks/auto_recall.py'}]},
+                    {'matcher': 'legacy', 'hooks': [{'type': 'command',
+                                                     'command': 'python3 hooks/auto_recall.py'}]},
+                ],
+            },
+        }
+        default_roots = ('.workbuddy', '.workbuddy-ai')
+        for name in default_roots:
+            for relative, content in {
+                'mcp.json': json.dumps({'settings': 1, 'mcpServers': {'other': {'command': 'echo'}}}),
+                '.mcp.json': json.dumps({'mcpServers': {'agent_memory': {'command': 'old'}, 'other': {}}}),
+                'settings.json': json.dumps(original_settings),
+                'CODEBUDDY.md': '# Personal instructions\r\n',
+                startup.WORKBUDDY_RULE: ('---\r\ndescription: My rules\r\nenabled: true\r\n'
+                                         'alwaysApply: true\r\n---\r\nPersonal intro\r\n'
+                                         + startup.render('old rules', 'workbuddy') + 'Personal end\r\n'),
+            }.items():
+                originals[self.write(f'{name}/{relative}', content)] = content.encode()
+        preview = self.cli('init', '--dry-run', '--no-obsidian')
+        self.assertEqual(preview['agents'], ['workbuddy'])
+        plan = next(action for action in preview['actions'] if action['action'] == 'startup_bundle')
+        self.assertTrue(set(str(path) for path in originals if path.name != 'CODEBUDDY.md') <= set(plan['targets']))
+        self.assertTrue(self.cli('init', '--yes', '--agents', 'codebuddy', '--no-obsidian')['ok'])
+        for path, original in originals.items():
+            backup = startup.backup_path(path)
+            if path.name == 'CODEBUDDY.md':
+                self.assertEqual(path.read_bytes(), original)
+                self.assertFalse(backup.exists())
+            else:
+                self.assertEqual(backup.read_bytes(), original)
+                self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+        for name in default_roots:
+            config = self.home / name
+            rule = (config / startup.WORKBUDDY_RULE).read_bytes()
+            self.assertTrue(rule.startswith(originals[config / startup.WORKBUDDY_RULE].split(
+                b'<!-- agent-memory:workbuddy:start -->')[0]))
+            self.assertTrue(rule.endswith(b'Personal end\r\n'))
+            self.assertEqual(rule.count(b'## Shared Memory'), 1)
+            settings = json.loads((config / 'settings.json').read_text())
+            self.assertEqual({k: v for k, v in settings.items() if k != 'hooks'},
+                             {k: v for k, v in original_settings.items() if k != 'hooks'})
+            self.assertEqual(settings['hooks']['PostToolUse'], [other_hook])
+            self.assertEqual(settings['hooks']['UserPromptSubmit'], [{'matcher': '*', 'hooks': [
+                custom_hook, {'type': 'command', 'command': f'python3 "{config / startup.WORKBUDDY_HOOK}"', 'timeout': 10},
+            ]}])
+            for filename, expected_other in (('mcp.json', {'command': 'echo'}), ('.mcp.json', {})):
+                data = json.loads((config / filename).read_text())
+                self.assertEqual(data['mcpServers'], {
+                    'other': expected_other, 'agent_memory': startup.workbuddy_mcp_entry(self.root),
+                })
+                if filename == 'mcp.json':
+                    self.assertEqual(data['settings'], 1)
+            self.assertTrue((config / startup.WORKBUDDY_SKILL).is_file())
+
+        before = self.snapshot(self.home)
+        sync = self.cli('startup', 'sync', '--agent', 'workbuddy_ai', '--backup', json_output=False, result_json=True)
+        self.assertFalse(sync['changed'])
+        self.assertEqual(self.snapshot(self.home), before)
+        health = self.cli('doctor')['checks']['client_wiring']['agents']['workbuddy']
+        self.assertEqual([item['mcp_stdio'] for item in health['roots']], ['passed', 'passed'])
+        (self.home / '.workbuddy-ai/.mcp.json').write_text('{}')
+        health = self.cli('doctor', code=1)['checks']['client_wiring']['agents']['workbuddy']
+        self.assertEqual([item['ok'] for item in health['roots']], [True, False])
+        self.assertIn('.mcp.json', health['roots'][1]['problems'][0])
+        self.assertTrue(self.cli('startup', 'workbuddy-sync', '--backup', json_output=False, result_json=True)['ok'])
+        self.assertEqual(startup.backup_path(self.home / '.workbuddy-ai/.mcp.json').read_bytes(),
+                         originals[self.home / '.workbuddy-ai/.mcp.json'])
+
+    def test_workbuddy_override_takes_precedence_in_startup_init_and_doctor(self):
+        self.write('.workbuddy/CODEBUDDY.md', 'Keep default rules')
+        self.write('.workbuddy-ai/CODEBUDDY.md', 'Keep alternate rules')
+        home_snapshot = self.snapshot(self.home)
+        override = self.base / 'Work Buddy settings $local'
+        env = dict(self.env, WORKBUDDY_CONFIG_DIR=str(override),
+                   CODEBUDDY_CONFIG_DIR=str(self.base / 'legacy'))
+        result = self.cli('init', '--yes', '--no-obsidian', env=env)
+        self.assertEqual(result['agents'], ['workbuddy'])
+        self.assertFalse((override / '.mcp.json').exists())
+        health = self.cli('doctor', env=env)['checks']['client_wiring']['agents']['workbuddy']
+        self.assertEqual([(item['config_dir'], item['mcp_stdio']) for item in health['roots']],
+                         [(str(override), 'passed')])
+        self.assertTrue(self.cli('startup', 'workbuddy-check', env=env, json_output=False, result_json=True)['ok'])
+        self.assertTrue(self.cli('startup', 'sync', '--agent', 'all', env=env,
+                                 json_output=False, result_json=True)['ok'])
+        self.assertTrue(self.cli('startup', 'check', '--agent', 'all', env=env,
+                                 json_output=False, result_json=True)['ok'])
+        workbuddy_files = {key: value for key, value in self.snapshot(self.home).items()
+                           if key.parts[0] in ('.workbuddy', '.workbuddy-ai')}
+        self.assertEqual(workbuddy_files, home_snapshot)
+        self.assertFalse(Path(env['CODEBUDDY_CONFIG_DIR']).exists())
+
+    def test_workbuddy_preflight_rejects_invalid_second_root_without_partial_sync(self):
+        target = self.write('.workbuddy/settings.json', '{"sandbox":{"mode":"sandboxed"}}')
+        self.write('.workbuddy-ai/settings.json', '{"hooks":{"UserPromptSubmit":false}}')
+        before = self.snapshot(self.home)
+        result = self.cli('startup', 'workbuddy-sync', '--backup', code=1,
+                          json_output=False, result_json=True)
+        self.assertIn('UserPromptSubmit must be a JSON array', result['error'])
+        self.assertEqual(self.snapshot(self.home), before)
+        self.assertFalse(startup.backup_path(target).exists())
+
+    def test_workbuddy_app_detection_for_an_unconfigured_home(self):
+        apps = self.base / 'applications'
+        apps.mkdir()
+        with mock.patch.object(startup, 'WORKBUDDY_APP_DIR', apps), mock.patch.dict(os.environ):
+            os.environ.pop('WORKBUDDY_CONFIG_DIR', None)
+            self.assertNotIn('workbuddy', memory_init.installed_agents())
+            self.assertEqual(startup.workbuddy_roots(), [self.env_home / '.workbuddy'])
+            (apps / 'WorkBuddy AI.app').mkdir()
+            self.assertEqual(memory_init.installed_agents(), ['workbuddy'])
+            (apps / 'WorkBuddy.app').mkdir()
+            self.assertEqual(startup.workbuddy_roots(), [self.env_home / '.workbuddy', self.env_home / '.workbuddy-ai'])
 
     def test_managed_codex_insertion_repair_and_backup_only_once(self):
         prefix = '# User configuration\r\n[features]\r\ncustom = true\r\n'

@@ -2,6 +2,8 @@
 import json
 import os
 import re
+import shlex
+import subprocess
 from pathlib import Path
 from memory_episodes import digest, private_write, vault_lock
 
@@ -35,6 +37,12 @@ PROFILES = {
         'default_target': '.gemini/config/plugins/agent-memory/rules/AGENTS.md',
         'marker': 'antigravity',
     },
+    'workbuddy': {
+        'source': 'docs/startup/workbuddy.md',
+        'export': 'exports/workbuddy/AGENTS.md',
+        'default_target': '.workbuddy/rules/agent-memory.md',
+        'marker': 'workbuddy',
+    },
 }
 
 PROFILE_ALIASES = {
@@ -45,6 +53,9 @@ PROFILE_ALIASES = {
     'agy': 'antigravity',
     'antigravity-cli': 'antigravity',
     'antigravity_cli': 'antigravity',
+    'workbuddy-ai': 'workbuddy',
+    'workbuddy_ai': 'workbuddy',
+    'codebuddy': 'workbuddy',
 }
 
 CLAUDE_LEGACY = (
@@ -113,8 +124,15 @@ def update(existing, body, agent='codex'):
 
 
 def default_target(agent='codex', home=None):
-    _, profile = resolve_profile(agent)
+    key, profile = resolve_profile(agent)
+    if key == 'workbuddy':
+        return workbuddy_roots(home)[0] / WORKBUDDY_RULE
     return Path(home or Path.home()) / profile['default_target']
+
+
+def render_export(body, agent):
+    key, _ = resolve_profile(agent)
+    return (WORKBUDDY_FRONTMATTER if key == 'workbuddy' else '') + render(body, key)
 
 
 def read_client_file(path):
@@ -188,10 +206,12 @@ def check(root, target=None, agent='codex'):
                 problems.append('managed section missing; run startup sync')
             elif parts[1] != expected:
                 problems.append('managed section differs from canonical startup source')
+            if key == 'workbuddy' and workbuddy_frontmatter(installed) != installed:
+                problems.append('WorkBuddy always-on rule frontmatter is missing or incomplete')
         except ValueError as error:
             problems.append(str(error))
     export_path = root / profile['export']
-    if not export_path.exists() or export_path.read_text(encoding='utf-8') != expected:
+    if not export_path.exists() or export_path.read_text(encoding='utf-8') != render_export(body, key):
         problems.append('derived export differs from canonical startup source')
     return {'ok': not problems, 'agent': key, 'target': str(resolved_target), 'problems': problems}
 
@@ -204,9 +224,11 @@ def sync(root, target=None, agent='codex', *, backup=False):
         raise ValueError('startup target symlink requires explicit review')
     with vault_lock(root):
         body = (root / profile['source']).read_text(encoding='utf-8')
-        expected = render(body, key)
+        expected = render_export(body, key)
         before = read_client_file(resolved_target) if resolved_target.exists() else None
         after = update(before or '', body, key)
+        if key == 'workbuddy':
+            after = workbuddy_frontmatter(after)
         export = root / profile['export']
         if not export.exists() or export.read_text(encoding='utf-8') != expected:
             private_write(export, expected)
@@ -658,15 +680,254 @@ def codex_mcp_sync(root, home=None, *, backup=False):
                 'already_present': already_present, 'problems': []}
 
 
+WORKBUDDY_FRONTMATTER = '---\nenabled: true\nalwaysApply: true\n---\n'
+WORKBUDDY_RULE = 'rules/agent-memory.md'
+WORKBUDDY_SKILL = 'skills/agent-memory/SKILL.md'
+WORKBUDDY_HOOK = 'hooks/auto_recall.py'
+WORKBUDDY_HOOK_SOURCE = 'scripts/hooks/workbuddy_auto_recall.py'
+WORKBUDDY_APP_DIR = Path('/Applications')
+WORKBUDDY_CLIENTS = {
+    '.workbuddy': 'WorkBuddy.app',
+    '.workbuddy-ai': 'WorkBuddy AI.app',
+}
+
+
+def workbuddy_roots(home=None, *, installed_only=False):
+    override = os.environ.get('WORKBUDDY_CONFIG_DIR')
+    if override:
+        return [Path(override).expanduser().absolute()]
+    base = Path(home or Path.home()).expanduser().absolute()
+    candidates = [base / name for name in WORKBUDDY_CLIENTS]
+    existing = [path for path in candidates if path.is_dir()]
+    if existing:
+        return existing
+    # An explicit home is an isolated client environment.
+    apps = [base / name for name, app in WORKBUDDY_CLIENTS.items()
+            if home is None and (WORKBUDDY_APP_DIR / app).is_dir()]
+    if installed_only:
+        return apps
+    return candidates if len(apps) == len(candidates) else candidates[:1]
+
+
+def workbuddy_frontmatter(text):
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].rstrip('\r\n') != '---':
+        return WORKBUDDY_FRONTMATTER + text
+    end = next((i for i, line in enumerate(lines[1:], 1) if line.rstrip('\r\n') == '---'), None)
+    if end is None:
+        raise ValueError('WorkBuddy rule frontmatter is missing its closing delimiter')
+    added = []
+    for key in ('enabled', 'alwaysApply'):
+        values = [match[1] for line in lines[1:end] if (match := re.match(rf'^{key}\s*:\s*(.*)', line))]
+        if not values:
+            added.append(f'{key}: true' + ('\r\n' if lines[0].endswith('\r\n') else '\n'))
+        elif len(values) != 1 or not re.fullmatch(r'true(?:[ \t]+#.*)?', values[0].strip()):
+            raise ValueError(f'WorkBuddy rule requires {key}: true; review the existing frontmatter')
+    return ''.join([*lines[:end], *added, *lines[end:]])
+
+
+def workbuddy_mcp_entry(root):
+    return {'type': 'stdio', **gemini_mcp_entry(root),
+            'env': {'AGENT_MEMORY_DEFAULT_AGENT': 'workbuddy', 'AGENT_MEMORY_BOUND_AGENT': 'workbuddy'}}
+
+
+def workbuddy_bundle_paths(config):
+    paths = [config / path for path in (WORKBUDDY_RULE, WORKBUDDY_SKILL, WORKBUDDY_HOOK,
+                                         'settings.json', 'mcp.json')]
+    shadow = config / '.mcp.json'
+    if shadow.exists() or shadow.is_symlink():
+        paths.append(shadow)
+    return paths
+
+
+def _workbuddy_hook_entry(path):
+    value = str(path)
+    quoted = shlex.quote(value) if any(char in value for char in '\\`"$') else f'"{value}"'
+    return {'type': 'command', 'command': f'python3 {quoted}', 'timeout': 10}
+
+
+def _is_workbuddy_hook(entry, config):
+    command = entry.get('command') if isinstance(entry, dict) else None
+    if not isinstance(command, str):
+        return False
+    try:
+        arguments = shlex.split(command)
+    except ValueError:
+        return False
+    for argument in arguments[1:]:
+        path = Path(argument).expanduser()
+        if (config / path == config / WORKBUDDY_HOOK
+                or path.parts[-3:] == ('agent-memory', 'hooks', 'auto_recall.py')):
+            return True
+    return False
+
+
+def _workbuddy_settings(data, config):
+    hooks = data.setdefault('hooks', {})
+    if not isinstance(hooks, dict):
+        raise ValueError('settings.json hooks must be a JSON object')
+    groups = hooks.setdefault('UserPromptSubmit', [])
+    if not isinstance(groups, list):
+        raise ValueError('settings.json hooks.UserPromptSubmit must be a JSON array')
+    expected = _workbuddy_hook_entry(config / WORKBUDDY_HOOK)
+    merged = []
+    installed = False
+    for group in groups:
+        if not isinstance(group, dict) or not isinstance(group.get('hooks'), list):
+            raise ValueError('settings.json UserPromptSubmit hook group must contain a hooks array')
+        entries = []
+        removed = False
+        for entry in group['hooks']:
+            if not _is_workbuddy_hook(entry, config):
+                entries.append(entry)
+            elif not installed and group.get('matcher') == '*':
+                entries.append(expected)
+                installed = True
+            else:
+                removed = True
+        if entries or not removed or group.keys() - {'matcher', 'hooks'}:
+            merged.append({**group, 'hooks': entries})
+    if not installed:
+        merged.append({'matcher': '*', 'hooks': [expected]})
+    hooks['UserPromptSubmit'] = merged
+
+
+def _workbuddy_json(path, before, root, config):
+    data = json.loads(before) if before and before.strip() else {}
+    if not isinstance(data, dict):
+        raise ValueError(f'{path.name} root must be a JSON object')
+    if path.name == 'settings.json':
+        _workbuddy_settings(data, config)
+    else:
+        servers = data.setdefault('mcpServers', {})
+        if not isinstance(servers, dict):
+            raise ValueError(f'{path.name} mcpServers must be a JSON object')
+        servers['agent_memory'] = workbuddy_mcp_entry(root)
+    if before and before.strip() and data == json.loads(before):
+        return before
+    return json.dumps(data, ensure_ascii=False, indent=2) + '\n'
+
+
+def _workbuddy_bundle_plan(root, config, body, *, backup=False):
+    paths = workbuddy_bundle_paths(config)
+    reject_symlinks(config, paths + ([backup_path(path) for path in paths] if backup else []))
+    skill = (root / 'docs/startup/workbuddy-skill.md').read_text(encoding='utf-8')
+    hook = (root / WORKBUDDY_HOOK_SOURCE).read_text(encoding='utf-8')
+    command = json.dumps(workbuddy_mcp_entry(root)['command'], ensure_ascii=False)
+    hook = hook.replace('"__AGENT_MEMORY_MCP__"', command)
+    files = {WORKBUDDY_SKILL: skill, WORKBUDDY_HOOK: hook}
+    plan = []
+    for path in paths:
+        if path.exists() and not path.is_file():
+            raise ValueError(f'client target must be a regular file: {path}')
+        before = read_client_file(path) if path.exists() else None
+        rel = path.relative_to(config).as_posix()
+        try:
+            if rel == WORKBUDDY_RULE:
+                after = workbuddy_frontmatter(update(before or '', body, 'workbuddy'))
+            elif rel in files:
+                after = files[rel]
+            else:
+                after = _workbuddy_json(path, before, root, config)
+        except ValueError as error:
+            raise ValueError(f'{rel}: {error}') from error
+        plan.append((path, before, after))
+    return plan
+
+
+def _workbuddy_stdio(root):
+    entry = workbuddy_mcp_entry(root)
+    requests = [
+        {'method': 'initialize', 'params': {'protocolVersion': '2024-11-05', 'capabilities': {},
+                                            'clientInfo': {'name': 'agent-memory-doctor', 'version': '1'}}},
+        {'method': 'notifications/initialized'},
+        {'method': 'tools/list'},
+        {'method': 'tools/call', 'params': {'name': 'memory.context_pack',
+                                            'arguments': {'agent': 'codex', 'task': 'identity probe'}}},
+    ]
+    messages = [dict(jsonrpc='2.0', **request, **({'id': i} if i != 1 else {}))
+                for i, request in enumerate(requests)]
+    try:
+        result = subprocess.run([entry['command'], *entry['args']], text=True, encoding='utf-8',
+                                input=''.join(json.dumps(message) + '\n' for message in messages),
+                                env={**os.environ, **entry['env']}, capture_output=True, timeout=10, check=True)
+        responses = {response['id']: response for line in result.stdout.splitlines()
+                     if (response := json.loads(line))}
+        tools = responses[2]['result']['tools']
+        pack = next(tool for tool in tools if tool['name'] == 'memory.context_pack')
+        if (responses[0]['result']['serverInfo']['name'] != 'agent-memory'
+                or pack['inputSchema']['properties']['agent']['default'] != 'workbuddy'
+                or responses[3]['error']['message'] != "MCP session is bound to agent 'workbuddy'; got 'codex'"):
+            raise ValueError('unexpected server identity, schema or binding response')
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, StopIteration) as error:
+        raise ValueError(f'WorkBuddy MCP stdio check failed: {error}') from error
+
+
+def workbuddy_bundle_check(root, *, home=None, stdio=False):
+    root = Path(root).resolve()
+    profile = PROFILES['workbuddy']
+    body = (root / profile['source']).read_text(encoding='utf-8')
+    export = root / profile['export']
+    problems = []
+    try:
+        reject_symlinks(root, [export])
+        if not export.is_file() or read_client_file(export) != render_export(body, 'workbuddy'):
+            problems.append('WorkBuddy derived export differs from canonical startup source')
+    except (OSError, ValueError) as error:
+        problems.append(str(error))
+    roots = []
+    for config in workbuddy_roots(home):
+        issues = []
+        status = 'skipped'
+        try:
+            for path, before, after in _workbuddy_bundle_plan(root, config, body):
+                if before != after:
+                    issues.append(f'{path.relative_to(config)} missing or differs from managed configuration')
+            if stdio and not issues:
+                status = 'failed'
+                _workbuddy_stdio(root)
+                status = 'passed'
+        except (OSError, ValueError) as error:
+            issues.append(str(error))
+        roots.append({'config_dir': str(config), 'ok': not issues, 'problems': issues, 'mcp_stdio': status})
+        problems.extend(f'{config}: {issue}' for issue in issues)
+    return {'agent': 'workbuddy', 'ok': not problems, 'problems': problems, 'roots': roots}
+
+
+def workbuddy_bundle_sync(root, *, home=None, backup=False):
+    root = Path(root).resolve()
+    profile = PROFILES['workbuddy']
+    body = (root / profile['source']).read_text(encoding='utf-8')
+    export = root / profile['export']
+    with vault_lock(root):
+        reject_symlinks(root, [export])
+        plans = [_workbuddy_bundle_plan(root, config, body, backup=backup) for config in workbuddy_roots(home)]
+        before = read_client_file(export) if export.exists() else None
+        changed = write_client_file(export, before, render_export(body, 'workbuddy'))
+        for plan in plans:
+            for path, before, after in plan:
+                changed |= write_client_file(path, before, after, backup=backup)
+        result = workbuddy_bundle_check(root, home=home)
+    return dict(result, changed=changed)
+
+
 def add_parser(groups):
-    startup = groups.add_parser('startup', help='Check/sync managed startup sections and Antigravity/Gemini wiring')
+    startup = groups.add_parser('startup', help='Check/sync managed startup sections and client wiring')
     sub = startup.add_subparsers(dest='action', required=True)
     for action in ('check', 'sync'):
         parser = sub.add_parser(action)
         parser.add_argument('--agent', default='codex',
-                            help='Startup profile: codex (default), claude, gemini, antigravity, or all')
+                            help='Startup profile: codex (default), claude, gemini, antigravity, workbuddy, or all')
         parser.add_argument('--target', default=None,
                             help='Explicit target Markdown path (defaults to the agent global startup file)')
+        parser.add_argument('--home', type=Path, help='Override the home directory for agent settings')
+        if action == 'sync':
+            parser.add_argument('--backup', action='store_true', help='Back up client files before editing')
+    for action in ('workbuddy-check', 'workbuddy-sync'):
+        parser = sub.add_parser(action, help='Check/sync the full WorkBuddy bundle across active configuration roots')
+        parser.add_argument('--home', type=Path, help='Override the home directory for agent settings')
+        if action == 'workbuddy-sync':
+            parser.add_argument('--backup', action='store_true', help='Back up client files before editing')
     for action in ('plugin-check', 'plugin-sync'):
         parser = sub.add_parser(action, help='Check/sync the Antigravity agent-memory global plugin bundle')
         parser.add_argument('--plugin-dir', default=None)
@@ -676,16 +937,30 @@ def add_parser(groups):
 
 
 def dispatch(args, root):
+    if args.action == 'workbuddy-check':
+        return workbuddy_bundle_check(root, home=args.home)
+    if args.action == 'workbuddy-sync':
+        return workbuddy_bundle_sync(root, home=args.home, backup=args.backup)
     if args.action in ('plugin-check', 'plugin-sync'):
         fn = plugin_check if args.action == 'plugin-check' else plugin_sync
         return fn(root, args.plugin_dir)
     if args.action in ('gemini-mcp-check', 'gemini-mcp-sync'):
         fn = gemini_mcp_check if args.action == 'gemini-mcp-check' else gemini_mcp_sync
         return fn(root, args.settings)
-    fn = check if args.action == 'check' else sync
+    def run(agent, target=None):
+        if agent == 'workbuddy' and target is None:
+            if args.action == 'check':
+                return workbuddy_bundle_check(root, home=args.home)
+            return workbuddy_bundle_sync(root, home=args.home, backup=args.backup)
+        if target is None:
+            target = default_target(agent, args.home)
+        if args.action == 'check':
+            return check(root, target, agent)
+        return sync(root, target, agent, backup=args.backup)
+
     if args.agent == 'all':
         if args.target is not None:
             raise ValueError('--target cannot be combined with --agent all')
-        results = {name: fn(root, None, name) for name in PROFILES}
+        results = {name: run(name) for name in PROFILES}
         return {'ok': all(item['ok'] for item in results.values()), 'agents': results}
-    return fn(root, args.target, args.agent)
+    return run(resolve_profile(args.agent)[0], args.target)
