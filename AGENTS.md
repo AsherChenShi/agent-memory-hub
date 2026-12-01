@@ -9,10 +9,10 @@ have yet.
 
 ## First principles (read once)
 
-1. Who is the agent for? — Me. **Codex**, **Claude Code**, **Antigravity**, and
-   **Gemini CLI** are the daily coding clients (with **ChatGPT** and **Gemini
-   App/Web** sandboxed to public-only read); configure `agents/registry.md` for
-   your own use.
+1. Who is the agent for? — Me. Daily clients include **Codex**, **Claude Code**,
+   **Antigravity**, **Gemini CLI**, **WorkBuddy**, and **WorkBuddy AI**.
+   **ChatGPT** and **Gemini App/Web** use public-only read policies. Configure
+   `agents/registry.md` for your own use.
 2. Who is the memory for? — **Me first** (it must stay readable / diffable /
    migratable), agents second.
 3. What to remember? — Only durable, reusable, expensive-to-rederive facts:
@@ -20,19 +20,23 @@ have yet.
 4. How? — Markdown + Git + ripgrep / SQLite FTS5. Upgrade a component **only
    when a real bottleneck appears** (see `docs/index.md` "bottleneck triggers").
 
-## Two scenarios — keep them separate
+## Storage zones
 
 - **A. Memory** (curated, small, high-authority): `profile/`, `agents/`,
   `projects/`, `wiki/`.
 - **B. Capture / PKM** (raw, large, generative): `captures/`, `sources/`,
   `reports/`, `writing/`.
 - B's output must **not** silently become A. It crosses over only via review.
+- **Zone W. Task Workboard** (expiring operational handoffs): `reports/workboard/`.
+  The [handoff receipt workflow](docs/usage.md#publish-and-acknowledge-a-task-handoff)
+  grants access to one hashed delivery for its named recipient.
 
 ## Where to look
 
 | Need | Go to |
 |---|---|
 | What each agent is and may do | `agents/registry.md` (enforced by `policies/agent-permissions.yaml`) |
+| WorkBuddy and WorkBuddy AI setup | [WorkBuddy setup and episode import](docs/usage.md#workbuddy-and-workbuddy-ai) |
 | My profile / preferences | `profile/` |
 | Curated durable memory | `wiki/` (entities, concepts, decisions, nodes, runbooks) |
 | Per-project rules & context | `projects/<name>/` |
@@ -111,8 +115,10 @@ Before ending a non-trivial task, self-check: *did anything durable emerge?*
   When **all four** hold — (1) same-session self-proposed id, (2) explicit
   approval word for that specific candidate, (3) audit echo of `title + id`,
   and (4) retained harness terminal confirmation prompt (Claude Code Bash /
-  Codex, Gemini CLI, or Antigravity per-command approval — never allowlisted) —
+  Codex, Gemini CLI, Antigravity, or WorkBuddy per-command approval) —
   the agent may run `agent-memory-cli proposals approve <id> --by <agent>:auto`.
+  Both WorkBuddy clients use `--by workbuddy:auto`. Keep the command outside
+  any allowlist.
   Any condition unmet falls back to manual human CLI approval.
 
 ### When to trigger
@@ -151,7 +157,7 @@ See `docs/local-memory-upgrade.md` and `docs/codex-memory-task.md`.
     ruby scripts/phase3_check.rb
     # prefix LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 if locale defaults to ASCII
 
-CI runs the full suite on every push/PR (`.github/workflows/ci.yml`, macOS).
+CI runs the full suite on every push/PR (`.github/workflows/ci.yml`, macOS and Ubuntu).
 Combined portable acceptance: `python3 scripts/validate_upgrade.py --portable`.
 Public distribution check: `python3 scripts/check_public_release.py`.
 Environment check + MCP registration snippets: `scripts/doctor.sh`.

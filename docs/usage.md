@@ -9,7 +9,8 @@ Deep command reference for the Memory Hub. For the high-level map see
 - `memory.search`, `memory.get`, `memory.context_pack`, `memory.answer`
 - SQLite FTS5 indexing with file hash / mtime refresh
 - Policy filtering by agent, scope, status, sensitivity, and visibility
-- Registered as `agent_memory` MCP server across Codex, Claude Code, Antigravity, and Gemini CLI
+- Registered as `agent_memory` across Codex, Claude Code, Antigravity, Gemini CLI,
+  WorkBuddy, and WorkBuddy AI
 
 ```bash
 bin/agent-memory-mcp index
@@ -24,17 +25,72 @@ bin/agent-memory-mcp answer "SQLite FTS5" --agent codex
 `policies/context-pack-templates.yaml` (e.g. `debug_production` weights pitfalls
 highest); the type is inferred from the task when omitted.
 
+## WorkBuddy and WorkBuddy AI
+
+The default configuration directories are `~/.workbuddy` for WorkBuddy and
+`~/.workbuddy-ai` for WorkBuddy AI.
+The Hub uses `WORKBUDDY_CONFIG_DIR` when set. Otherwise it uses every existing
+default directory. For a fresh setup it uses both directories if both apps
+are installed in `/Applications`, and `~/.workbuddy` by default. To isolate
+setup and checks, unset `WORKBUDDY_CONFIG_DIR` and pass `--home`.
+
+```bash
+bin/agent-memory-cli init --agents workbuddy --no-obsidian --dry-run
+bin/agent-memory-cli startup workbuddy-sync --backup
+bin/agent-memory-cli startup workbuddy-check
+bin/agent-memory-cli doctor
+```
+
+`init --agents workbuddy --yes` installs the same bundle with backups.
+`startup sync/check --agent workbuddy` includes the full bundle, as does
+`--agent all`. The installed rule lives in `rules/agent-memory.md`; WorkBuddy
+can still load your own `CODEBUDDY.md`. Sync installs the skill and the
+`UserPromptSubmit` hook, merges the hook into `settings.json`, and updates the
+Hub server entry in `mcp.json` and any existing `.mcp.json`. Backups retain
+the first pre-sync version of an edited file. Doctor checks each active root
+and verifies the stdio handshake and agent binding.
+
+Reload the client after sync. The MCP server defaults to the shared
+`workbuddy` identity via `AGENT_MEMORY_DEFAULT_AGENT=workbuddy`. The
+`AGENT_MEMORY_BOUND_AGENT=workbuddy` setting rejects calls for another agent.
+The hook runs local recall with a seven-second timeout and injects a pack only
+when it adds new source IDs. The cache contains a prompt hash and source IDs.
+Skips and failures emit zero bytes.
+
+### Import a selected WorkBuddy session
+
+```bash
+bin/agent-memory-cli episodes normalize --file /path/to/session.jsonl --out /path/to/normalized.jsonl
+bin/agent-memory-cli episodes import --file /path/to/session.jsonl --format workbuddy --project example-project
+```
+
+Omit `--out` to print normalized JSONL. Import defaults to `--format auto`, which
+accepts Hub-normalized JSONL and recognizes raw WorkBuddy logs. Use
+`--format normalized` to require the Hub format. The converter preserves text,
+attachment metadata, and paired tool results, skips internal events and orphan
+results, and writes timestamps in UTC. ISO timestamps without an offset are
+interpreted as UTC. The session ID comes from the log or the filename and the
+working directory comes from the log when present.
+
+Import checks the size and scans content for secrets before writing immutable,
+local-private evidence under `sources/conversations/<project>/`. Normalized
+output files also contain transcript content, so keep them in a private location.
+Imported episodes remain evidence under the existing review process.
+
+See the [startup rules](startup/workbuddy.md) and [workflow skill](startup/workbuddy-skill.md).
+
 ## Phone / message gateway
 
-`agent-memory-message-gateway` normalizes local, Telegram, and Feishu messages
+`agent-memory-message-gateway` normalizes local, Telegram, Feishu, and WeChat ClawBot messages
 into one command model. Query commands (`/ask`, `/search`, `/context`) hit the
 read-only Hub; `/save` writes a pending capture into `captures/inbox/`;
 `/status` reports queued captures; `/retry <capture_id>` re-queues a
 blocked/failed capture and processes it again; `/report [today|YYYY-MM-DD]`
 returns a deterministic daily capture summary; `/write` queues a placeholder.
-Access is limited by `gateway/trusted-users.yaml`; routing is documented in
-`gateway/command-routes.yaml`; per-user/command/day caps come from
-`gateway/rate-limits.yaml`. Redacted audit only is written to
+The public allowlist is `gateway/trusted-users.yaml`. Set your own sender IDs
+in the gitignored `gateway/trusted-users.local.yaml`. See
+`gateway/command-routes.yaml` for routing and `gateway/rate-limits.yaml` for
+per-user daily command caps. Redacted gateway audit records go to
 `logs/gateway-audit.ndjson` (gitignored).
 
 ```bash
@@ -47,10 +103,8 @@ bin/agent-memory-message-gateway feishu-ws
 bin/agent-memory-message-gateway serve-webhook --host 127.0.0.1 --port 8787
 ```
 
-Resident service install (launchd) and the Feishu long-connection setup are in
-[`phone-gateway.md`](phone-gateway.md).
-
-Connection setup (Telegram / Feishu) is in [`phone-gateway.md`](phone-gateway.md).
+See the [Telegram, Feishu and WeChat ClawBot setup](phone-gateway.md) and the
+[gateway implementation guide](im-gateway-implementation.md).
 
 ## Capture (links & text → reviewable source)
 
@@ -135,17 +189,58 @@ agent-memory-cli session checkpoint \
   --thread "an unfinished thread" --next "a concrete next step" --note "..."
 ```
 
+## Publish and acknowledge a task handoff
+
+Post a project note using `memory.task_post`. Link the original episode event
+IDs from the active, approved project decision under `wiki/decisions/`.
+The local operator publishes one task note and one decision to a registered
+recipient:
+
+```bash
+agent-memory-cli workboard handoff-publish TASK_ID \
+  --entry ENTRY_ID --decision DECISION_ID --recipient gemini
+agent-memory-cli workboard handoff-status TASK_ID
+```
+
+The publish response contains a short-lived bearer grant. Deliver it privately
+to the intended recipient. Possession of the grant authorizes access to one
+delivery for the named recipient. The grant does not authenticate a Google
+account, enable ordinary workboard writes, or grant access to other memory.
+The server stores only its hash. Republishing a task invalidates its old grant.
+The Gemini app can receive explicitly published public items through this
+interface. Project-public items require a recipient already authorized for
+project scope and this sensitivity. Private and confidential items are excluded.
+
+The recipient calls `memory.handoff_read` with `task_id`, `recipient`, and
+`grant`. The response includes a SHA-256 delivery version over the actual
+payload, including the note, decision and original evidence, and the exact
+evidence hash map. After reviewing it, call `memory.handoff_ack` with the same
+grant and both returned fields, `delivery_version` and `evidence_hashes`. The
+Hub requires a successful read first, rejects mismatches or changed sources,
+and records an idempotent, timestamped receipt. The underlying Git commit can
+stay the same when an uncommitted source change invalidates a delivery.
+`handoff-status` shows publication, delivery, and receipt timestamps and never
+returns the grant. For a local terminal workflow, `workboard handoff-read` and
+`workboard handoff-ack` accept the same JSON request on stdin.
+
+Existing MCP reads keep human-readable text first. `memory.context_pack` also
+returns a JSON block with `memory_version` and `content_sha256`;
+`memory.episodes_get` includes event provenance and `content_hash` in its
+second block when the original text is available.
+
 ## Startup & client wiring
 
 Managed startup rules (`docs/startup/*.md` → `exports/<agent>/...`) and local
-client wiring for Codex, Gemini CLI, and Antigravity:
+client wiring for Codex, Claude Code, Gemini CLI, Antigravity, and WorkBuddy:
 
 ```bash
-agent-memory-cli startup check --agent all        # check Codex, Gemini CLI, and Antigravity startup sections
+agent-memory-cli startup check --agent all        # check all supported clients
 agent-memory-cli startup sync --agent gemini      # sync managed section in ~/.gemini/GEMINI.md
 agent-memory-cli startup gemini-mcp-sync          # merge mcpServers.agent_memory into ~/.gemini/settings.json
 agent-memory-cli startup plugin-sync              # sync ~/.gemini/config/plugins/agent-memory/ (MCP + rules + skill)
 agent-memory-cli startup plugin-check             # verify the Antigravity global plugin bundle
+agent-memory-cli startup workbuddy-sync --backup   # sync WorkBuddy and WorkBuddy AI roots
+agent-memory-cli startup workbuddy-check           # check the installed WorkBuddy bundles
 ```
 
 ## Cross-platform secrets (`SecretBackend`)
@@ -165,7 +260,7 @@ agent-memory-cli secrets rotate telegram_bot_token
 
 `scripts/doctor.sh` checks the toolchain, repo layout, index freshness, and the
 pre-commit hook, then prints ready-to-paste MCP registration snippets for Codex,
-Claude Code, Gemini CLI, and Antigravity. Read-only; safe to run anytime.
+Claude Code, Gemini CLI, Antigravity, and WorkBuddy. The check is read-only.
 
 ```bash
 scripts/doctor.sh

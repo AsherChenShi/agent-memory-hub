@@ -1,19 +1,19 @@
 # Agent Memory Hub
 
 [![CI](https://github.com/AsherChenShi/agent-memory-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/AsherChenShi/agent-memory-hub/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: AGPL-3.0 + Commercial](https://img.shields.io/badge/License-AGPL--3.0%20%2B%20Commercial-blue.svg)](LICENSE)
 [![Python: Stdlib Only](https://img.shields.io/badge/Python-Stdlib%20Zero--Dep-3776AB.svg)](bin/agent-memory-mcp)
 
 [English](README.md) | **简体中文**
 
-**Git for Agent Memory** —— 本地优先、跨 Agent 通用、可人工审计的记忆与上下文治理层，支持 **Codex**、**Claude Code**、**Antigravity**、**Gemini CLI** 以及任意 MCP 客户端共享同一份真源记忆。
+**Git for Agent Memory** —— 本地优先、跨 Agent 通用、可人工审计的记忆与上下文治理层，支持 **Codex**、**Claude Code**、**Antigravity**、**Gemini CLI**、**WorkBuddy**、**WorkBuddy AI** 和其他 MCP 客户端共享同一份真源记忆。
 
 把长期记忆从各家 AI 工具的封闭黑盒中解放出来，落到你自己掌控的 Markdown + Git 仓库里：一次沉淀、全端通过 MCP 召回，Agent 只能提案，人类掌握批准权，密钥永不入库。
 
 ```text
 Agent 自带记忆      = L1 缓存       （厂商本地、随时可丢弃）
 Agent Memory Hub    = 唯一真源      （Markdown + Git —— 可读、可 diff、可回滚）
-MCP 协议            = 跨端统一接口   （17 个标准工具 · stdio NDJSON + Content-Length）
+MCP 协议            = 跨端统一接口   （20 个标准工具 · stdio NDJSON + Content-Length）
 SQLite FTS5         = 派生检索索引   （随时可删可重建，绝非唯一真相）
 ```
 
@@ -25,7 +25,8 @@ SQLite FTS5         = 派生检索索引   （随时可删可重建，绝非唯�
 
 ![Agent Memory Hub 架构图](docs/assets/architecture.zh-CN.svg)
 
-> **当前状态：v0.2.0** —— 已打通多 Agent MCP 记忆中枢（Codex、Claude Code、Antigravity 全局插件与会话级去重自动召回钩子、Gemini CLI，以及 ChatGPT / Gemini Web 最小权限公开只读沙箱）、跨平台 `SecretBackend`（macOS Keychain、Linux `libsecret`、1Password CLI、显式 `isolated-env`）、受控写入与四重物理门禁自动审批、Dreaming 离线增量整理、Telegram / 飞书长连接 / 微信 ClawBot 采集网关，以及 macOS + Linux 双平台 CI。  
+> **当前能力** —— 已打通多 Agent MCP 记忆中枢（Codex、Claude Code、Antigravity 全局插件与会话级去重自动召回钩子、Gemini CLI、WorkBuddy、WorkBuddy AI，以及 ChatGPT / Gemini Web 最小权限公开只读沙箱）、跨平台 `SecretBackend`（macOS Keychain、Linux `libsecret`、1Password CLI、显式 `isolated-env`）、受控写入与四重物理门禁自动审批、Dreaming 离线增量整理、绑定接收方的 Workboard 回执、Telegram / 飞书长连接 / 微信 ClawBot 采集网关，以及 macOS + Linux 双平台 CI。
+>
 > **诚实边界：** 仓库内的合成集与留出集基准用于验证候选召回与策略隔离，尚不等同于真实生产研发任务的端到端质量收益，后者仍需持续实测。公开分发隐私边界见 [public-distribution.md](docs/public-distribution.md)。
 
 ---
@@ -33,7 +34,7 @@ SQLite FTS5         = 派生检索索引   （随时可删可重建，绝非唯�
 ## 为什么选择 Agent Memory Hub？
 
 - **你真正拥有记忆真源。** 纯文本 Markdown + Git 存储——人类可读、可 `git diff`、可一键回滚、可跨模型与跨 IDE 自由迁移。
-- **一份记忆，所有 Agent 共享。** 内置 **Codex**、**Claude Code**、**Antigravity（IDE / App / `agy` CLI）** 与 **Gemini CLI** 的权限策略、启动规则同步与派生导出；同时将 **ChatGPT** 与 **Gemini App/Web** 严格隔离为公开只读。
+- **一份记忆，所有 Agent 共享。** 内置 **Codex**、**Claude Code**、**Antigravity（IDE / App / `agy` CLI）**、**Gemini CLI**、**WorkBuddy** 与 **WorkBuddy AI** 的权限策略、启动规则同步与派生导出；同时将 **ChatGPT** 与 **Gemini App/Web** 严格隔离为公开只读。
 - **治理先于炫技。** Agent *只能提案*，人类 *掌握批准权*。外部抓取网页与原始会话记录被物理隔离在 Zone B，绝不会静默升格为长期规则。
 - **仓库零明文凭据。** 真实密钥保存在所配置的机密信息后端中（`macos-keychain`、`linux-libsecret`、`1password-cli` 或显式 `isolated-env`），Git 仓库仅保留引用指针。
 - **Python 标准库零外部依赖。** 核心 MCP 服务、CLI、SQLite FTS5 索引器、策略引擎与密钥扫描器仅依赖 Python 标准库即可运行。
@@ -50,6 +51,7 @@ SQLite FTS5         = 派生检索索引   （随时可删可重建，绝非唯�
 | **Claude Code** (`claude_code`) | 日常主力编码 Agent | `global, project, repo` | `local-private` (`reference_only`) | `proposal_only` | `false` | `exports/claude/CLAUDE.md` + `CLAUDE.md` |
 | **Antigravity** (`antigravity`, `agy`) | 日常主力 Agent IDE / App / CLI | `global, project, repo` | `local-private` (`reference_only`) | `proposal_only` | `false` | `startup plugin-sync`（`~/.gemini/config/plugins/agent-memory/`，含 `PreInvocation` 自动召回钩子） |
 | **Gemini CLI** (`gemini_cli`) | 日常主力终端编码 Agent | `global, project, repo` | `local-private` (`reference_only`) | `proposal_only` | `false` | `startup sync --agent gemini` + `startup gemini-mcp-sync` |
+| **WorkBuddy / WorkBuddy AI** (`workbuddy`) | 桌面编码与办公 Agent | `global, project, repo` | `local-private` (`reference_only`) | `proposal_only` | `false` | `startup workbuddy-sync` + `UserPromptSubmit` 自动召回钩子 |
 | **ChatGPT** (`chatgpt`) | 低权限通用调研对话端 | `global` | `public`（更高敏感度拒绝） | `none`（运行时拒绝） | `true` | 默认不导出 |
 | **Gemini App/Web** (`gemini`) | 低权限多模态对话端 | `global` | `public`（更高敏感度拒绝） | `none`（运行时拒绝） | `true` | 默认不导出 |
 | **Hermes / OpenClaw** | 候选本地自动化 Agent | `global, project` | `local-private` (`reference_only`) | `proposal_only` / `import_as_source` | `false` | `exports/{hermes,openclaw}/` + 微信 ClawBot 插件 |
@@ -69,7 +71,7 @@ SQLite FTS5         = 派生检索索引   （随时可删可重建，绝非唯�
    - **同会话自提 ID：** 该提案由当前 Agent 在本次会话内刚通过 `propose_write` 创建（绝不允许批准历史积压、跨会话或后台 Dreaming 产生的 ID）。
    - **明确批准词：** 你针对该具体候选给出了明确批准指令（如“批准 / 确认 / 写入 / 归档 / approve”；“不错”、“先放着”等模糊表达一律不算）。
    - **执行前审计复述：** Agent 在运行命令前先打印 `title + id`，并在落盘 Markdown frontmatter 中写入 `approved_by: <agent>:auto`，确保 Git 审计历史中“人工直批”与“Agent 代跑”清晰可辨。
-   - **保留终端物理闸门：** 客户端的命令执行确认弹窗（Claude Code Bash 确认 / Codex、Gemini CLI 或 Antigravity 的逐次命令审批）**必须保持开启，严禁加入免确认白名单（allowlist）**——那一次人工点击正是防御提示词注入与误判的物理闸门。
+   - **保留终端物理闸门：** 客户端的命令执行确认弹窗（Claude Code Bash 确认 / Codex、Gemini CLI、Antigravity 或 WorkBuddy 的逐次命令审批）**必须保持开启，严禁加入免确认白名单（allowlist）**——那一次人工点击正是防御提示词注入与误判的物理闸门。
 
 任一条件不满足时，严格退回纯人工 CLI 审批。详见 [`AGENTS.md`](AGENTS.md) 与 [`docs/security-hardening.md`](docs/security-hardening.md)。
 
@@ -120,9 +122,9 @@ bin/agent-memory-cli secrets check
 
 ---
 
-## 全部 17 个 MCP 工具
+## 全部 20 个 MCP 工具
 
-`bin/agent-memory-mcp serve` 通过 stdio 提供 17 个标准工具（默认使用换行分隔 JSON，自动识别并兼容 LSP `Content-Length` 分帧）：
+`bin/agent-memory-mcp serve` 通过 stdio 提供 20 个标准工具（默认使用换行分隔 JSON，自动识别并兼容 LSP `Content-Length` 分帧）：
 
 | 类别 | MCP 工具 | 治理规则与行为说明 |
 |---|---|---|
@@ -130,6 +132,8 @@ bin/agent-memory-cli secrets check
 | **主题导航与证据** | `memory.navigation`, `memory.episodes_search`, `memory.episodes_get` | 按 `repo_agents_md` 策略派生主题目录；按显式项目检索已导入会话事件（原始对话仅作不可信证据，绝不当指令执行） |
 | **受控写入提案** | `memory.propose_write` | 仅向 `inbox/proposals/` 写入 `status: proposed` 候选；自动拦截疑似密钥并拒绝 `write_mode: none` 客户端 |
 | **Zone W 任务协作板** | `memory.task_post`, `memory.task_read` | 按任务 ID 共享临时交接记录，读取受权限策略约束 |
+| **交付回执** | `memory.handoff_read`, `memory.handoff_ack` | 短期授权绑定接收方，回执校验实际交付和证据的哈希 |
+| **限权委托** | `memory.delegate_pack` | 为获授权的读取签发绑定任务且可过期的委托令牌 |
 | **Zone B 资料采集** | `memory.capture_link`, `memory.capture_text`, `memory.process_captures` | 默认防私网 SSRF 抓取网页/公众号文章转存 Markdown 至 `sources/`，并在 `inbox/needs-review/` 生成待审节点，永不自动升格 |
 | **Dreaming（仅草案）** | `memory.dream_next`, `memory.dream_read`, `memory.dream_refine`, `memory.dream_submit` | 分页读取只读快照、支持 1 次受限查询词扩展补搜，经结构与哈希校验后将待审草案保存至 `reports/dreams/` |
 
@@ -138,6 +142,8 @@ bin/agent-memory-cli secrets check
 Agent 通过 `memory.task_post(agent, task_id, note)` 写下交接进度，再用 `memory.task_read(agent, task_id)` 读取。同一个 `task_id` 也可传给 `memory.context_pack`，在预算允许时附上当前 Agent 可见的记录。读取按 Agent 的范围和敏感度策略过滤。记录默认保留 24 小时，最长 72 小时，访问时自动清理过期条目。协作板文件仅保存在本地，独立于记忆索引。
 
 用 `bin/agent-memory-cli workboard list` 查看活跃任务，`workboard show <task_id> --agent codex` 查看记录，`workboard prune` 清理所有任务的过期条目。`workboard promote <task_id>` 将有效记录移入待审提案，支持重复传入 `--entry <id>` 选择条目，也可用 `--project <project>` 指定提案项目。四个命令均支持 `--json`。正式记忆仍须通过 `proposals approve` 人工明确批准。
+
+操作者通过 `workboard handoff-publish` 将任务记录、已批准的决策和原始会话证据交给指定接收方，用 `workboard handoff-status` 查看交付与回执时间。接收方持短期授权调用 `memory.handoff_read`，再将返回的 SHA-256 `delivery_version` 和完整 `evidence_hashes` 传给 `memory.handoff_ack`。Hub 要求先成功读取，源内容改变或哈希不符时拒绝确认。`workboard handoff-read` 和 `workboard handoff-ack` 可从标准输入接收同样的 JSON 请求。详见[交接流程](docs/usage.md#publish-and-acknowledge-a-task-handoff)。
 
 ---
 
@@ -149,7 +155,7 @@ Agent 通过 `memory.task_post(agent, task_id, note)` 写下交接进度，再�
 |---|---|---|---|---|
 | **60 组合成复盘召回测试**（`@10`，含 12 条干扰项） | `2/40`（5.0%，旧版 FTS） | **`27/40`**（67.5% 纯文本）/ **`36/40`**（90.0% 结构化范围） | `8/8` 不同版本免误报 · `0/6` 跨项目泄漏 · `0/6` 互补内容误报 | `python3 scripts/evaluate_memory_review.py` |
 | **24 组 SHA-256 留出集召回**（`@10`，+6 组近邻对照） | `11/24`（45.8% 纯词法） | **`22/24`**（91.7%，开启 1 次 `dream_refine`） | `0` 跨项目泄漏 · `0` 受限正文泄漏 | `python3 scripts/evaluate_memory_review_holdout.py` |
-| **端到端与安全回归矩阵** | — | **7 套 Ruby 阶段检查 + 114+ Python 单测 + Node 钩子测试** | 双重密钥拦截、SSRF 防护、Fail-Closed 策略、崩溃事务回滚 | `python3 scripts/validate_upgrade.py --portable` |
+| **端到端与安全回归矩阵** | — | **7 套 Ruby 阶段检查 + 276 项 Python 测试 + Node 测试** | 双重密钥拦截、SSRF 防护、Fail-Closed 策略、崩溃事务回滚 | `python3 scripts/validate_upgrade.py --portable` |
 
 完整验收报告见 [`docs/memory-review-acceptance.md`](docs/memory-review-acceptance.md) 与 [`docs/memory-review-followup-acceptance.md`](docs/memory-review-followup-acceptance.md)。
 
@@ -169,7 +175,7 @@ bin/agent-memory-cli init --yes
 # 2. 用 Python 检查记忆库和客户端配置
 bin/agent-memory-cli doctor
 
-# 3. 按任务构建上下文包（支持 codex, claude_code, antigravity, gemini_cli）
+# 3. 按任务构建上下文包（支持 codex, claude_code, antigravity, gemini_cli, workbuddy）
 bin/agent-memory-mcp context-pack --task "debug fixture timeout" \
   --cwd "/work/example-project" --agent antigravity
 
@@ -181,7 +187,24 @@ bin/agent-memory-cli proposals list
 bin/agent-memory-cli proposals approve <proposal_id>
 ```
 
-`init` 会检测 Codex、Claude Code、Gemini CLI 和 Antigravity，未检测到客户端时默认选择全部四个。可用 `--agents codex,claude` 指定客户端。已有客户端文件发生变更时只备份一次。检测到 Obsidian 应用或库配置时会自动配置，可通过 `--with-obsidian` 或 `--no-obsidian` 手动指定。CI 中可用 `doctor --portable --json` 跳过本机客户端和 Git 钩子检查。
+`init` 会检测 Codex、Claude Code、Gemini CLI、Antigravity、WorkBuddy 和 WorkBuddy AI。未检测到客户端时，默认选择全部五种配置。可用 `--agents codex,claude` 指定客户端。已有客户端文件发生变更时只备份一次。检测到 Obsidian 应用或库配置时会自动配置，可通过 `--with-obsidian` 或 `--no-obsidian` 手动指定。CI 中可用 `doctor --portable --json` 跳过本机客户端和 Git 钩子检查。
+
+### WorkBuddy 与 WorkBuddy AI
+
+安装会识别 `~/.workbuddy` 和 `~/.workbuddy-ai`，也可通过 `WORKBUDDY_CONFIG_DIR` 指定目录。同步会安装受管规则、工作流技能、通过 `AGENT_MEMORY_BOUND_AGENT=workbuddy` 绑定身份的 stdio MCP，以及 `UserPromptSubmit` 自动召回钩子。钩子在跳过或失败时保持静默，输出零字节。
+
+```bash
+bin/agent-memory-cli startup workbuddy-sync --backup
+bin/agent-memory-cli startup workbuddy-check
+bin/agent-memory-cli episodes normalize --file /path/to/session.jsonl
+bin/agent-memory-cli episodes import --file /path/to/session.jsonl --format workbuddy --project example-project
+```
+
+`episodes import --format auto` 也能识别 WorkBuddy 原始日志。详见 [WorkBuddy 配置与导入指南](docs/usage.md#workbuddy-and-workbuddy-ai)。
+
+### 从聊天采集资料
+
+通过 Telegram、飞书长连接或 OpenClaw 接入的个人微信 ClawBot，把链接收进本地待审队列。ClawBot 也能保存知识型长文本，并在本地提取摘要。详见[接入指南](docs/phone-gateway.md)和[实现说明](docs/im-gateway-implementation.md)。
 
 ### 入门护栏记忆包
 
@@ -208,11 +231,12 @@ policies/                           Fail-Closed 策略引擎（权限、敏感�
 agents/registry.md                  描述性 Agent 名录
 profile/ · projects/ · wiki/        Zone A —— 高权威正式记忆（公开仓内为可编辑模板）
 captures/ · sources/ · reports/     Zone B —— 原始采集队列、会话证据与 Dreaming 待审草案
+reports/workboard/                  Zone W —— 有期限的任务记录、交付与回执
 inbox/                              proposals/ · needs-review/ · rejected/ · transactions/（审批门禁与事务日志）
-exports/                            codex/ · claude/ · antigravity/ · gemini/ · hermes/ · openclaw/（派生构建物）
+exports/                            codex/ · claude/ · antigravity/ · gemini/ · workbuddy/ · hermes/ · openclaw/（派生构建物）
 gateway/                            Telegram、飞书长连接与个人微信 ClawBot（OpenClaw 插件）路由及限流配置
 secrets/                            refs.yaml 与 devices.yaml（仅存外部凭据指针 —— 零明文密钥）
-scripts/ · tests/ · evals/          7 套阶段安全检查、114+ 回归测试、公开隐私边界与复盘基准
+scripts/ · tests/ · evals/          7 套阶段安全检查、276 项 Python 测试、公开隐私边界与复盘基准
 docs/                               命令参考、安全加固、密钥后端配方、手机网关与升级验收文档
 ```
 
@@ -223,10 +247,10 @@ docs/                               命令参考、安全加固、密钥后端�
 ```bash
 python3 scripts/validate_upgrade.py --portable   # 运行全部 7 套阶段检查 + Python 回归 + 密钥扫描
 python3 scripts/check_public_release.py          # 检查公开分发隐私边界
-node --test tests/test_openclaw_wechat.mjs       # 运行个人微信 ClawBot 采集钩子测试
+node --test tests/test_openclaw_wechat.mjs tests/test_obsidian_plugin.cjs       # 微信采集和 Obsidian 插件测试
 # 若系统默认 locale 为 ASCII，可在命令前加 LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
 ```
 
-## 开源许可
+## 开源与商业许可
 
-MIT —— 详见 [`LICENSE`](LICENSE)。已实现能力与按瓶颈延后的规划详见 [`ROADMAP.md`](ROADMAP.md)。
+Agent Memory Hub 采用 [AGPL-3.0-only](LICENSE) 开源许可，可另行申请[商业许可](LICENSE-COMMERCIAL.md)。贡献代码时适用[贡献者许可协议（CLA）](CONTRIBUTING.md#contributor-license-agreement-cla)。

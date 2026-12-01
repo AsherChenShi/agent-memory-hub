@@ -12,16 +12,16 @@ developer/reference docs and is the in-repo home for the directory layout.
 | `local-memory-upgrade.md` | local Dreaming implementation, CLI and acceptance | implemented |
 | [`live-benchmark-report.md`](live-benchmark-report.md) | reproducible A/B benchmark for recall and memory governance | verified |
 | [`public-dataset-benchmark.md`](public-dataset-benchmark.md) | BM25 and governed recall on LongMemEval-Cleaned Oracle and LoCoMo | verified |
-| `usage.md` | full command reference (index/query, gateway, capture) | verified |
-| `phone-gateway.md` | Telegram / Feishu connection setup | verified |
+| [`usage.md`](usage.md) | command reference, WorkBuddy setup, episode import and handoff receipts | verified |
+| [`phone-gateway.md`](phone-gateway.md) | Telegram, Feishu and WeChat ClawBot setup | verified |
+| [`im-gateway-implementation.md`](im-gateway-implementation.md) | transport adapters, capture lifecycle and local state | implemented |
 | `security-hardening.md` | secret scanning, fail-closed, staleness, rate limits | verified |
 | `secret-manager-recipes.md` | macOS Keychain SecretRef patterns | verified |
 
 ## The three zones
 
-This repo is two things at once — a memory **vault** and the **machinery**
-around it. Keep these zones distinct; B never becomes A automatically, only
-through the review gate.
+The vault keeps curated memory, capture staging, and expiring task handoffs
+in separate zones. Candidates enter Zone A through the review gate.
 
 ```text
 ~/agent-memory/
@@ -43,8 +43,10 @@ through the review gate.
   reports/                   sprouts/ …    generated outputs (e.g. daily insight)
   writing/                   drafts/ …     writing seeds / outlines / drafts
 
-  ── Review gate · the only path from B into A ──────────────────────
-  inbox/                     proposals/ needs-review/ rejected/
+  inbox/                     proposals/ needs-review/ rejected/ (review gate into Zone A)
+
+  ── Zone W · Workboard (expiring, outside the memory index) ────────
+  reports/workboard/         task notes and recipient-bound handoff receipts
 
   ── Machinery (code-coupled — DO NOT move; binaries hard-code paths) ─
   bin/                       agent-memory-mcp / -cli / -message-gateway
@@ -52,7 +54,7 @@ through the review gate.
   policies/                  agent-permissions.yaml (the only enforced permission source),
                              sensitivity-policy, export-rules, threat-model, staleness, context-pack-templates
   indexes/                   memory.sqlite (FTS5), vectors/ (empty — not enabled)
-  exports/                   codex|claude|antigravity|gemini|hermes|openclaw/  generated, read-only
+  exports/                   codex|claude|antigravity|gemini|workbuddy|hermes|openclaw/  generated
   secrets/                   refs.yaml / devices.yaml  (references only — no secret values)
   gateway/                   command-routes / trusted-users / rate-limits
   evals/                     recall-tests.yaml / security-tests.yaml

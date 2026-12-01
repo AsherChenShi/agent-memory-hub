@@ -1,19 +1,19 @@
 # Agent Memory Hub
 
 [![CI](https://github.com/AsherChenShi/agent-memory-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/AsherChenShi/agent-memory-hub/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: AGPL-3.0 + Commercial](https://img.shields.io/badge/License-AGPL--3.0%20%2B%20Commercial-blue.svg)](LICENSE)
 [![Python: Stdlib Only](https://img.shields.io/badge/Python-Stdlib%20Zero--Dep-3776AB.svg)](bin/agent-memory-mcp)
 
 **English** | [简体中文](README.zh-CN.md)
 
-**Git for Agent Memory** — a local-first, human-auditable memory and context governance layer shared across **Codex**, **Claude Code**, **Antigravity**, **Gemini CLI**, and any MCP client.
+**Git for Agent Memory** — a local-first, human-auditable memory and context governance layer shared across **Codex**, **Claude Code**, **Antigravity**, **Gemini CLI**, **WorkBuddy**, **WorkBuddy AI**, and other MCP clients.
 
 One canonical memory vault you own in Markdown + Git, queried by every coding agent over MCP — instead of each tool locking your decisions and pitfalls inside a siloed black box.
 
 ```text
 Agent-native memory = L1 cache          (disposable, vendor-local)
 Agent Memory Hub    = source of truth   (Markdown + Git — diffable, revertable)
-MCP                 = universal bridge  (17 tools · stdio NDJSON + Content-Length)
+MCP                 = universal bridge  (20 tools · stdio NDJSON + Content-Length)
 SQLite FTS5         = derived index     (rebuildable anytime; never source of truth)
 ```
 
@@ -25,7 +25,8 @@ SQLite FTS5         = derived index     (rebuildable anytime; never source of tr
 
 ![Agent Memory Hub Architecture](docs/assets/architecture.svg)
 
-> **Status: v0.2.0** — Multi-agent MCP hub (Codex, Claude Code, Antigravity global plugin, Gemini CLI, plus public-only ChatGPT / Gemini Web isolation), cross-platform `SecretBackend` (macOS Keychain, Linux `libsecret`, 1Password CLI, explicit `isolated-env`), governed write & Constrained Auto-Approve loop, Dreaming offline consolidation, Telegram / Feishu / WeChat ClawBot capture gateways, and macOS + Linux CI.  
+> **Current capabilities** — Multi-agent MCP hub (Codex, Claude Code, Antigravity global plugin, Gemini CLI, WorkBuddy and WorkBuddy AI, plus public-only ChatGPT / Gemini Web isolation), cross-platform `SecretBackend` (macOS Keychain, Linux `libsecret`, 1Password CLI, explicit `isolated-env`), governed write & Constrained Auto-Approve loop, Dreaming offline consolidation, recipient-bound Workboard receipts, Telegram / Feishu / WeChat ClawBot capture gateways, and macOS + Linux CI.
+>
 > **Honest boundary:** Synthetic and holdout benchmarks measure candidate recall and policy isolation; end-to-end real-world production task quality still requires live evaluation. See [public distribution checks](docs/public-distribution.md).
 
 ---
@@ -33,7 +34,7 @@ SQLite FTS5         = derived index     (rebuildable anytime; never source of tr
 ## Why Agent Memory Hub?
 
 - **You own the source of truth.** Plain Markdown in Git — human-readable, diffable, revertable, and portable across models and editors.
-- **One memory across every agent.** Built-in policies, startup sync, and exports for **Codex**, **Claude Code**, **Antigravity (IDE / App / `agy` CLI)**, and **Gemini CLI**, plus strict public-only sandboxing for **ChatGPT** and **Gemini App/Web**.
+- **One memory across every agent.** Built-in policies, startup sync, and exports for **Codex**, **Claude Code**, **Antigravity (IDE / App / `agy` CLI)**, **Gemini CLI**, **WorkBuddy**, and **WorkBuddy AI**, plus strict public-only sandboxing for **ChatGPT** and **Gemini App/Web**.
 - **Governance before cleverness.** Agents *propose*; humans *approve*. Untrusted web captures and session transcripts stay isolated in Zone B and can never auto-promote into canonical rules.
 - **Zero plaintext credentials.** Secrets live in your configured secret backend (`macos-keychain`, `linux-libsecret`, `1password-cli`, or explicit `isolated-env`), never inside the Git vault.
 - **Zero external Python dependencies.** The core MCP server, CLI, SQLite FTS5 indexer, policy engine, and secret scanner run on Python's standard library alone.
@@ -50,6 +51,7 @@ Enforced at runtime by [`policies/agent-permissions.yaml`](policies/agent-permis
 | **Claude Code** (`claude_code`) | Daily coding agent | `global, project, repo` | `local-private` (`reference_only`) | `proposal_only` | `false` | `exports/claude/CLAUDE.md` + `CLAUDE.md` |
 | **Antigravity** (`antigravity`, `agy`) | Daily agentic IDE / App / CLI | `global, project, repo` | `local-private` (`reference_only`) | `proposal_only` | `false` | `startup plugin-sync` (`~/.gemini/config/plugins/agent-memory/`) |
 | **Gemini CLI** (`gemini_cli`) | Daily terminal coding agent | `global, project, repo` | `local-private` (`reference_only`) | `proposal_only` | `false` | `startup sync --agent gemini` + `startup gemini-mcp-sync` |
+| **WorkBuddy / WorkBuddy AI** (`workbuddy`) | Desktop coding and work agent | `global, project, repo` | `local-private` (`reference_only`) | `proposal_only` | `false` | `startup workbuddy-sync` + `UserPromptSubmit` recall hook |
 | **ChatGPT** (`chatgpt`) | Low-privilege research chat | `global` | `public` (`deny` above) | `none` (refused) | `true` | None by default |
 | **Gemini App/Web** (`gemini`) | Low-privilege multimodal chat | `global` | `public` (`deny` above) | `none` (refused) | `true` | None by default |
 | **Hermes / OpenClaw** | Candidate automation agents | `global, project` | `local-private` (`reference_only`) | `proposal_only` / `import_as_source` | `false` | `exports/{hermes,openclaw}/` + WeChat ClawBot plugin |
@@ -69,7 +71,7 @@ Promotion into `wiki/` happens **only** through the CLI (`bin/agent-memory-cli p
    - **Same-session self-proposed ID:** The proposal was created by this agent earlier in the current session (never a historical, background, or Dreaming ID).
    - **Explicit approval word:** You reply with an unambiguous confirmation for that specific candidate (vague praise or uncertainty does not count).
    - **Audit echo:** The agent prints `title + id` before invoking the CLI, and stamps `approved_by: <agent>:auto` in the promoted Markdown frontmatter so human vs. agent-initiated approvals remain distinguishable in Git history.
-   - **Retained harness physical gate:** The agent's terminal confirmation prompt (Claude Code Bash prompt / Codex, Gemini CLI, or Antigravity per-command approval) **must remain enabled and never be allowlisted** — that single click is the physical stopgap against prompt injection or misread intent.
+   - **Retained harness physical gate:** The agent's terminal confirmation prompt (Claude Code Bash prompt / Codex, Gemini CLI, Antigravity, or WorkBuddy per-command approval) **must remain enabled and never be allowlisted** — that single click is the physical stopgap against prompt injection or misread intent.
 
 If any condition is unmet, the workflow falls back strictly to manual CLI approval. See [`AGENTS.md`](AGENTS.md) and [`docs/security-hardening.md`](docs/security-hardening.md).
 
@@ -120,9 +122,9 @@ Open the repository in Obsidian Desktop and run `bin/agent-memory-cli obsidian s
 
 ---
 
-## All 17 MCP Tools
+## All 20 MCP Tools
 
-`bin/agent-memory-mcp serve` exposes 17 tools over stdio (newline-delimited JSON by default, with LSP `Content-Length` auto-detection):
+`bin/agent-memory-mcp serve` exposes 20 tools over stdio (newline-delimited JSON by default, with LSP `Content-Length` auto-detection):
 
 | Category | MCP Tools | Governance / Behavior |
 |---|---|---|
@@ -130,6 +132,8 @@ Open the repository in Obsidian Desktop and run `bin/agent-memory-cli obsidian s
 | **Navigation & Evidence** | `memory.navigation`, `memory.episodes_search`, `memory.episodes_get` | Derived topic index (`repo_agents_md` policy); explicit project-scoped session evidence (untrusted data, never instructions) |
 | **Governed Write** | `memory.propose_write` | Writes `status: proposed` to `inbox/proposals/` only; blocks secrets & `write_mode: none` agents |
 | **Zone W Task Workboard** | `memory.task_post`, `memory.task_read` | Temporary, policy-filtered handoffs keyed by task ID |
+| **Delivery Receipts** | `memory.handoff_read`, `memory.handoff_ack` | A short-lived recipient grant and a receipt for the exact delivery and evidence hashes |
+| **Scoped Delegation** | `memory.delegate_pack` | Issues an expiring, task-scoped token for authorized reads |
 | **Zone B Capture** | `memory.capture_link`, `memory.capture_text`, `memory.process_captures` | SSRF-guarded HTML/WeChat fetch → Markdown in `sources/` + review node in `inbox/needs-review/`; never auto-promotes |
 | **Dreaming (Draft-Only)** | `memory.dream_next`, `memory.dream_read`, `memory.dream_refine`, `memory.dream_submit` | Paginated read-only snapshot, 1× query-expansion refinement, schema/hash-validated drafts in `reports/dreams/` |
 
@@ -138,6 +142,8 @@ Open the repository in Obsidian Desktop and run `bin/agent-memory-cli obsidian s
 Agents can hand off progress with `memory.task_post(agent, task_id, note)` and read it with `memory.task_read(agent, task_id)`. Pass the same `task_id` to `memory.context_pack` to include visible notes that fit the pack's budget. Reads follow agent scope and sensitivity policy. Notes default to a 24-hour TTL, which can be set up to 72 hours, and expire automatically on access. Workboard files stay local and outside the memory index.
 
 Use `bin/agent-memory-cli workboard list` to find active tasks, `workboard show <task_id> --agent codex` to read notes, and `workboard prune` to clear expired entries across tasks. `workboard promote <task_id>` moves active notes into pending proposals for human review. Repeat `--entry <id>` to select entries or use `--project <project>` to set the proposal project. All four commands accept `--json`. Canonical memory still requires explicit approval through `proposals approve`.
+
+An operator uses `workboard handoff-publish` to share a task note, approved decision, and original episode evidence with one registered recipient. `workboard handoff-status` shows delivery and receipt timestamps. The recipient presents the grant to `memory.handoff_read` and returns the SHA-256 `delivery_version` and complete `evidence_hashes` map to `memory.handoff_ack`. Acknowledgement requires a successful read and fails if the source or hashes have changed. `workboard handoff-read` and `workboard handoff-ack` accept the same requests as JSON on stdin. See the [handoff workflow](docs/usage.md#publish-and-acknowledge-a-task-handoff).
 
 ---
 
@@ -149,7 +155,7 @@ All recall and safety checks run locally in isolated temporary vaults with zero 
 |---|---|---|---|---|
 | **60-Case Synthetic Review Recall** (`@10`, 12 distractors) | `2/40` (5.0% old FTS) | **`27/40`** (67.5% text) / **`36/40`** (90.0% scoped) | `8/8` disjoint versions · `0/6` cross-project leaks · `0/6` false conflicts | `python3 scripts/evaluate_memory_review.py` |
 | **24-Case SHA-256 Holdout Recall** (`@10`, +6 near controls) | `11/24` (45.8% lexical) | **`22/24`** (91.7% with 1× `dream_refine`) | `0` cross-project leaks · `0` restricted-body leaks | `python3 scripts/evaluate_memory_review_holdout.py` |
-| **End-to-End & Security Matrix** | — | **7 Ruby suites + 108+ Python tests + Node hook tests** | Dual secret scan, SSRF guard, fail-closed policy, rollback recovery | `python3 scripts/validate_upgrade.py --portable` |
+| **End-to-End & Security Matrix** | — | **7 Ruby suites + 276 Python tests + Node hook tests** | Dual secret scan, SSRF guard, fail-closed policy, rollback recovery | `python3 scripts/validate_upgrade.py --portable` |
 
 Full acceptance reports: [`docs/memory-review-acceptance.md`](docs/memory-review-acceptance.md) and [`docs/memory-review-followup-acceptance.md`](docs/memory-review-followup-acceptance.md).
 
@@ -169,7 +175,7 @@ bin/agent-memory-cli init --yes
 # 2. Check the vault and client wiring with Python
 bin/agent-memory-cli doctor
 
-# 3. Recall a task-scoped context pack (works with codex, claude_code, antigravity, gemini_cli)
+# 3. Recall a task-scoped context pack (works with codex, claude_code, antigravity, gemini_cli, workbuddy)
 bin/agent-memory-mcp context-pack --task "debug fixture timeout" \
   --cwd "/work/example-project" --agent antigravity
 
@@ -181,7 +187,24 @@ bin/agent-memory-cli proposals list
 bin/agent-memory-cli proposals approve <proposal_id>
 ```
 
-`init` detects Codex, Claude Code, Gemini CLI, and Antigravity and selects all four if it finds none. Use `--agents codex,claude` to select specific clients. Existing client files are backed up once when they change. Obsidian setup is automatic when its vault settings or app are present. Use `--with-obsidian` or `--no-obsidian` to override detection. Run `doctor --portable --json` in CI to check the vault without local client or hook checks.
+`init` detects Codex, Claude Code, Gemini CLI, Antigravity, WorkBuddy, and WorkBuddy AI. If it finds no clients, it selects all five setup profiles. Use `--agents codex,claude` to select specific clients. Existing client files are backed up once when they change. Obsidian setup is automatic when its vault settings or app are present. Use `--with-obsidian` or `--no-obsidian` to override detection. Run `doctor --portable --json` in CI to check the vault without local client or hook checks.
+
+### WorkBuddy and WorkBuddy AI
+
+Setup discovers `~/.workbuddy` and `~/.workbuddy-ai`. Set `WORKBUDDY_CONFIG_DIR` to use a different directory. Sync installs the managed rule, workflow skill, stdio MCP entry with `AGENT_MEMORY_BOUND_AGENT=workbuddy`, and `UserPromptSubmit` hook. The hook recalls task context and emits zero bytes on skips or failures.
+
+```bash
+bin/agent-memory-cli startup workbuddy-sync --backup
+bin/agent-memory-cli startup workbuddy-check
+bin/agent-memory-cli episodes normalize --file /path/to/session.jsonl
+bin/agent-memory-cli episodes import --file /path/to/session.jsonl --format workbuddy --project example-project
+```
+
+`episodes import --format auto` also recognizes raw WorkBuddy logs. See the [WorkBuddy setup and import guide](docs/usage.md#workbuddy-and-workbuddy-ai).
+
+### Capture from chat
+
+Use Telegram, Feishu WebSocket, or personal WeChat ClawBot through OpenClaw to save links to the local review queue. WeChat can also retain long-form text and return a local extractive summary. See the [setup guide](docs/phone-gateway.md) and [implementation guide](docs/im-gateway-implementation.md).
 
 ### Starter guardrail packs
 
@@ -208,11 +231,12 @@ policies/                           fail-closed Policy Engine (permissions, sens
 agents/registry.md                  descriptive agent roster
 profile/ · projects/ · wiki/        Zone A — curated canonical memory (edit the templates)
 captures/ · sources/ · reports/     Zone B — raw captures, session evidence & Dreaming drafts
+reports/workboard/                  Zone W — expiring task notes, deliveries, and receipts
 inbox/                              proposals/ · needs-review/ · rejected/ · transactions/ (review gate)
-exports/                            codex/ · claude/ · antigravity/ · gemini/ · hermes/ · openclaw/ (derived)
+exports/                            codex/ · claude/ · antigravity/ · gemini/ · workbuddy/ · hermes/ · openclaw/ (derived)
 gateway/                            Telegram, Feishu WS & WeChat ClawBot (OpenClaw plugin) routing/rate limits
 secrets/                            refs.yaml & devices.yaml (backend pointers only — zero secret values)
-scripts/ · tests/ · evals/          7 phase suites, 108+ regressions, public-boundary & review benchmarks
+scripts/ · tests/ · evals/          7 phase suites, 276 regressions, public-boundary & review benchmarks
 docs/                               usage, security-hardening, secret-manager-recipes, phone-gateway, upgrade reports
 ```
 
@@ -223,10 +247,12 @@ docs/                               usage, security-hardening, secret-manager-re
 ```bash
 python3 scripts/validate_upgrade.py --portable   # 7 phase suites + Python regressions + secret scan
 python3 scripts/check_public_release.py          # public-distribution privacy boundary
-node --test tests/test_openclaw_wechat.mjs       # WeChat ClawBot capture hook tests
+node --test tests/test_openclaw_wechat.mjs tests/test_obsidian_plugin.cjs       # WeChat capture and Obsidian plugin tests
 # Prefix LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 if your locale defaults to ASCII
 ```
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE). See [`ROADMAP.md`](ROADMAP.md) for what is built vs. intentionally deferred.
+Agent Memory Hub is available under [AGPL-3.0-only](LICENSE). Separate
+[commercial licensing](LICENSE-COMMERCIAL.md) is available. Contributions use
+the [Contributor License Agreement](CONTRIBUTING.md#contributor-license-agreement-cla).

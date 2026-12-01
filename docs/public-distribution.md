@@ -15,7 +15,9 @@ Excluded from synchronization:
 The supplied profiles and `projects/example-project` are editable templates.
 Existing wiki examples were already in the public repository; no private wiki
 is imported. Root paths use `/work/` or `/path/to/` examples. Replace placeholders
-with your checkout path during installation. The MIT license is preserved.
+with your checkout path during installation. The source is released under
+[AGPL-3.0-only](../LICENSE), with separate [commercial licensing](../LICENSE-COMMERCIAL.md).
+Contributions use the [CLA](../CONTRIBUTING.md#contributor-license-agreement-cla).
 
 ## Release checks
 
@@ -34,6 +36,6 @@ arbitrary free text is anonymous. New personal memories should stay in your
 own private vault. Local runtime files remain ignored by Git.
 
 `public-templates.json` pins the reviewed public profile, project, registry,
-gateway, device and wiki examples. Unrecognized edits to those templates fail
+startup exports, gateway, device and wiki examples. Unrecognized edits to those templates fail
 the release check, even if they contain no obvious identifiers. Intentionally
 updating a generic example requires reviewing its diff and updating the manifest.
