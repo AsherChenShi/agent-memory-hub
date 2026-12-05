@@ -53,7 +53,7 @@ class FeishuBookmarkTests(unittest.TestCase):
             "    default_project: reading\n"
             "    permissions: [save]\n"
             "  - platform: wechat\n"
-            "    sender_id: owner" "@" "im.wechat\n"
+            "    sender_id: owner@im.wechat\n"
             "    name: reader-wechat\n"
             "    default_project: reading\n"
             "    permissions: [save, status, retry, review]\n",
@@ -96,7 +96,9 @@ class FeishuBookmarkTests(unittest.TestCase):
                 "content_type": "text/markdown", "truncated": False}
 
     def process_capture(self, capture_id, agent, project):
-        return memory.process_captures({"capture_id": capture_id, "agent": agent, "project": project})
+        return memory.run_gateway_capable_cli_command(
+            "process-captures", {"capture_id": capture_id, "agent": agent, "project": project},
+        )
 
     def feishu(self, content, *, message_id="om_1", sender_id="ou_reader", chat_type="p2p",
                message_type="text", sender_type="user"):
@@ -109,7 +111,7 @@ class FeishuBookmarkTests(unittest.TestCase):
         return gateway.handle_command(self.feishu({"text": text}, **kwargs))
 
     def wechat(self, text, message_id="wx_1"):
-        return gateway.handle_wechat_event({"sender_id": "owner" + "@" + "im.wechat", "direct": True,
+        return gateway.handle_wechat_event({"sender_id": "owner@im.wechat", "direct": True,
                                             "text": text, "message_id": message_id})
 
     def test_ack_then_recover_queued_capture_and_send_body_receipt(self):
@@ -164,7 +166,7 @@ class FeishuBookmarkTests(unittest.TestCase):
         self.assertEqual(self.fetches, [])
 
     def test_wechat_and_feishu_share_bookmarks_and_use_local_capture(self):
-        event = {"sender_id": "owner" + "@" + "im.wechat", "direct": True,
+        event = {"sender_id": "owner@im.wechat", "direct": True,
                  "text": "/save https://mp.weixin.qq.com/s/sample", "message_id": "wx_1"}
         first = gateway.handle_wechat_event(event)
         self.assertIn("已收录正文", gateway.format_phone_reply(first))
@@ -299,9 +301,9 @@ class FeishuBookmarkTests(unittest.TestCase):
         self.assertIn("Public fixture body.", gateway.format_phone_reply(retried))
 
     def test_wechat_requires_trusted_private_sender_and_forbids_other_projects(self):
-        valid = {"sender_id": "owner" + "@" + "im.wechat", "direct": True,
+        valid = {"sender_id": "owner@im.wechat", "direct": True,
                  "message_id": "wx_1", "text": "https://example.com/read"}
-        for override in ({"direct": False}, {"sender_id": "stranger" + "@" + "im.wechat"}):
+        for override in ({"direct": False}, {"sender_id": "stranger@im.wechat"}):
             self.assertEqual(gateway.handle_wechat_event({**valid, **override})["status"], "unauthorized")
         result = gateway.handle_wechat_event({**valid, "text": "/context read my memory"})
         self.assertEqual(result["status"], "error")

@@ -161,7 +161,9 @@ class AnchorsFeedbackTests(unittest.TestCase):
         self.assertEqual("Checked\nlocally", events[0]["note"])
         self.assertEqual(["b-healthy", "a-feedback"], [item["id"] for item in self.search()])
         item = self.search()[-1]
-        self.assertEqual({"helpful": 1, "misleading": 2}, item["feedback"])
+        counts = item["feedback"]
+        self.assertEqual((1, 2, 1, 2), (counts["helpful"], counts["misleading"],
+                                       counts["human_helpful"], counts["human_misleading"]))
         self.assertEqual(2, item["feedback_warning"]["misleading"])
         content = self.pack()
         self.assertIn("[FEEDBACK_WARNING:", content)
@@ -190,16 +192,20 @@ class AnchorsFeedbackTests(unittest.TestCase):
         snapshot = self.cli("obsidian", "data")
         items = {item["id"]: item for item in snapshot["active_memories"]}
         self.assertEqual(["src/example.py"], items["flagged"]["anchor_missing"])
-        self.assertEqual({"helpful": 0, "misleading": 2}, items["flagged"]["feedback"])
+        counts = items["flagged"]["feedback"]
+        self.assertEqual((0, 2, 0, 2), (counts["helpful"], counts["misleading"],
+                                       counts["human_helpful"], counts["human_misleading"]))
         self.assertTrue(items["flagged"]["feedback_warning"])
         self.assertTrue(items["flagged"]["flagged"])
         self.assertFalse(items["healthy"]["flagged"])
-        self.assertEqual({"helpful": 0, "misleading": 0}, items["healthy"]["feedback"])
+        counts = items["healthy"]["feedback"]
+        self.assertEqual((0, 0, 0, 0), (counts["helpful"], counts["misleading"],
+                                       counts["human_helpful"], counts["human_misleading"]))
         self.assertEqual(2, snapshot["counts"]["flagged"])
         self.assertEqual(1, snapshot["counts"]["stale"])
         dashboard = (self.root / "obsidian/Dashboard.md").read_text(encoding="utf-8")
-        self.assertIn("Missing anchors: src/example.py", dashboard)
-        self.assertIn("Demoted by feedback (0 helpful, 2 misleading)", dashboard)
+        self.assertIn("缺失锚点 · src/example.py", dashboard)
+        self.assertIn("反馈降权（有用 0 次，误导 2 次）", dashboard)
         with tempfile.TemporaryDirectory() as directory:
             anchor = Path(directory) / "src/example.py"
             anchor.parent.mkdir()
@@ -208,8 +214,9 @@ class AnchorsFeedbackTests(unittest.TestCase):
         flagged = next(item for item in external["active_memories"] if item["id"] == "flagged")
         self.assertEqual([], flagged["anchor_missing"])
 
-    def test_mcp_tools_list_keeps_feedback_cli_only(self):
+    def test_mcp_tools_list_exposes_verified_feedback(self):
         response = self.m.handle_mcp({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tools = {tool["name"]: tool for tool in response["result"]["tools"]}
         self.assertIn("cwd", tools["memory.search"]["inputSchema"]["properties"])
-        self.assertFalse([name for name in tools if "hygiene" in name or "feedback" in name])
+        self.assertEqual(["id", "verdict", "evidence"], tools["memory.feedback"]["inputSchema"]["required"])
+        self.assertFalse([name for name in tools if "hygiene" in name])

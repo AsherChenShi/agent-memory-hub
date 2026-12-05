@@ -263,7 +263,7 @@ class GovernanceTests(unittest.TestCase):
                          {item["id"]: item["tier"] for item in data["proposals"]})
         self.cli_command("obsidian", "sync")
         dashboard = (self.root / "obsidian/Dashboard.md").read_text()
-        self.assertIn("> [!warning] Emergency mode: restricted", dashboard)
+        self.assertIn("> [!warning] 紧急模式 · restricted", dashboard)
         self.assertIn("> inspect exposure", dashboard)
         for tier in ("L1", "L2", "L3"):
             self.assertIn(f"- [{tier}] [[inbox/proposals/{tier.lower()}|", dashboard)

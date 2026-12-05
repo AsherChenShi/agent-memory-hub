@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 from pathlib import Path
 from memory_episodes import digest, private_write, vault_lock
@@ -82,6 +83,7 @@ def markers(agent='codex'):
 
 
 START, END = markers('codex')
+FEEDBACK_HEADING = '\n\n## Verified Recall Feedback\n'
 
 
 def render(body, agent='codex'):
@@ -112,7 +114,10 @@ def update(existing, body, agent='codex'):
         return prefix + expected + suffix
     # Exact legacy-prefix migration preserves every byte following the old Hub
     # export. An unrecognized old section needs review, never duplicate append.
-    legacy = (body, CLAUDE_LEGACY) if resolve_profile(agent)[0] == 'claude' else (body,)
+    previous, added, _ = body.partition(FEEDBACK_HEADING)
+    legacy = (body, previous + '\n') if added else (body,)
+    if resolve_profile(agent)[0] == 'claude':
+        legacy += (CLAUDE_LEGACY,)
     for old_body in legacy:
         for prefix in (old_body, old_body.replace('\n', '\r\n')):
             if existing.startswith(prefix):
@@ -139,6 +144,67 @@ def read_client_file(path):
     # Disable newline translation so backups and unmanaged text retain their bytes.
     with path.open(encoding='utf-8', newline='') as handle:
         return handle.read()
+
+
+STARTUP_SIZE_BUDGET = {'warn_lines': 180, 'warn_bytes': 18432, 'max_lines': 200, 'max_bytes': 25000}
+
+
+def startup_file_size(path):
+    """Measure a regular startup file without returning any of its content."""
+    path = Path(path).absolute()
+    try:
+        reject_symlinks(Path(path.anchor), [path])
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            size = lines = 0
+            last = b''
+            while chunk := os.read(fd, 65536):
+                size += len(chunk)
+                lines += chunk.count(b'\n')
+                last = chunk[-1:]
+            lines += bool(last and last != b'\n')
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        return None  # Size diagnostics are advisory.
+    budget = STARTUP_SIZE_BUDGET
+    level = None
+    if lines > budget['max_lines'] or size > budget['max_bytes']:
+        level = 'high'
+    elif lines > budget['warn_lines'] or size > budget['warn_bytes']:
+        level = 'warning'
+    return {
+        'path': str(path), 'lines': lines, 'bytes': size, 'level': level,
+        'line_utilization': lines / budget['max_lines'],
+        'byte_utilization': size / budget['max_bytes'],
+    }
+
+
+def truncation_warnings(files):
+    return [dict(file, message='Startup file may be truncated. Shorten the instructions or move detail to a linked file.')
+            for file in files if file and file['level']]
+
+
+def startup_size_report(root, *, home=None, include_clients=True):
+    exports = Path(root) / 'exports'
+    paths = []
+    try:
+        if not exports.is_symlink() and exports.is_dir():
+            for directory in sorted(exports.iterdir()):
+                if not directory.is_symlink() and directory.is_dir():
+                    paths.extend(sorted(directory.iterdir()))
+    except OSError:
+        pass  # Unreadable exports cannot provide size diagnostics.
+    if include_clients:
+        if home is not None:
+            home = Path(home).expanduser().absolute()
+        paths.extend(default_target(agent, home) for agent in PROFILES if agent != 'workbuddy')
+        paths.extend(config / WORKBUDDY_RULE for config in workbuddy_roots(home))
+    files = [file for path in dict.fromkeys(paths) if (file := startup_file_size(path))]
+    return {'budget': dict(STARTUP_SIZE_BUDGET), 'files': files,
+            'truncation_warnings': truncation_warnings(files)}
 
 
 def reject_symlinks(base, paths):
@@ -213,7 +279,9 @@ def check(root, target=None, agent='codex'):
     export_path = root / profile['export']
     if not export_path.exists() or export_path.read_text(encoding='utf-8') != render_export(body, key):
         problems.append('derived export differs from canonical startup source')
-    return {'ok': not problems, 'agent': key, 'target': str(resolved_target), 'problems': problems}
+    warnings = truncation_warnings(startup_file_size(path) for path in (resolved_target, export_path))
+    return {'ok': not problems, 'agent': key, 'target': str(resolved_target), 'problems': problems,
+            'truncation_warnings': warnings}
 
 
 def sync(root, target=None, agent='codex', *, backup=False):
@@ -240,7 +308,7 @@ def sync(root, target=None, agent='codex', *, backup=False):
 
 def antigravity_plugin_files(root):
     root = Path(root).resolve()
-    mcp_bin = str(root / 'bin/agent-memory-mcp')
+    mcp_entry = _default_agent_mcp_entry(root, 'antigravity')
     plugin_manifest = {
         'name': 'agent-memory',
         'displayName': 'Personal Agent Memory',
@@ -254,10 +322,7 @@ def antigravity_plugin_files(root):
     }
     mcp_config = {
         'mcpServers': {
-            'agent_memory': {
-                'command': mcp_bin,
-                'args': ['serve'],
-            }
+            'agent_memory': mcp_entry,
         }
     }
     hooks_config = {
@@ -281,7 +346,7 @@ def antigravity_plugin_files(root):
         'import sys\n'
         'import tempfile\n'
         'from pathlib import Path\n\n'
-        f'MCP_BIN = {json.dumps(mcp_bin)}\n'
+        f'MCP_BIN = {json.dumps(mcp_entry["command"])}\n'
         'BUDGET_TOKENS = 2500\n\n\n'
         'def _state_path(conversation_id: str) -> Path:\n'
         '    base = os.environ.get("PLUGIN_DATA") or os.path.join(\n'
@@ -429,7 +494,7 @@ def plugin_check(root, plugin_dir=None, *, home=None):
     try:
         _reject_symlink_chain(bundle, [*expected_files.keys(), 'rules/AGENTS.md'])
     except ValueError as error:
-        return {'ok': False, 'plugin_dir': str(bundle), 'problems': [str(error)]}
+        return {'ok': False, 'plugin_dir': str(bundle), 'problems': [str(error)], 'truncation_warnings': []}
     for rel, expected in expected_files.items():
         path = bundle / rel
         if not path.exists():
@@ -438,7 +503,8 @@ def plugin_check(root, plugin_dir=None, *, home=None):
             problems.append(f'{rel} differs from canonical bundle')
     rules_result = check(root, bundle / 'rules/AGENTS.md', agent='antigravity')
     problems.extend(rules_result['problems'])
-    return {'ok': not problems, 'plugin_dir': str(bundle), 'problems': problems}
+    return {'ok': not problems, 'plugin_dir': str(bundle), 'problems': problems,
+            'truncation_warnings': rules_result['truncation_warnings']}
 
 
 def plugin_sync(root, plugin_dir=None, *, home=None, backup=False):
@@ -459,15 +525,20 @@ def plugin_sync(root, plugin_dir=None, *, home=None, backup=False):
         return result
 
 
-def gemini_mcp_entry(root):
+def _default_agent_mcp_entry(root, agent):
     return {
         'command': str(Path(root).resolve() / 'bin/agent-memory-mcp'),
-        'args': ['serve'],
+        'args': ['serve', '--default-agent', agent],
     }
 
 
-def python_mcp_entry(root):
-    return {'command': 'python3', 'args': [str(Path(root).resolve() / 'bin/agent-memory-mcp')]}
+def gemini_mcp_entry(root):
+    return _default_agent_mcp_entry(root, 'gemini_cli')
+
+
+def python_mcp_entry(root, agent='codex'):
+    entry = _default_agent_mcp_entry(root, agent)
+    return {'command': 'python3', 'args': [entry['command'], *entry['args']]}
 
 
 MCP_CONFIG_PATHS = {
@@ -535,11 +606,11 @@ def gemini_mcp_sync(root, settings_path=None, *, home=None, backup=False):
 
 
 def claude_mcp_check(root, home=None):
-    return _json_mcp_check(mcp_config_path('claude', home), python_mcp_entry(root))
+    return _json_mcp_check(mcp_config_path('claude', home), python_mcp_entry(root, 'claude_code'))
 
 
 def claude_mcp_sync(root, home=None, *, backup=False):
-    return _json_mcp_sync(root, mcp_config_path('claude', home), python_mcp_entry(root), backup=backup)
+    return _json_mcp_sync(root, mcp_config_path('claude', home), python_mcp_entry(root, 'claude_code'), backup=backup)
 
 
 CODEX_MCP_MARKERS = ('# agent-memory:codex-mcp:start', '# agent-memory:codex-mcp:end')
@@ -727,7 +798,7 @@ def workbuddy_frontmatter(text):
 
 
 def workbuddy_mcp_entry(root):
-    return {'type': 'stdio', **gemini_mcp_entry(root),
+    return {'type': 'stdio', 'command': str(Path(root).resolve() / 'bin/agent-memory-mcp'), 'args': ['serve'],
             'env': {'AGENT_MEMORY_DEFAULT_AGENT': 'workbuddy', 'AGENT_MEMORY_BOUND_AGENT': 'workbuddy'}}
 
 
@@ -876,7 +947,8 @@ def workbuddy_bundle_check(root, *, home=None, stdio=False):
     except (OSError, ValueError) as error:
         problems.append(str(error))
     roots = []
-    for config in workbuddy_roots(home):
+    configs = workbuddy_roots(home)
+    for config in configs:
         issues = []
         status = 'skipped'
         try:
@@ -891,7 +963,9 @@ def workbuddy_bundle_check(root, *, home=None, stdio=False):
             issues.append(str(error))
         roots.append({'config_dir': str(config), 'ok': not issues, 'problems': issues, 'mcp_stdio': status})
         problems.extend(f'{config}: {issue}' for issue in issues)
-    return {'agent': 'workbuddy', 'ok': not problems, 'problems': problems, 'roots': roots}
+    paths = [export, *(config / WORKBUDDY_RULE for config in configs)]
+    return {'agent': 'workbuddy', 'ok': not problems, 'problems': problems, 'roots': roots,
+            'truncation_warnings': truncation_warnings(startup_file_size(path) for path in paths)}
 
 
 def workbuddy_bundle_sync(root, *, home=None, backup=False):
@@ -962,5 +1036,8 @@ def dispatch(args, root):
         if args.target is not None:
             raise ValueError('--target cannot be combined with --agent all')
         results = {name: run(name) for name in PROFILES}
-        return {'ok': all(item['ok'] for item in results.values()), 'agents': results}
+        warnings = {warning['path']: warning for result in results.values()
+                    for warning in result['truncation_warnings']}
+        return {'ok': all(item['ok'] for item in results.values()), 'agents': results,
+                'truncation_warnings': list(warnings.values())}
     return run(resolve_profile(args.agent)[0], args.target)

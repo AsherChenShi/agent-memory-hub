@@ -292,7 +292,9 @@ def doctor(root, get_mcp, *, home=None, portable=False):
     run('secret_hygiene', lambda: check_secrets(root, get_mcp()))
     run('git_pre_commit', check_hook, root, skip=portable)
     run('client_wiring', check_clients, root, home, skip=portable)
-    return {'ok': all(check['ok'] for check in checks.values()), 'portable': portable, 'checks': checks}
+    warnings = startup.startup_size_report(root, home=home, include_clients=not portable)['truncation_warnings']
+    return {'ok': all(check['ok'] for check in checks.values()), 'portable': portable, 'checks': checks,
+            'truncation_warnings': warnings}
 
 
 def add_parser(groups):
@@ -352,4 +354,7 @@ def dispatch(args, root, get_mcp):
                         messages = dict.fromkeys(client['startup']['problems'] + client['mcp_config']['problems'])
                     for message in messages:
                         print(f'    {agent}: {message}')
+        for warning in result['truncation_warnings']:
+            print(f"  {warning['level']} {warning['path']} ({warning['lines']} lines, {warning['bytes']} bytes)")
+            print(f"    {warning['message']}")
     return 0 if result['ok'] else 1

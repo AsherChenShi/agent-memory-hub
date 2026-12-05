@@ -17,14 +17,14 @@ TERMINAL_STATUSES = {"superseded", "recalled", "rejected"}
 
 
 @contextmanager
-def open_pack_log(root, *, append=False):
+def open_pack_log(root, *, append=False, filename="packs.ndjson"):
     directory = root / "logs"
     if append:
         directory.mkdir(mode=0o700, exist_ok=True)
     dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     flags = os.O_RDWR | os.O_CREAT | os.O_APPEND if append else os.O_RDONLY
     try:
-        fd = os.open("packs.ndjson", flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dir_fd)
+        fd = os.open(filename, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dir_fd)
     finally:
         os.close(dir_fd)
     with os.fdopen(fd, "a+b" if append else "rb") as log:
@@ -37,9 +37,9 @@ def open_pack_log(root, *, append=False):
         yield log
 
 
-def append_pack(root, entry):
+def append_pack(root, entry, *, filename="packs.ndjson"):
     line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
-    with open_pack_log(root, append=True) as log:
+    with open_pack_log(root, append=True, filename=filename) as log:
         size = log.seek(0, os.SEEK_END)
         if size:
             log.seek(-1, os.SEEK_END)
@@ -102,9 +102,27 @@ def why(root, mcp, pack_id):
         raise ValueError(f"Pack not found: {pack_id}")
     indexed = index_notes(root, mcp)
     hashes = entry.get("source_hashes") or {}
+    shared = {}
+    if any(source.get("layer") == "team" for source in hashes.values()):
+        import memory_overlay
+        with memory_overlay.index(root, mcp.yaml_like_load, mcp.init_db, mcp.index_file) as (team, _):
+            if team is not None:
+                shared = {row["path"]: dict(row) for row in team.execute(
+                    "SELECT m.id, m.path, m.status, f.file_hash FROM memories m JOIN files f ON f.path = m.path"
+                )}
     sources = []
     for ident, source in hashes.items():
         relative = source["path"]
+        if source.get("layer") == "team":
+            row = shared.get(relative, {})
+            current_hash = row.get("file_hash")
+            sources.append({
+                "id": ident, "path": relative, "layer": "team", "logged_hash": source["hash"],
+                "current_hash": current_hash, "status": row.get("status"),
+                "indexed_status": row.get("status"), "indexed_hash": current_hash,
+                "drift_detected": row.get("id") != ident or current_hash != source["hash"],
+            })
+            continue
         current_hash, status = None, None
         try:
             path = safe_path(root, relative)

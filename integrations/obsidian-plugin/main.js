@@ -1,4 +1,4 @@
-const { Plugin, ItemView, MarkdownView, Modal, Notice } = require("obsidian");
+const { Plugin, ItemView, MarkdownView, Modal, Notice, setIcon } = require("obsidian");
 const { execFile } = require("child_process");
 const { accessSync, constants } = require("fs");
 const path = require("path");
@@ -8,6 +8,7 @@ const VIEW_TYPE_INSPECTOR = "agent-memory-hub-inspector";
 const VIEW_TITLE = "Agent Memory Hub 治理台";
 const DASHBOARD = "obsidian/Dashboard.md";
 const LINEAGE_CANVAS = "obsidian/Lineage.canvas";
+const REVIEW_INBOX = "obsidian/Review-Inbox.base";
 const SENSITIVITIES = ["local-private", "project-public", "public"];
 const TARGET_DIRECTORIES = {
     decision: "wiki/decisions", knowledge_node: "wiki/nodes", procedural: "wiki/runbooks",
@@ -34,19 +35,26 @@ const LEVEL_COLORS = {
     confidential: "confidential",
     secret: "secret",
 };
+const REVIEW_TIERS = {
+    L3: { label: ["L3 · 高风险", "L3 · High risk"], tone: "deny" },
+    L2: { label: ["L2 · 常规", "L2 · Standard"], tone: "reference" },
+    L1: { label: ["L1 · 快速复核", "L1 · Quick review"], tone: "allow" },
+};
 const ACCESS = {
-    allow: { badge: "全文可见", count: "允许全文", filter: "全文可见" },
-    reference: { badge: "引用级保护", count: "仅引用脱敏", filter: "仅引用保护" },
-    deny: { badge: "已拦截隐身", count: "物理拦截隐身", filter: "物理拦截" },
+    allow: { badge: "全文可见", filter: "全文可见" },
+    reference: { badge: "引用级保护", filter: "仅引用保护" },
+    deny: { badge: "已拦截隐身", filter: "物理拦截" },
 };
 const TABS = [
-    ["review", "📥 待审审批台"],
-    ["debugger", "🔍 召回调试台"],
-    ["conflicts", "⚖️ 冲突裁决台"],
-    ["exposure", "🛡️ Agent 暴露面模拟器"],
-    ["active", "📚 正式记忆巡检"],
-    ["timeline", "🕒 演化时间线"],
-    ["lineage", "🧬 记忆血缘与演进"],
+    ["overview", "总览", "Overview", "layout-dashboard"],
+    ["review", "待审审批台", "Review desk", "inbox"],
+    ["health", "健康与维护", "Health & Maintenance", "activity"],
+    ["debugger", "召回调试台", "Recall debugger", "terminal"],
+    ["conflicts", "冲突裁决台", "Conflicts", "git-compare"],
+    ["exposure", "Agent 暴露面模拟器", "Agent access", "shield"],
+    ["active", "正式记忆巡检", "Canonical memory inspection", "database"],
+    ["timeline", "演化时间线", "Timeline", "history"],
+    ["lineage", "记忆血缘与演进", "Memory lineage", "network"],
 ];
 const TIMELINE_LABELS = {
     created: "创建", approved: "批准", recalled: "撤回", updated: "更新", superseded: "被替代", feedback: "反馈",
@@ -54,7 +62,69 @@ const TIMELINE_LABELS = {
 const FILTERED_LABELS = {
     denied_count: "权限拦截", redacted_count: "引用脱敏", anchor_demoted_count: "锚点降权",
     feedback_demoted_count: "反馈降权", budget_omitted_count: "超出预算",
+    suppressed_low_utility_count: "自动移出默认上下文",
 };
+const FEEDBACK = [
+    ["helpful", "👍 有用", "已记录有用反馈"],
+    ["misleading", "👎 误导", "已记录误导反馈"],
+];
+const REVIEW_ACTIONS = {
+    approve: { title: ["批准提案入库", "Approve proposal"], confirm: ["确认批准", "Confirm approval"] },
+    reject: { title: ["驳回提案", "Reject proposal"], confirm: ["确认驳回", "Confirm rejection"], reason: ["驳回原因", "Reason for rejection"] },
+    recall: { title: ["撤回超期记忆", "Recall outdated memory"], confirm: ["确认撤回", "Confirm recall"], reason: ["撤回原因", "Reason for recall"] },
+};
+const STALE_GROUPS = [
+    ["decay", "超期的事实与推断记忆", "Overdue factual and inferred notes"],
+    ["protected", "排序保护的规则与偏好", "Rank-protected rules and preferences"],
+    ["other", "其他超期笔记", "Other overdue notes"],
+];
+const MAX_REASON_LENGTH = 2000;
+
+function localizer(locale) {
+    return (zh, en) => locale === "en" ? en : zh;
+}
+
+function inboxBrief(data, locale) {
+    const { proposals, captures, action_summary: { pending_by_tier: tiers } } = data;
+    const t = localizer(locale);
+    const kinds = [
+        tiers.L3 && t("需重点把关的高风险提案", "high-risk proposals requiring careful review"),
+        tiers.L2 && t("需逐条核对的常规提案", "regular proposals for individual review"),
+        tiers.L1 && t("可快速复核的个人偏好提案", "personal preference proposals eligible for quick review"),
+        captures.length && t("待核对来源与价值的采集条目", "captures awaiting a source and relevance check"),
+    ].filter(Boolean);
+    const queue = proposals.length || !captures.length ? "proposals" : "captures";
+    if (!kinds.length) return { queue, headline: t("收件箱暂无待审项", "Inbox is clear"),
+        detail: t("当前没有待审提案或采集。", "There are no proposals or captures awaiting review.") };
+    const headline = tiers.L3 ? t(`审查高风险提案 · ${tiers.L3} 条`, `Review high-risk proposals · ${tiers.L3}`)
+        : proposals.length ? t("有提案等待审批", "Proposals await review") : t("采集收件箱待分拣", "Captures await triage");
+    const list = new Intl.ListFormat(locale).format(kinds);
+    return { queue, headline, highRisk: Boolean(tiers.L3), detail: t(`当前有${list}。进入审批台核对内容和依据。`,
+        `The inbox contains ${list}. Open the review desk to check the content and its evidence.`) };
+}
+
+function validId(value) {
+    return typeof value === "string" && value.length <= 128
+        && /^[A-Za-z0-9]/.test(value) && !/[^A-Za-z0-9_.-]/.test(value);
+}
+
+function canonicalPath(value) {
+    return typeof value === "string" && /^(wiki|profile|agents|projects)\/.+\.md$/i.test(value)
+        && !/[\\\p{Cc}]/u.test(value) && value.split("/").every(part => part && part !== "." && part !== "..");
+}
+
+function feedbackAllowed(item) {
+    return canonicalPath(item.path) && (validId(item.id) || item.id === item.path);
+}
+
+function proposalKeyAllowed(item) {
+    return validId(item.proposal_key) && item.path === `inbox/proposals/${item.proposal_key}.md`;
+}
+
+function packNotePath(path) {
+    return typeof path === "string" && /^[A-Za-z0-9_]/.test(path) && /\.(md|ya?ml)$/i.test(path)
+        && !/[\\\p{Cc}]/u.test(path) && path.split("/").every(part => part && part !== "." && part !== "..");
+}
 
 function cliError(error, stdout, stderr) {
     try {
@@ -191,52 +261,160 @@ function empty(parent, message) {
 }
 
 function noteFilters() {
-    return { search: "", project: "", sensitivity: "", hygiene: "" };
+    return { search: "", project: "", topic: "", sensitivity: "", hygiene: "", tier: "", verification: "", age: "" };
 }
 
-function pendingTotal(summary) {
-    const { L1, L2, L3 } = summary.pending_by_tier;
-    return L1 + L2 + L3;
+function reviewQueueState() {
+    return { filters: noteFilters(), selectedId: "", listScroll: 0, pageScroll: 0 };
+}
+
+function svgNode(parent, tag, attrs) {
+    const node = parent.ownerDocument.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, String(value));
+    parent.appendChild(node);
+    return node;
+}
+
+function ratio(value, total) {
+    return total > 0 ? Math.max(0, Math.min(100, 100 * value / total)) : null;
+}
+
+function distribution(items, key) {
+    const counts = new Map();
+    for (const item of items) {
+        const label = item[key] || "";
+        counts.set(label, (counts.get(label) || 0) + 1);
+    }
+    return [...counts].sort(([a, first], [b, second]) => second - first || a.localeCompare(b));
+}
+
+function memoryAge(days) {
+    if (!Number.isInteger(days) || days < 0) return "unknown";
+    if (days <= 7) return "week";
+    if (days <= 30) return "month";
+    return days <= 90 ? "quarter" : "older";
+}
+
+function ageChoices(t) {
+    return [
+        ["week", t("7 天内", "≤7 days"), "allow"], ["month", t("8–30 天", "8–30 days"), "project"],
+        ["quarter", t("31–90 天", "31–90 days"), "capture"], ["older", t("90 天以上", ">90 days"), "reference"],
+        ["unknown", t("日期未知", "Unknown"), "private"],
+    ];
+}
+
+function verificationChoices(t) {
+    return [
+        ["verified", t("已验证", "Verified"), "allow"],
+        ["inferred", t("推断", "Inferred"), "capture"],
+        ["unverified", t("待核验", "Unverified"), "project"],
+    ];
+}
+
+function lineageAdjacency(edges) {
+    const graph = { up: new Map(), down: new Map(), both: new Map() };
+    const link = (map, from, to) => {
+        if (!map.has(from)) map.set(from, []);
+        map.get(from).push(to);
+    };
+    for (const { from, to } of edges) {
+        link(graph.up, to, from);
+        link(graph.down, from, to);
+        link(graph.both, from, to);
+        link(graph.both, to, from);
+    }
+    return graph;
+}
+
+function lineageDistances(adjacent, focus, limit) {
+    const distances = new Map([[focus, 0]]);
+    // Map iteration also visits newly appended nodes in breadth-first order.
+    for (const [key, depth] of distances) {
+        if (depth >= limit) continue;
+        for (const next of adjacent.get(key) || []) {
+            if (!distances.has(next)) distances.set(next, depth + 1);
+        }
+    }
+    return distances;
+}
+
+function lineageLayer(node, t) {
+    return ({
+        source: [t("原始来源", "Source"), "project"],
+        capture: [t("采集切片", "Capture"), "capture"],
+        proposal: [node.path ? t("治理提案", "Proposal") : t("已批提案快照", "Approved proposal snapshot"), "reference"],
+        memory: [t("正式记忆", "Canonical memory"), "allow"],
+    })[node.layer];
+}
+
+function panelSection(parent, label, extraClass = "") {
+    const section = parent.createEl("section", { cls: `amh-instrument ${extraClass}`.trim() });
+    section.createEl("h2", { text: label });
+    return section;
+}
+
+function meter(parent, segments, label) {
+    const bar = parent.createDiv({
+        cls: "amh-segments",
+        attr: { role: "img", "aria-label": label },
+    });
+    for (const [width, tone] of segments) {
+        if (!width) continue;
+        const fill = bar.createEl("span");
+        fill.dataset.tone = tone;
+        fill.setAttribute("style", `width: ${width}%`);
+    }
+    return bar;
 }
 
 class ReviewModal extends Modal {
-    constructor(app, item, action, submit) {
+    constructor(app, item, action, submit, locale, origin) {
         super(app);
         this.item = item;
         this.action = action;
         this.submit = submit;
+        this.t = localizer(locale);
+        this.origin = origin;
+        this.confirmed = false;
     }
 
     onOpen() {
         const { contentEl, item } = this;
-        const approve = this.action === "approve";
-        this.setTitle(approve ? "批准提案入库" : "驳回提案");
+        const action = REVIEW_ACTIONS[this.action];
+        const t = this.t;
+        this.setTitle(t(...action.title));
         contentEl.addClass("amh-review-modal");
         contentEl.createEl("p", { cls: "amh-modal-title", text: item.title });
         contentEl.createEl("code", { text: item.id });
 
         let reason;
-        if (approve) {
-            const destination = contentEl.createEl("p", { text: "审批结果位置 " });
+        if (!action.reason) {
+            const tier = REVIEW_TIERS[item.tier];
+            if (tier) badge(contentEl, t(...tier.label), tier.tone);
+            const destination = contentEl.createDiv({ cls: "amh-review-destination" });
+            destination.createEl("strong", { text: t("批准后写入", "Write after approval") });
             destination.createEl("code", { text: item.approval_target });
         } else {
-            const label = contentEl.createEl("label", { text: "驳回原因" });
-            reason = label.createEl("textarea", { attr: { rows: "3", required: "" } });
+            const label = contentEl.createEl("label", { text: t(...action.reason) });
+            reason = label.createEl("textarea", { attr: { rows: "3", required: "", maxlength: String(MAX_REASON_LENGTH) } });
             reason.addEventListener("input", () => reason.setCustomValidity(""));
         }
 
         const actions = contentEl.createDiv({ cls: "amh-actions" });
-        button(actions, "取消", () => this.close());
-        const confirm = button(actions, approve ? "确认批准" : "确认驳回", () => {
-            if (reason && !reason.value.trim()) {
-                reason.setCustomValidity("请输入驳回原因。");
+        button(actions, t("取消", "Cancel"), () => this.close());
+        const confirm = button(actions, t(...action.confirm), () => {
+            const value = reason?.value.trim();
+            if (reason && (!value || value.length > MAX_REASON_LENGTH || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(value))) {
+                reason.setCustomValidity(t(`请输入${action.reason[0]}（最多 ${MAX_REASON_LENGTH} 字，不含控制字符）。`,
+                    `Enter a reason of up to ${MAX_REASON_LENGTH} characters without control characters.`));
                 reason.reportValidity();
                 reason.focus();
                 return;
             }
             confirm.disabled = true;
+            this.confirmed = true;
             this.close();
-            void this.submit(reason?.value.trim());
+            void this.submit(value);
         }, "amh-button mod-cta");
         // Giving focus to Cancel keeps opening the approval dialog separate
         // from confirming it with a second explicit action.
@@ -245,13 +423,18 @@ class ReviewModal extends Modal {
 
     onClose() {
         this.contentEl.empty();
+        if (!this.confirmed && this.origin) {
+            void Promise.resolve().then(() => {
+                if (this.origin.isConnected) this.origin.focus({ preventScroll: true });
+            });
+        }
     }
 }
 
 class BatchApprovalModal extends Modal {
-    constructor(app, ids, submit) {
+    constructor(app, items, submit) {
         super(app);
-        this.ids = ids;
+        this.items = items;
         this.submit = submit;
     }
 
@@ -259,9 +442,13 @@ class BatchApprovalModal extends Modal {
         this.setTitle("批量批准 L1");
         const { contentEl } = this;
         contentEl.addClass("amh-review-modal");
-        contentEl.createEl("p", { text: `当前有 ${this.ids.length} 条 L1 提案` });
+        contentEl.createEl("p", { text: `确认时将处理整个待审队列中符合 L1 条件的提案。当前预览 ${this.items.length} 条 L1，包含筛选隐藏的条目。` });
         const list = contentEl.createEl("ul", { cls: "amh-batch-ids" });
-        for (const id of this.ids) list.createEl("li").createEl("code", { text: id });
+        for (const item of this.items) {
+            const row = list.createEl("li");
+            row.createEl("strong", { text: item.title });
+            row.createEl("code", { text: item.id });
+        }
         const actions = contentEl.createDiv({ cls: "amh-actions" });
         button(actions, "取消", () => this.close()).focus();
         const confirm = button(actions, "确认批量批准", () => {
@@ -636,7 +823,7 @@ class CoauthorStudio {
                 return;
             }
             return this.commit("approve", { target, title });
-        }).open();
+        }, this.view.plugin.uiLocale).open();
     }
 
     async commit(action, confirmation) {
@@ -696,10 +883,10 @@ class GovernanceView extends ItemView {
     constructor(leaf, plugin) {
         super(leaf);
         this.plugin = plugin;
-        this.tab = "review";
+        this.tab = "overview";
         this.queue = "proposals";
-        this.reviewFilters = noteFilters();
-        this.reviewSelection = {};
+        this.reviewQueues = { proposals: reviewQueueState(), captures: reviewQueueState() };
+        this.reviewDetailOpen = false;
         this.studios = new Map();
         this.openStudioKey = null;
         this.focusedStudioKey = null;
@@ -711,9 +898,16 @@ class GovernanceView extends ItemView {
         this.debugError = "";
         this.debugBusy = false;
         this.timelineProject = "";
+        this.lineageFocus = "";
+        this.lineageDepth = 3;
+        this.distributionKey = "project";
         this.data = null;
+        this.openHealthSections = new Map();
+        this.renewalPreview = null;
+        this.episodePreview = null;
         this.error = "";
         this.busy = false;
+        this.refreshPending = false;
         this.closed = false;
     }
 
@@ -723,8 +917,8 @@ class GovernanceView extends ItemView {
 
     async onOpen() {
         this.closed = false;
-        this.contentEl.addClass("amh-view");
-        this.root = this.contentEl.createDiv({ cls: "amh-console" });
+        this.contentEl.addClass("amh-view", "amh-cockpit-view");
+        this.root = this.contentEl.createDiv({ cls: "amh-console amh-cockpit" });
         void this.reload(false);
     }
 
@@ -745,14 +939,27 @@ class GovernanceView extends ItemView {
                 result = await this.plugin.cli(...actionArgs);
                 if (successMessage) new Notice(successMessage);
             }
-            if (sync) await this.plugin.cli("obsidian", "sync");
+            if (sync) {
+                try {
+                    await this.plugin.cli("obsidian", "sync");
+                } catch (error) {
+                    if (!actionArgs) throw error;
+                    this.error = this.t("Markdown 同步失败　", "Markdown sync failed — ") + error.message;
+                }
+            }
             this.data = await this.plugin.loadGovernanceData();
         } catch (error) {
             this.error = error.message;
-            new Notice("治理台：" + error.message);
+            new Notice(this.t("治理台　", "Governance console — ") + error.message);
         } finally {
             this.busy = false;
-            if (!this.closed) this.render();
+            if (!this.closed) {
+                this.render();
+                if (this.refreshPending) {
+                    this.refreshPending = false;
+                    void this.reload(false);
+                }
+            }
         }
         return result;
     }
@@ -761,51 +968,75 @@ class GovernanceView extends ItemView {
         this.plugin.openNote(notePath, this.leaf);
     }
 
+    async copyText(text) {
+        try {
+            await this.root.ownerDocument.defaultView.navigator.clipboard.writeText(text);
+            new Notice(this.t("已复制", "Copied"));
+        } catch {
+            new Notice(this.t("无法访问剪贴板", "Clipboard unavailable"));
+        }
+    }
+
     graphButton(parent, label) {
         button(parent, label, () => this.plugin.openGraph(this.leaf));
     }
 
-    changeTab(tab, queue, hygiene) {
+    changeTab(tab, queue, hygiene, inspectReview = false) {
         this.tab = tab;
         this.focusedStudioKey = null;
+        this.reviewDetailOpen = inspectReview;
         if (queue) this.queue = queue;
         if (hygiene !== undefined) this.activeFilters.hygiene = hygiene;
         this.render();
+        this.contentEl.scrollTop = 0;
+        const target = inspectReview ? this.reviewDetailHeading : this.pageHeading;
+        target?.focus({ preventScroll: true });
+    }
+
+    openReviewInbox(inbox) {
+        const state = this.reviewQueues[inbox.queue];
+        state.filters = { ...noteFilters(), tier: inbox.highRisk ? "L3" : "" };
+        state.listScroll = 0;
+        this.changeTab("review", inbox.queue);
+    }
+
+    openReviewItem(queue, item) {
+        const state = this.reviewQueues[queue];
+        state.filters = noteFilters();
+        state.selectedId = item.id;
+        state.listScroll = 0;
+        state.pageScroll = 0;
+        this.changeTab("review", queue, undefined, true);
     }
 
     render() {
         const { root, data } = this;
+        this.locale = this.plugin.uiLocale;
+        const t = this.t = localizer(this.locale);
         this.visibleStudio?.unmount();
         this.visibleStudio = null;
+        this.reviewDetailHeading = null;
         root.empty();
+        this.renderConsoleHeader(root, data);
+        if (data) this.renderModules(root);
         const emergency = data?.emergency;
         if (emergency?.mode && emergency.mode !== "normal") {
             const banner = root.createDiv({ cls: "amh-emergency", attr: { role: "alert" } });
             banner.dataset.tone = emergency.mode === "shutdown" ? "deny" : "reference";
             banner.createEl("strong", {
-                text: emergency.mode === "shutdown" ? "紧急停用 · shutdown" : "紧急限制 · restricted",
+                text: emergency.mode === "shutdown" ? t("紧急停用 · shutdown", "Emergency shutdown")
+                    : t("紧急限制 · restricted", "Emergency restrictions"),
             });
             if (emergency.reason) banner.createDiv({ text: emergency.reason });
         }
-        const header = root.createDiv({ cls: "amh-header" });
-        header.createEl("h1", { text: "Agent Memory Hub · 可视化治理中心" });
-        const subtitle = this.busy ? "正在读取本地治理数据…" : data
-            ? `Vault ${data.vault_status.views_synced ? "已生成总览" : "待同步"} · ${new Date(data.generated_at).toLocaleString()}`
-            : "本地治理数据暂不可用";
-        header.createDiv({ cls: "amh-muted", text: subtitle, attr: { role: "status" } });
-        const actions = header.createDiv({ cls: "amh-actions" });
-        button(actions, "🔄 刷新数据", () => this.reload(true), "amh-button mod-cta").disabled = this.busy;
-        this.graphButton(actions, "🕸️ 打开 6 色关系图谱");
-        button(actions, "📋 打开 Markdown 总览", () => this.openNote(DASHBOARD));
         if (this.error) root.createDiv({ cls: "amh-error", text: this.error, attr: { role: "alert" } });
         if (!data) return;
 
-        this.renderActions(root, data.action_summary, data.counts.by_sensitivity);
-        const tabs = root.createEl("nav", { cls: "amh-tabs", attr: { "aria-label": "治理台页面" } });
-        for (const [tab, label] of TABS) {
-            selectButton(tabs, label, tab === this.tab, () => this.changeTab(tab), "amh-tab");
-        }
-        const panel = root.createDiv({ cls: "amh-panel" });
+        const panel = root.createDiv({ cls: "amh-panel", attr: { "data-module": this.tab } });
+        const module = TABS.find(([key]) => key === this.tab);
+        this.pageHeading = panel.createEl("h1", { cls: "amh-module-heading", text: t(module[1], module[2]), attr: { tabindex: "-1" } });
+        if (this.tab === "overview") this.renderOverview(panel);
+        if (this.tab === "health") this.renderHealth(panel);
         if (this.tab === "review") this.renderReview(panel);
         if (this.tab === "debugger") this.renderDebugger(panel);
         if (this.tab === "conflicts") this.renderConflicts(panel);
@@ -815,35 +1046,668 @@ class GovernanceView extends ItemView {
         if (this.tab === "lineage") this.renderLineage(panel);
     }
 
-    renderActions(parent, summary, sensitivityCounts) {
-        const cards = parent.createDiv({ cls: "amh-kpis" });
-        const { L1, L2, L3 } = summary.pending_by_tier;
-        const { conflicts_count: conflicts, flagged_count: flagged, emergency_mode: mode } = summary;
-        const clear = "✓ 无需处理";
-        const stats = [
-            ["待审批", pendingTotal(summary), `L1 ${L1} / L2 ${L2} / L3 ${L3}`, "reference",
-                () => this.changeTab("review", "proposals")],
-            ["冲突待裁决", conflicts, String(conflicts), "deny", () => this.changeTab("conflicts")],
-            ["异常巡检", flagged, String(flagged), "reference", () => this.changeTab("active", null, "flagged")],
-            ["熔断状态", mode !== "normal", mode, "deny", () => this.openNote(DASHBOARD)],
-        ];
-        for (const [label, needsAction, value, tone, activate] of stats) {
-            const card = button(cards, "", activate, "amh-kpi");
-            card.dataset.tone = needsAction ? tone : "allow";
-            card.createEl("span", { cls: "amh-kpi-label", text: label });
-            card.createEl("span", { cls: "amh-kpi-value", text: needsAction ? value
-                : `${clear}${label === "熔断状态" ? " (normal)" : ""}` });
+    renderConsoleHeader(root, data) {
+        const t = this.t;
+        const header = root.createEl("header", { cls: "amh-console-header" });
+        const identity = header.createDiv({ cls: "amh-console-identity" });
+        const emblem = identity.createDiv({ cls: "amh-console-emblem" });
+        setIcon(emblem, "cpu");
+        emblem.setAttribute("aria-hidden", "true");
+        const title = identity.createDiv();
+        title.createDiv({ cls: "amh-console-kicker", text: "COMMAND CONSOLE" });
+        title.createDiv({ cls: "amh-console-brand", text: "Agent Memory Hub" });
+        const commands = header.createDiv({ cls: "amh-console-commands" });
+        const refresh = button(commands, t("刷新数据", "Refresh data"), () => this.reload(true), "amh-command amh-command-primary");
+        refresh.disabled = this.busy;
+        this.graphButton(commands, t("打开关系图谱", "Open graph"));
+        button(commands, t("打开 Markdown 总览", "Open Markdown overview"), () => this.openNote(DASHBOARD));
+        const statuses = header.createDiv({ cls: "amh-console-status", attr: { role: "status" } });
+        const mode = data?.emergency?.mode;
+        const system = this.busy ? [t("读取中", "Refreshing"), "project"]
+            : this.error || !data ? [t("数据不可用", "Data unavailable"), "deny"]
+            : mode === "shutdown" ? [t("紧急停用", "Emergency shutdown"), "deny"]
+            : mode === "restricted" ? [t("访问受限", "Access restricted"), "reference"]
+            : [t("索引在线", "Index ready"), "allow"];
+        const health = statuses.createEl("span", { cls: "amh-console-led", text: system[0] });
+        health.dataset.tone = system[1];
+        if (data) {
+            const stamp = (label, value) => {
+                const date = new Date(value);
+                if (!value || !Number.isFinite(date.valueOf())) return;
+                const entry = statuses.createEl("span", { text: label + " " });
+                entry.createEl("time", {
+                    text: date.toLocaleString(this.locale, { dateStyle: "short", timeStyle: "medium" }),
+                    attr: { datetime: value },
+                });
+            };
+            stamp(t("快照", "Snapshot"), data.generated_at);
+            stamp(t("视图更新", "Views updated"), data.telemetry?.dashboard_updated_at);
+            if (!data.vault_status.views_synced) badge(statuses, t("视图待同步", "Views need sync"), "reference");
         }
-        const breakdown = Object.entries(sensitivityCounts).filter(([, count]) => count > 0);
-        if (breakdown.length) {
-            const detail = "正式记忆敏感级别 · " + breakdown.map(([level, count]) => `${level} ${count}`).join(" · ");
-            const bar = parent.createDiv({ cls: "amh-level-bar", attr: { title: detail, "aria-label": detail, role: "img" } });
-            for (const [level, count] of breakdown) {
-                const segment = bar.createEl("span");
-                segment.dataset.tone = LEVEL_COLORS[level] || "capture";
-                segment.style.flexGrow = String(count);
+        if (data?.overlay?.attached) {
+            const { team_memory_count: count, team_firewall_blocked: blocked } = data.overlay;
+            badge(statuses, t(`团队可见 ${count} · 拦截 ${blocked}`, `Team overlay · ${count} visible · ${blocked} blocked`), "project");
+        }
+    }
+
+    renderModules(root) {
+        const tabs = root.createEl("nav", { cls: "amh-tabs", attr: { "aria-label": this.t("治理台页面", "Governance pages") } });
+        for (const [key, zh, en, icon] of TABS) {
+            const control = button(tabs, this.t(zh, en), () => this.changeTab(key), "amh-tab");
+            const glyph = control.createEl("span", { cls: "amh-module-icon", attr: { "aria-hidden": "true" } });
+            setIcon(glyph, icon);
+            if (key === this.tab) control.setAttribute("aria-current", "page");
+        }
+    }
+
+    renderHealthCharts(parent, personal) {
+        const t = this.t;
+        const grid = parent.createDiv({ cls: "amh-health-charts" });
+        const format = new Intl.NumberFormat(this.locale);
+        const openNotes = filters => {
+            this.activeFilters = { ...noteFilters(), ...filters };
+            this.changeTab("active");
+        };
+        const noteCounts = new Map(distribution(personal, "verification"));
+        const verification = panelSection(grid, t("记忆核验", "Memory verification"));
+        const slices = verificationChoices(t).map(([key, label, tone]) => [key, label, tone,
+            (noteCounts.get(key) || 0) + (key === "unverified" ? noteCounts.get("") || 0 : 0)]);
+        const ring = verification.createDiv({ cls: "amh-health-ring" });
+        const graphic = svgNode(ring, "svg", { viewBox: "0 0 112 112", role: "img",
+            "aria-label": slices.map(([, label, , count]) => label + " " + count).join(" · ") });
+        const circle = { cx: 56, cy: 56, r: 44, pathLength: 100, fill: "none", "stroke-width": 10 };
+        svgNode(graphic, "circle", { ...circle, class: "amh-health-track" });
+        let offset = 0;
+        for (const [, , tone, count] of slices) {
+            if (!count) continue;
+            const share = ratio(count, personal.length);
+            svgNode(graphic, "circle", { ...circle, "data-tone": tone, class: "amh-health-segment", transform: "rotate(-90 56 56)",
+                "stroke-dasharray": share + " 100", "stroke-dashoffset": -offset });
+            offset += share;
+        }
+        ring.createEl("strong", { text: format.format(personal.length) });
+        const legend = verification.createDiv({ cls: "amh-health-legend" });
+        for (const [key, label, tone, count] of slices) {
+            const chip = button(legend, label + " · " + format.format(count), () => openNotes({ verification: key }), "amh-pill");
+            chip.dataset.tone = tone;
+        }
+        const feedback = this.data.diagnostics.feedback_counts;
+        const recall = verification.createDiv({ cls: "amh-health-chart-footer" });
+        recall.createEl("div", { cls: "amh-muted", text: t("召回反馈事件", "Recall feedback events") });
+        if (feedback) {
+            const total = feedback.helpful + feedback.misleading;
+            const labels = [
+                [t("有用", "Helpful"), feedback.helpful, "allow"],
+                [t("误导", "Misleading"), feedback.misleading, "deny"],
+            ];
+            const feedbackLabels = recall.createDiv({ cls: "amh-pills" });
+            for (const [label, count, tone] of labels) badge(feedbackLabels, label + " " + format.format(count), tone);
+            meter(recall, labels.map(([, count, tone]) => [ratio(count, total), tone]),
+                labels.map(([label, count]) => label + " " + count).join(" · "));
+        } else empty(recall, t("反馈暂不可用", "Feedback unavailable"));
+
+        const freshness = panelSection(grid, t("记忆年龄分布", "Memory age"));
+        freshness.createDiv({ cls: "amh-muted", text: t("按验证、观察或笔记日期计", "Based on validation, observation, or note date") });
+        const columns = freshness.createDiv({ cls: "amh-health-columns" });
+        const ages = ageChoices(t).map(([key, label, tone]) =>
+            [key, label, tone, personal.filter(item => memoryAge(item.age_days) === key).length]);
+        const max = Math.max(1, ...ages.map(([, , , count]) => count));
+        for (const [key, label, tone, count] of ages) {
+            const column = button(columns, "", () => openNotes({ age: key }), "amh-health-column");
+            column.dataset.tone = tone;
+            const rail = column.createEl("span", { cls: "amh-column-rail", attr: { "aria-hidden": "true" } });
+            rail.createEl("span", { attr: { style: "height: " + ratio(count, max) + "%" } });
+            column.createEl("strong", { text: format.format(count) });
+            column.createEl("span", { text: label });
+        }
+        const overdue = personal.filter(item => item.stale_warning).length;
+        button(freshness, t(`按策略已超期 · ${overdue}`, `Overdue under vault policy · ${overdue}`),
+            () => openNotes({ hygiene: "stale" }));
+
+        const hygiene = panelSection(grid, t("巡检覆盖与流转", "Hygiene and pipeline"));
+        const { nodes = {}, edges = [] } = this.data.lineage;
+        const linked = new Set(edges.flatMap(edge => [edge.from, edge.to]));
+        const conflicted = new Set(this.data.conflicts.flatMap(group => group.items.map(item => item.path)));
+        const metrics = [
+            [t("有关联血缘", "Linked lineage"), personal.filter(item => linked.has(item.path)).length, "project"],
+            [t("有正文摘要", "Text excerpt"), personal.filter(item => nodes[item.path]?.summary).length, "capture"],
+            [t("无已记录冲突", "No recorded conflict"), personal.filter(item => !conflicted.has(item.path)).length, "allow"],
+            [t("巡检无异常", "Inspection clear"), personal.filter(item => !item.flagged).length, "allow"],
+        ];
+        this.renderBars(hygiene, metrics, personal.length);
+        const flow = hygiene.createDiv({ cls: "amh-health-chart-footer" });
+        flow.createEl("strong", { text: t("各阶段库存", "Inventory by stage") });
+        const openSources = () => {
+            this.lineageFocus = Object.keys(nodes).find(key => nodes[key].layer === "source") || "";
+            this.changeTab("lineage");
+        };
+        const stages = [
+            [t("来源", "Sources"), Object.values(nodes).filter(node => node.layer === "source").length, "project", openSources],
+            [t("待审采集", "Pending captures"), this.data.captures.length, "capture", () => this.changeTab("review", "captures")],
+            [t("待审提案", "Pending proposals"), this.data.proposals.length, "reference", () => this.changeTab("review", "proposals")],
+            [t("个人正式记忆", "Personal canonical"), personal.length, "allow", () => openNotes({})],
+        ];
+        const stageTotal = stages.reduce((sum, [, count]) => sum + count, 0);
+        meter(flow, stages.map(([, count, tone]) => [ratio(count, stageTotal), tone]),
+            stages.map(([label, count]) => label + " " + count).join(" · "));
+        this.renderBars(flow, stages, stageTotal);
+    }
+
+    renderHealth(parent) {
+        const { diagnostics, active_memories: active, action_summary: actions } = this.data;
+        const t = this.t;
+        const personal = active.filter(item => item.layer !== "team");
+        const stale = personal.filter(item => item.stale_warning)
+            .sort((a, b) => b.stale_warning.days_since - a.stale_warning.days_since || a.path.localeCompare(b.path));
+        const suppressed = diagnostics.auto_suppressed_from_pack || [];
+        const inbox = inboxBrief(this.data, this.locale);
+
+        parent.addClass("amh-health");
+        this.renderHealthCharts(parent, personal);
+        const diagnosis = this.diagnosticSection(parent, t("总体运行态势诊断", "Overall operating diagnosis"), "amh-focus");
+        const operating = {
+            pack: t("已有默认上下文召回的运行记录。", "Default context recall has run."),
+            on_demand: t("已记录按需召回，默认上下文召回仍待观察。", "On-demand recall has run. Default context recall is still unobserved."),
+            unobserved: t("等待首次召回记录。", "Awaiting the first recall record."),
+        };
+        const matrix = diagnosis.createDiv({ cls: "amh-status-matrix" });
+        const emergency = this.emergencyBrief();
+        for (const [label, value, tone] of [
+            [t("召回", "Recall"), operating[diagnostics.recall_state] || "—", diagnostics.recall_state === "pack" ? "allow" : "reference"],
+            [t("熔断", "Circuit breaker"), emergency.headline, emergency.tone],
+            [t("自动降噪", "Context exclusions"), diagnostics.error ? "—" : String(suppressed.length), "project"],
+            [t("保鲜预警", "Overdue notes"), String(stale.length), stale.length ? "reference" : "allow"],
+        ]) {
+            const cell = matrix.createDiv();
+            cell.createDiv({ cls: "amh-muted", text: label });
+            badge(cell, value, tone);
+        }
+        if (diagnostics.error) diagnosis.createDiv({ cls: "amh-error", text: diagnostics.error, attr: { role: "alert" } });
+        const links = diagnosis.createDiv({ cls: "amh-actions" });
+        if (actions.flagged_count) {
+            button(links, t("查看异常记忆", "Inspect flagged notes"), () => this.changeTab("active", null, "flagged"));
+        }
+        if (diagnostics.recent_lifecycle_changes) {
+            button(links, t("查看演化时间线", "Open timeline"), () => this.changeTab("timeline"));
+        }
+
+        const filtering = this.diagnosticSection(parent, t("上下文自动降噪", "Automatic context filtering"));
+        filtering.createEl("p", { text: t(
+            "反复进入默认上下文却缺少深读或有用反馈的非规则内容，以及反复出现的脱敏占位符，会自动移出 context_pack 的默认注入。原条目仍可按权限搜索与读取。",
+            "Non-rule content repeatedly included without a follow-up read or helpful feedback, and repeatedly shown redacted references, are omitted from default context_pack injection. The original entries remain searchable and readable subject to access policy.") });
+        if (!suppressed.length && !diagnostics.error) {
+            filtering.createEl("p", { text: t("当前没有达到自动降噪条件的条目。", "No entries currently meet the automatic filtering criteria.") });
+        }
+        for (const item of suppressed) {
+            const story = filtering.createEl("article", { cls: "amh-story" });
+            const heading = story.createEl("h3");
+            const canOpen = packNotePath(item.path);
+            if (canOpen) button(heading, item.title, () => this.openNote(item.path), "amh-link amh-title-link");
+            else heading.createEl("span", { text: item.title });
+            const clients = Object.keys(item.reasons?.blind_reference || {});
+            if (clients.length) {
+                const names = clients.join(t("、", ", "));
+                story.createEl("p", { text: t(
+                    `${names} 反复收到脱敏占位符，尚无授权深读或有用反馈。`,
+                    `${names} repeatedly received a redacted reference with no authorized follow-up read or helpful feedback.`) });
+            }
+            if (item.reasons?.low_utility) {
+                story.createEl("p", { text: t(
+                    "反复进入默认上下文，尚无深读或有用反馈。",
+                    "Repeatedly included in default context, with no follow-up read or helpful feedback recorded.") });
+            }
+            const row = story.createDiv({ cls: "amh-actions" });
+            badge(row, t("已自动静默 · 保留按需检索", "Automatically silenced · Available on demand"), "reference");
+            if (canOpen && (validId(item.id) || item.id === item.path)) {
+                button(row, t("恢复默认注入", "Restore default injection"), () => this.reload(false,
+                    ["hygiene", "feedback", item.id, "--helpful", "--json"],
+                    t("已恢复默认注入资格，仍按访问权限和上下文预算选取。", "Default injection eligibility restored, subject to access rules and context budget."))).disabled = this.busy;
             }
         }
+
+        const evidence = this.diagnosticSection(parent, t("自动召回反馈与实测证据流", "Automatic recall feedback and verification evidence"));
+        this.renderEvidence(evidence, diagnostics, personal);
+        this.renderEpisodeFeedback(evidence);
+        const target = personal.find(item => item.path === this.plugin.activeNotePath);
+        const current = evidence.createDiv({ cls: "amh-note-override" });
+        current.createEl("strong", { text: t("当前笔记人工判定", "Manual verdict for the current note") });
+        if (target && feedbackAllowed(target)) {
+            const row = current.createDiv({ cls: "amh-actions" });
+            button(row, target.title, () => this.openNote(target.path), "amh-link");
+            this.feedbackButtons(row, target, true);
+        } else {
+            current.createEl("p", { text: t("可对当前打开的正式记忆补充人工判定。", "A manual verdict is available while a canonical memory is open.") });
+        }
+
+        const freshness = this.diagnosticSection(parent, t("知识保鲜、待审积压与启动安全", "Memory freshness, review backlog and startup safety"));
+        freshness.createEl("p", { text: t(
+            "规则与长期偏好保留搜索排序。超期且缺少近期验证或有效反馈的事实与推断会在关键词搜索中温和下沉。请核对来源，对已失效的条目发起撤回。",
+            "Rules and long-term preferences retain their search ranking. Overdue factual and inferred notes without recent validation or helpful feedback rank lower in keyword search. Check the source and recall entries that no longer apply.") });
+        if (!stale.length) freshness.createEl("p", { text: t("巡检范围内没有超期记忆。", "No overdue memories were found in this inspection.") });
+        this.renderRenewals(freshness);
+        for (const [key, zh, en] of STALE_GROUPS) {
+            const items = stale.filter(item => (item.stale_group || "other") === key);
+            if (!items.length) continue;
+            const section = this.healthSection(freshness, key, t(zh, en), key === "decay");
+            for (const item of items) {
+                const row = section.createDiv({ cls: "amh-health-row" });
+                row.createEl("strong", { text: item.title });
+                const status = {
+                    protected: t("系统已保护搜索排序。", "Search ranking remains protected."),
+                    demoted: t("系统已温和降低关键词搜索排序。", "Keyword search ranking has been lowered slightly."),
+                    validated: t("已有有用反馈，系统保留搜索排序。", "Helpful feedback has preserved its search ranking."),
+                };
+                row.createEl("p", { text: status[item.freshness_state] || t("已超过复核周期，可核对原笔记。", "The review interval has passed. Check the original note.") });
+                const buttons = row.createDiv({ cls: "amh-actions" });
+                if (canonicalPath(item.path)) button(buttons, t("打开笔记", "Open note"), () => this.openNote(item.path));
+                if (key !== "protected" && feedbackAllowed(item)) {
+                    button(buttons, t("预览安全续期", "Preview safe renewal"), () => this.previewRenewals(item.id)).disabled = this.busy;
+                }
+                if (canonicalPath(item.path) && item.path.startsWith("wiki/") && validId(item.id)) {
+                    button(buttons, t("撤回过时记忆", "Recall outdated memory"), () => this.confirmRecall(item)).disabled = this.busy;
+                }
+            }
+        }
+        this.renderTriage(freshness, inbox);
+
+        const startup = freshness.createDiv({ cls: "amh-health-subsection" });
+        startup.createEl("h3", { text: t("客户端启动规则", "Client startup rules") });
+        const startupStatus = {
+            ok: t("已检查的启动规则均低于大小告警水位，未发现体积导致的截断风险。", "All checked startup rules are within the size budget. No size-related truncation risk was found."),
+            warning: t("部分启动规则接近或超过大小水位，客户端可能读不全。", "Some startup rules approach or exceed the size budget and may be truncated by their clients."),
+            unobserved: t("尚未找到可检查的启动规则。", "No startup rules were available to check."),
+        };
+        startup.createEl("p", { text: startupStatus[diagnostics.startup_state] || t("启动文件检查暂不可用。", "Startup-file checks are temporarily unavailable.") });
+        for (const file of diagnostics.startup_warnings || []) {
+            const detail = file.level === "high"
+                ? t("超过高水位，客户端可能截断。", "Above the high-water mark. The client may truncate it.")
+                : t("接近宿主读取上限。", "Approaching the client's read limit.");
+            startup.createEl("p", { text: `${file.path} · ${detail} ${t("可将细节移到链接笔记。", "Move details into a linked note.")}` });
+        }
+    }
+
+    diagnosticSection(parent, title, extraClass = "") {
+        const section = parent.createEl("section", { cls: `amh-diagnostic ${extraClass}`.trim() });
+        section.createEl("h2", { text: title });
+        return section;
+    }
+
+    renderTriage(parent, inbox) {
+        const t = this.t;
+        const section = parent.createDiv({ cls: "amh-health-subsection" });
+        section.createEl("h3", { text: t("提案与采集收件箱", "Proposals and captures") });
+        section.createEl("p", { text: inbox.detail });
+        const actions = section.createDiv({ cls: "amh-actions" });
+        button(actions, inbox.highRisk ? inbox.headline : t("前往待审审批台", "Go to review desk"),
+            () => this.openReviewInbox(inbox), inbox.highRisk ? "amh-button amh-risk-action" : "amh-button");
+        button(actions, t("打开待审表", "Open inbox table"), () => this.openNote(REVIEW_INBOX));
+        if (this.data.captures.length) {
+            button(actions, t("查看采集队列", "Review captures"), () => this.changeTab("review", "captures"));
+        }
+        if (!this.data.proposals.length) return;
+        const pending = this.healthSection(section, "pending", t("待审提案", "Pending proposals"));
+        for (const item of this.data.proposals) {
+            const row = pending.createDiv({ cls: "amh-health-row" });
+            button(row, item.title, () => this.openNote(item.path), "amh-link");
+            if (proposalKeyAllowed(item)) {
+                if (item.approval_target) button(row, t("批准", "Approve"), () => this.confirmReview(item, "approve")).disabled = this.busy;
+                button(row, t("驳回", "Reject"), () => this.confirmReview(item, "reject")).disabled = this.busy;
+            }
+        }
+    }
+
+    healthSection(parent, key, title, expanded = false) {
+        const section = parent.createEl("details", { cls: "amh-health-section" });
+        section.open = this.openHealthSections.get(key) ?? expanded;
+        section.createEl("summary", { text: title });
+        section.addEventListener("toggle", () => this.openHealthSections.set(key, section.open));
+        return section;
+    }
+
+    renderEvidence(parent, diagnostics, personal) {
+        const t = this.t;
+        parent.createEl("p", { text: t(
+            "系统会记录召回后的授权深读作为弱信号，追踪被替代或撤回的近期召回，并接收 Agent 实测避坑或踩坑后提交的证据。",
+            "The system records authorized follow-up reads as a weak signal, tracks recent recalls of memories that were replaced or withdrawn, and accepts evidence when an agent verifies a memory in practice.") });
+        const trust = {
+            helpful: t("已记录有用反馈。", "Helpful feedback has been recorded."),
+            misleading: t("已有误导反馈，结合实测或流转证据核对原笔记。", "Misleading feedback has been recorded. Check the original notes against the evidence."),
+            unobserved: t("尚无反馈对召回内容给出有效或误导的判定。", "No feedback has yet marked recalled content as helpful or misleading."),
+        };
+        if (trust[diagnostics.feedback_state]) parent.createEl("p", { text: trust[diagnostics.feedback_state] });
+        if (diagnostics.followup_reads_observed) parent.createEl("p", { text: t(
+            "已记录召回后的授权深读信号。", "Authorized follow-up reads have been observed.") });
+        const evidence = diagnostics.evidence_stories || [];
+        if (!evidence.length && !diagnostics.error) {
+            const paused = ["restricted", "shutdown"].includes(this.data.emergency?.mode);
+            parent.createEl("p", { text: paused ? t(
+                "熔断限制了 Agent 自动回写。仍可预览已导入会话的归因结果。",
+                "The circuit breaker is pausing automatic agent reports. Attribution for imported sessions can still be previewed.") : t(
+                "自动反馈已就绪。实测验证回写或符合条件的替代与撤回发生后，证据会出现在这里。也可扫描已导入的会话。",
+                "Automatic feedback is ready. Verified agent reports and qualifying replacements or withdrawals will appear here. You can also scan imported sessions.") });
+        }
+        for (const item of evidence) {
+            const story = parent.createEl("article", { cls: "amh-story" });
+            story.createEl("h3", { text: item.title || item.id });
+            const actor = item.agent || t("系统", "The system");
+            const lifecycle = item.signal_source === "lifecycle_correction";
+            const outcome = item.verdict === "helpful"
+                ? t(`${actor} 的实测验证表明，这条记忆有效。`, `${actor} verified this memory in practice.`)
+                : t(`${actor} 的实测验证发现，这条记忆可能误导。`, `${actor} found in practice that this memory may mislead.`);
+            story.createEl("p", { text: lifecycle ? t(
+                "这条记忆在近期被召回，随后被替代、撤回或纠正。系统已自动记录过时反馈。",
+                "This memory was recalled recently and then replaced, withdrawn or corrected. The system logged it as outdated.") : outcome });
+            story.createEl("p", { text: t("证据依据　", "Evidence — ") + item.evidence });
+            const actions = story.createDiv({ cls: "amh-actions" });
+            if (canonicalPath(item.path)) button(actions, t("打开证据对应笔记", "Open source note"), () => this.openNote(item.path));
+            if (personal.some(note => note.id === item.id && note.path === item.path)) this.feedbackButtons(actions, item, true);
+        }
+        const flagged = diagnostics.top_misleading || [];
+        if (flagged.length) {
+            const list = this.healthSection(parent, "misleading", t("待核对的误导反馈", "Misleading feedback to review"));
+            for (const { id } of flagged) {
+                const row = list.createDiv({ cls: "amh-health-row" });
+                const item = personal.find(note => note.id === id);
+                if (item) button(row, item.title, () => this.openNote(item.path), "amh-link");
+                else if (validId(id) || canonicalPath(id)) button(row, id, () => this.plugin.runCommand(async () => {
+                    const note = await this.plugin.inspectNote(id);
+                    if (note.found) this.openNote(note.path);
+                    else new Notice(t("未找到记忆　", "Memory not found — ") + id);
+                }), "amh-link");
+                else row.createEl("code", { text: id });
+                row.createEl("p", { text: t("这条记忆曾收到误导反馈，可打开原笔记核对。", "This memory received misleading feedback. Check the original note.") });
+            }
+        }
+    }
+
+    renderRenewals(parent) {
+        const t = this.t;
+        const actions = parent.createDiv({ cls: "amh-actions" });
+        button(actions, t("预览安全续期", "Preview safe renewal"), () => this.previewRenewals()).disabled = this.busy;
+        const preview = this.renewalPreview;
+        if (!preview) return;
+        const eligible = preview.eligible;
+        const notes = this.data.active_memories;
+        if (this.renewalTarget && !eligible.some(item => item.id === this.renewalTarget)) {
+            const title = notes.find(item => item.id === this.renewalTarget)?.title || this.renewalTarget;
+            parent.createEl("p", { text: t(`《${title}》当前未达到续期所需的验证条件。`,
+                `“${title}” does not currently meet the verification criteria for renewal.`) });
+        }
+        parent.createDiv({ cls: "amh-muted", text: eligible.length
+            ? t(`根据已有验证信号，这些笔记可续期至验证日期 ${preview.last_validated_at}。`,
+                `Existing verification signals allow these notes to be renewed to ${preview.last_validated_at}.`)
+            : t("当前没有符合安全续期条件的笔记。", "No notes currently qualify for safe renewal.") });
+        if (!eligible.length) return;
+        const list = parent.createEl("ul", { cls: "amh-renewal-list" });
+        const ordered = [...eligible].sort((a, b) => Number(b.id === this.renewalTarget) - Number(a.id === this.renewalTarget));
+        for (const item of ordered) {
+            const row = list.createEl("li");
+            const title = notes.find(note => note.id === item.id)?.title || item.id;
+            button(row, title, () => this.openNote(item.path), "amh-link");
+            const date = item.last_validated_at || t("未知", "unknown");
+            row.createEl("span", { text: t(` 已积累足够的召回与有用反馈，上次验证日期为 ${date}。`,
+                ` Recall and helpful feedback met the criteria. Last verified: ${date}.`) });
+        }
+        button(actions, t("确认应用续期", "Confirm renewal"), () => this.applyRenewals(preview), "amh-button mod-cta").disabled = this.busy;
+    }
+
+    renderEpisodeFeedback(parent) {
+        const t = this.t;
+        const actions = parent.createDiv({ cls: "amh-actions" });
+        button(actions, t("预览历史会话自动归因", "Preview attribution for imported sessions"), async () => {
+            this.episodePreview = null;
+            const result = await this.reload(false, ["hygiene", "auto-feedback", "--json"]);
+            if (!this.closed) {
+                this.episodePreview = result;
+                this.render();
+            }
+        }).disabled = this.busy;
+        const preview = this.episodePreview;
+        if (!preview) return;
+        parent.createDiv({ cls: "amh-muted", text: preview.candidates.length
+            ? t("以下验证结果已归因到具体笔记，可以核对后应用。", "These verification results were attributed to specific notes and can be applied after review.")
+            : t("该批会话没有发现可归因的验证结果。", "No verification results could be attributed in these sessions.") });
+        if (!preview.candidates.length) return;
+        const list = parent.createEl("ul", { cls: "amh-renewal-list" });
+        for (const item of preview.candidates) {
+            const title = this.data.active_memories.find(note => note.id === item.memory_id)?.title || item.memory_id;
+            const helpful = item.verdict === "helpful";
+            list.createEl("li", { text: t(
+                `会话证据表明《${title}》${helpful ? "有效" : "可能误导"}。依据　${item.evidence}`,
+                `Session evidence suggests “${title}” ${helpful ? "was helpful" : "may mislead"}. Evidence — ${item.evidence}`) });
+        }
+        if (!/^[0-9a-f]{64}$/.test(preview.preview_revision || "")) return;
+        button(actions, t("确认应用会话反馈", "Confirm session feedback"), async () => {
+            if (this.busy || this.closed || this.episodePreview !== preview) return;
+            this.episodePreview = null;
+            const result = await this.reload(false, ["hygiene", "auto-feedback", "--apply",
+                "--if-preview", preview.preview_revision, "--json"]);
+            if (result) new Notice(t("已应用会话反馈", "Session feedback applied"));
+        }, "amh-button mod-cta").disabled = this.busy;
+    }
+
+    async previewRenewals(target = null) {
+        if (this.busy || this.closed) return;
+        this.renewalPreview = null;
+        this.renewalTarget = target;
+        const preview = await this.reload(false, ["evolve", "renew", "--json"]);
+        if (!this.closed) {
+            this.renewalPreview = preview;
+            this.render();
+        }
+    }
+
+    async applyRenewals(preview) {
+        if (this.busy || this.closed || this.renewalPreview !== preview || !preview.eligible.length
+                || !/^[0-9a-f]{64}$/.test(preview.preview_revision || "")) return;
+        this.renewalPreview = null;
+        const result = await this.reload(true, ["evolve", "renew", "--apply", "--if-preview", preview.preview_revision, "--json"]);
+        if (result) new Notice(this.t("已应用安全续期", "Safe renewal applied"));
+    }
+
+    emergencyBrief() {
+        const t = this.t;
+        const mode = this.data.emergency?.mode;
+        if (mode === "shutdown") return { tone: "deny", headline: t("Agent 工具已暂停", "Agent tools are shut down") };
+        if (mode === "restricted") return { tone: "reference", headline: t("已限制 Agent 访问", "Agent access is restricted") };
+        return { tone: "allow", headline: t("正常放行", "Normal operation") };
+    }
+
+    renderOverview(parent) {
+        const t = this.t;
+        const { active_memories: active, proposals, captures, conflicts, diagnostics, telemetry, action_summary: actions } = this.data;
+        const personal = active.filter(item => item.layer !== "team");
+        const overdue = personal.filter(item => item.stale_warning).length;
+        const flagged = personal.filter(item => item.flagged).length;
+        const pending = proposals.length + captures.length;
+        const levels = actions.pending_by_tier;
+        const feedback = diagnostics.feedback_counts;
+        const openNotes = (hygiene = "") => {
+            this.activeFilters = noteFilters();
+            this.changeTab("active", null, hygiene);
+        };
+        const openQueue = (queue, highRisk = false) => this.openReviewInbox({ queue, highRisk });
+        const number = value => new Intl.NumberFormat(this.locale).format(value);
+        const kpis = parent.createDiv({ cls: "amh-kpis" });
+        const cards = [
+            [t("正式记忆", "Canonical memory"), active.length, t("个人与团队", "Personal and team"), "project",
+                [[ratio(personal.length, active.length), "project"], [ratio(active.length - personal.length, active.length), "capture"]],
+                t("个人 " + personal.length + " / 团队 " + (active.length - personal.length), "Personal " + personal.length + " / Team " + (active.length - personal.length)), () => openNotes()],
+            [t("待审提案", "Pending proposals"), proposals.length, "L3 · " + number(levels.L3), levels.L3 ? "deny" : "reference",
+                [["L3", "deny"], ["L2", "reference"], ["L1", "allow"]].map(([key, tone]) =>
+                    [ratio(levels[key], proposals.length), tone]),
+                "L3 " + levels.L3 + " / L2 " + levels.L2 + " / L1 " + levels.L1, () => openQueue("proposals")],
+            [t("待分拣采集", "Captures to triage"), captures.length, t("收件箱", "Inbox"), "capture",
+                [[ratio(captures.length, pending), "capture"]], t("待审项中的采集占比", "Capture share of the inbox"), () => openQueue("captures")],
+            [t("巡检异常", "Inspection flags"), flagged, t("超期 " + overdue, "Overdue " + overdue), flagged ? "reference" : "allow",
+                [[ratio(flagged, personal.length), "reference"]], t("个人记忆异常占比", "Flagged share of personal memory"), () => openNotes("flagged")],
+        ];
+        for (const [label, value, status, tone, segments, meterLabel, open] of cards) {
+            const tile = button(kpis, "", open, "amh-kpi");
+            tile.dataset.tone = tone;
+            tile.createEl("span", { cls: "amh-kpi-label", text: label });
+            tile.createEl("strong", { cls: "amh-kpi-value", text: number(value) });
+            badge(tile, status, tone);
+            meter(tile, segments, meterLabel);
+        }
+
+        const deck = parent.createDiv({ cls: "amh-deck" });
+        const instruments = panelSection(deck, t("治理仪表", "Governance telemetry"), "amh-gauge-panel");
+        const gauges = instruments.createDiv({ cls: "amh-gauges" });
+        for (const [label, value, total, tone, action] of [
+            [t("巡检通过", "Inspection clear"), personal.length - flagged, personal.length, "project", () => openNotes("flagged")],
+            [t("个人记忆未超期", "Personal memories within review interval"), personal.length - overdue, personal.length, "allow", () => openNotes("stale")],
+            [t("有用反馈占比", "Helpful feedback share"), feedback?.helpful, feedback && feedback.helpful + feedback.misleading,
+                "capture", () => this.changeTab("health")],
+            [t("高风险提案占比", "High-risk proposal share"), levels.L3, proposals.length, levels.L3 ? "deny" : "allow",
+                () => openQueue("proposals", true)],
+        ]) {
+            this.renderGauge(gauges, label, value, total, tone, action);
+        }
+        this.renderQueuePreview(deck, proposals, captures, conflicts);
+
+        const grid = parent.createDiv({ cls: "amh-distributions" });
+        const architecture = panelSection(grid, t("记忆分层", "Memory layers"));
+        const rules = personal.filter(item => ["project_rule", "pitfall"].includes(item.type) ||
+            ["hard_rule", "project_rule"].includes(item.authority_level)).length;
+        const buckets = [
+            [t("A 区 · 正式记忆", "Zone A · Canonical"), personal.length - rules, "project"],
+            [t("A 区 · 规则 / 踩坑", "Zone A · Rules / pitfalls"), rules, "allow"],
+            [t("团队记忆", "Team memory"), active.length - personal.length, "capture"],
+            ...(Number.isInteger(telemetry?.source_notes) ? [[t("B 区 · 来源与采集笔记", "Zone B · Source and capture notes"),
+                telemetry.source_notes, "capture"]] : []),
+            [t("待审采集", "Pending captures"), captures.length, "capture", () => openQueue("captures")],
+            [t("待审提案", "Pending proposals"), proposals.length, "reference", () => openQueue("proposals")],
+        ];
+        const total = buckets.reduce((sum, [, count]) => sum + count, 0);
+        meter(architecture, buckets.map(([, count, tone]) => [ratio(count, total), tone]),
+            buckets.map(([label, count]) => label + " " + number(count)).join(" · "));
+        this.renderBars(architecture, buckets, total);
+
+        const topics = panelSection(grid, t("记忆分布", "Memory distribution"));
+        const modes = topics.createDiv({ cls: "amh-pills" });
+        const chart = topics.createDiv();
+        const controls = new Map();
+        const draw = () => {
+            chart.empty();
+            for (const [key, control] of controls) control.setAttribute("aria-pressed", String(key === this.distributionKey));
+            const series = distribution(active, this.distributionKey);
+            const rows = series.map(([name, count]) => [
+                name || t("未标记", "Unassigned"), count, "project",
+                name ? () => {
+                    this.activeFilters = { ...noteFilters(), [this.distributionKey === "project" ? "project" : "topic"]: name };
+                    this.changeTab("active");
+                } : null,
+            ]);
+            this.renderBars(chart, rows, series[0]?.[1]);
+        };
+        for (const [key, label] of [["project", t("项目", "Projects")], ["topic_key", t("主题", "Topics")]]) {
+            controls.set(key, selectButton(modes, label, this.distributionKey === key, () => {
+                this.distributionKey = key;
+                draw();
+            }));
+        }
+        draw();
+
+        const agent = panelSection(grid, t("Agent 召回活动", "Agent recall activity"));
+        agent.createDiv({ cls: "amh-muted", text: t("已记录的上下文包 · 按 Agent", "Recorded context packs by agent") });
+        const traffic = Object.entries(telemetry?.packs_by_agent || {}).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+        this.renderBars(agent, traffic.map(([id, count]) => [
+            id || t("未标记", "Unassigned"), count, "allow",
+            this.data.agents.some(item => item.id === id) ? () => {
+                this.agent = id;
+                this.access = "";
+                this.changeTab("exposure");
+            } : null,
+        ]), traffic[0]?.[1]);
+
+        const verification = panelSection(grid, t("证据与反馈", "Evidence and feedback"));
+        verification.createDiv({ cls: "amh-muted", text: t("反馈事件 · 实测是其中的子集", "Feedback events · verified is a subset") });
+        if (feedback) this.renderBars(verification, [
+            [t("有用", "Helpful"), feedback.helpful, "allow"],
+            [t("误导", "Misleading"), feedback.misleading, "deny"],
+            [t("实测反馈", "Verified feedback"), feedback.verified, "project"],
+        ], feedback.helpful + feedback.misleading);
+        else empty(verification, t("反馈遥测暂不可用", "Feedback telemetry unavailable"));
+        const inferred = active.filter(item => item.authority_level === "inferred").length;
+        const inference = verification.createDiv({ cls: "amh-evidence-foot" });
+        badge(inference, t("推断记忆 " + number(inferred), "Inferred memories " + number(inferred)), "capture");
+    }
+
+    renderGauge(parent, label, value, total, tone, action) {
+        const t = this.t;
+        const percent = ratio(value, total);
+        const gauge = button(parent, "", action, "amh-gauge");
+        gauge.dataset.tone = tone;
+        gauge.createEl("span", { cls: "amh-gauge-label", text: label });
+        const graphic = gauge.createEl("span", { cls: "amh-dial", attr: { "aria-hidden": "true" } });
+        const svg = svgNode(graphic, "svg", { viewBox: "0 0 128 78", focusable: "false" });
+        const arc = "M 12 66 A 52 52 0 0 1 116 66";
+        svgNode(svg, "path", { class: "amh-dial-track", d: arc });
+        svgNode(svg, "path", { class: "amh-dial-ticks", d: "M 21 66 A 43 43 0 0 1 107 66", pathLength: 100, "stroke-dasharray": "1 4" });
+        if (percent > 0) {
+            svgNode(svg, "path", { class: "amh-dial-fill", d: arc, pathLength: 100, "stroke-dasharray": percent + " 100" });
+            const angle = Math.PI * (1 - percent / 100);
+            svgNode(svg, "circle", { class: "amh-dial-pin", r: 3.2, cx: 64 + 52 * Math.cos(angle), cy: 66 - 52 * Math.sin(angle) });
+        }
+        const display = graphic.createEl("strong", { text: percent === null ? "—" : new Intl.NumberFormat(this.locale, {
+            style: "percent", maximumFractionDigits: 1,
+        }).format(percent / 100) });
+        gauge.createEl("span", { cls: "amh-gauge-detail", text: percent === null ? t("无样本", "No sample") : value + " / " + total });
+        if (percent !== null) {
+            gauge.setAttribute("aria-label", label + " · " + display.textContent + " · " + value + " / " + total);
+        }
+    }
+
+    renderBars(parent, rows, total) {
+        const t = this.t;
+        if (!rows.length) {
+            empty(parent, t("暂无记录", "No records"));
+            return;
+        }
+        const draw = (list, entries) => {
+            for (const [label, count, tone, open] of entries) {
+                const row = open ? button(list, "", open, "amh-bar-row") : list.createDiv({ cls: "amh-bar-row" });
+                row.createEl("span", { text: label, cls: "amh-bar-label" });
+                row.createEl("strong", { text: new Intl.NumberFormat(this.locale).format(count), cls: "amh-bar-count" });
+                const bar = meter(row, [[ratio(count, total), tone]], label);
+                bar.setAttribute("aria-hidden", "true");
+            }
+        };
+        draw(parent.createDiv({ cls: "amh-bars" }), rows.slice(0, 6));
+        if (rows.length > 6) {
+            const more = parent.createEl("details", { cls: "amh-bars-more" });
+            more.createEl("summary", { text: t("其余 " + (rows.length - 6) + " 项", (rows.length - 6) + " more") });
+            draw(more.createDiv({ cls: "amh-bars" }), rows.slice(6));
+        }
+    }
+
+    renderQueuePreview(parent, proposals, captures, conflicts) {
+        const t = this.t;
+        const section = panelSection(parent, t("行动队列", "Action queue"), "amh-queue-preview");
+        const inbox = inboxBrief(this.data, this.locale);
+        const proposalsFirst = [...proposals].sort((a, b) => (b.tier || "").localeCompare(a.tier || "") ||
+            String(b.created_at || "").localeCompare(String(a.created_at || "")));
+        const recentCaptures = [...captures].sort((a, b) => String(b.captured_at || "").localeCompare(String(a.captured_at || "")));
+        const list = section.createDiv({ cls: "amh-queue-peek" });
+        const slots = proposalsFirst.length && recentCaptures.length ? 2 : 3;
+        for (const [queue, items] of [["proposals", proposalsFirst.slice(0, slots)], ["captures", recentCaptures.slice(0, 3 - Math.min(slots, proposalsFirst.length))]]) {
+            for (const item of items) {
+                const row = button(list, "", () => this.openReviewItem(queue, item), "amh-queue-card");
+                const tier = REVIEW_TIERS[item.tier];
+                row.dataset.tone = tier?.tone || "capture";
+                badge(row, tier ? item.tier : t("采集", "Capture"), tier?.tone || "capture");
+                row.createEl("strong", { text: item.title });
+                row.createEl("span", { cls: "amh-muted", text: [item.type, item.project].filter(Boolean).join(" · ") });
+                const glyph = row.createEl("span", { cls: "amh-queue-arrow", attr: { "aria-hidden": "true" } });
+                setIcon(glyph, "arrow-up-right");
+            }
+        }
+        if (!proposals.length && !captures.length) empty(list, inbox.headline);
+        const links = section.createDiv({ cls: "amh-actions" });
+        button(links, inbox.highRisk ? inbox.headline : t("待审批分拣", "Review triage"), () => this.openReviewInbox(inbox),
+            inbox.highRisk ? "amh-button amh-risk-action" : "amh-button");
+        button(links, t("冲突待裁决", "Conflict resolution") + " · " + conflicts.length, () => this.changeTab("conflicts"));
     }
 
     pills(parent, choices, value, change) {
@@ -853,7 +1717,7 @@ class GovernanceView extends ItemView {
         }
     }
 
-    filterNotes(parent, notes, filters, renderList, withHygiene) {
+    filterNotes(parent, notes, filters, renderList, { withHygiene = false, review } = {}) {
         const controls = parent.createDiv({ cls: "amh-controls" });
         const fields = controls.createDiv({ cls: "amh-fields" });
         const search = fields.createEl("input", {
@@ -866,6 +1730,15 @@ class GovernanceView extends ItemView {
         for (const name of projects) project.createEl("option", { value: name, text: name });
         if (!projects.includes(filters.project)) filters.project = "";
         project.value = filters.project;
+        let topic;
+        if (withHygiene) {
+            const topics = [...new Set(notes.map(note => note.topic_key).filter(Boolean))].sort();
+            topic = fields.createEl("select", { attr: { "aria-label": this.t("按主题筛选", "Filter by topic") } });
+            topic.createEl("option", { value: "", text: this.t("全部主题", "All topics") });
+            for (const name of topics) topic.createEl("option", { value: name, text: name });
+            if (!topics.includes(filters.topic)) filters.topic = "";
+            topic.value = filters.topic;
+        }
         const levels = new Set([...SENSITIVITIES, ...notes.map(note => note.sensitivity).filter(Boolean)]);
         const choices = [["", "全部"], ...[...levels].map(level => [level, level])];
         const drawPills = () => {
@@ -873,11 +1746,24 @@ class GovernanceView extends ItemView {
             this.pills(filterRow, choices, filters.sensitivity, value => {
                 filters.sensitivity = value;
                 drawPills();
-                update();
+                update(true);
             });
         };
         const filterRow = controls.createDiv();
         if (withHygiene) {
+            for (const [key, label, choices] of [
+                ["verification", this.t("核验状态", "Verification"), verificationChoices(this.t)],
+                ["age", this.t("记忆年龄", "Memory age"), ageChoices(this.t)],
+            ]) {
+                const dropdown = fields.createEl("select", { attr: { "aria-label": label } });
+                dropdown.createEl("option", { value: "", text: this.t("全部", "All") + " · " + label });
+                for (const [value, name] of choices) dropdown.createEl("option", { value, text: name });
+                dropdown.value = filters[key];
+                dropdown.addEventListener("change", () => {
+                    filters[key] = dropdown.value;
+                    update(true);
+                });
+            }
             const choices = [["flagged", "⚠️ 仅看异常"], ["stale", "仅看超期预警"]];
             for (const [key, label] of choices) {
                 selectButton(fields, label, key === filters.hygiene, () => {
@@ -886,12 +1772,17 @@ class GovernanceView extends ItemView {
                 });
             }
         }
+        const count = review && parent.createDiv({ cls: "amh-queue-count", attr: { role: "status" } });
         const list = parent.createDiv({ cls: "amh-list" });
-        const update = () => {
+        const update = (changed = false) => {
             const query = filters.search.trim().toLocaleLowerCase();
             const visible = notes.filter(note =>
                 (!filters.project || note.project === filters.project)
+                && (!filters.topic || note.topic_key === filters.topic)
+                && (!filters.verification || (note.layer !== "team" && (note.verification || "unverified") === filters.verification))
+                && (!filters.age || (note.layer !== "team" && memoryAge(note.age_days) === filters.age))
                 && (!filters.sensitivity || note.sensitivity === filters.sensitivity)
+                && (!filters.tier || note.tier === filters.tier)
                 && (filters.hygiene !== "flagged" || note.flagged)
                 && (filters.hygiene !== "stale" || note.stale_warning)
                 && (!query || [note.title, note.summary, note.id].some(
@@ -899,19 +1790,33 @@ class GovernanceView extends ItemView {
                 )),
             );
             list.empty();
-            if (!visible.length) empty(list, "没有符合条件的条目。");
-            renderList(list, visible);
+            if (count) count.setText(this.t(`显示 ${visible.length} / ${notes.length} 条`, `Showing ${visible.length} of ${notes.length}`));
+            if (!visible.length) {
+                if (!review) empty(list, "没有符合条件的条目。");
+                else if (!notes.length) empty(list, review.empty);
+                else {
+                    const zero = list.createDiv({ cls: "amh-queue-empty" });
+                    empty(zero, this.t("当前筛选没有匹配项。", "No results match the current filters."));
+                    button(zero, this.t("清除筛选", "Clear filters"), () => review.clear());
+                }
+            }
+            renderList(list, visible, changed);
         };
         search.addEventListener("input", () => {
             filters.search = search.value;
-            update();
+            update(true);
         });
         project.addEventListener("change", () => {
             filters.project = project.value;
-            update();
+            update(true);
+        });
+        topic?.addEventListener("change", () => {
+            filters.topic = topic.value;
+            update(true);
         });
         drawPills();
         update();
+        return search;
     }
 
     noteBadges(parent, item) {
@@ -932,6 +1837,10 @@ class GovernanceView extends ItemView {
             this.mountStudio(detail, studio);
             return;
         }
+        const t = this.t;
+        const proposals = this.queue === "proposals";
+        const state = this.reviewQueues[this.queue];
+        const { tier } = state.filters;
         const split = parent.createDiv({ cls: "amh-split-layout" });
         const master = split.createDiv({ cls: "amh-master-pane" });
         const detail = split.createDiv({ cls: "amh-detail-slot" });
@@ -941,72 +1850,149 @@ class GovernanceView extends ItemView {
             ["captures", `外部采集 Captures (${this.data.captures.length})`],
         ],
             this.queue, queue => this.changeTab("review", queue));
-        const proposals = this.queue === "proposals";
         if (proposals) {
-            const ids = this.data.proposals.filter(item => item.tier === "L1").map(item => item.id);
-            button(toolbar, "⚡ 批量批准 L1", () => {
-                new BatchApprovalModal(this.app, ids, () => this.reload(false,
+            const counts = this.data.action_summary.pending_by_tier;
+            const segments = [["L3", "deny"], ["L2", "reference"], ["L1", "allow"]];
+            meter(master, segments.map(([level, tone]) => [ratio(counts[level], this.data.proposals.length), tone]),
+                segments.map(([level]) => level + " " + counts[level]).join(" · "));
+            const levels = [["", t("全部级别", "All tiers")], ...Object.entries(REVIEW_TIERS)
+                .map(([key, level]) => [key, `${t(...level.label)} (${counts[key]})`])];
+            this.pills(master, levels, tier, value => {
+                state.filters.tier = value;
+                state.listScroll = 0;
+                this.reviewDetailOpen = false;
+                this.render();
+                this.reviewSearch.focus({ preventScroll: true });
+            });
+        }
+        if (proposals && (!tier || tier === "L1")) {
+            const items = this.data.proposals.filter(item => item.tier === "L1");
+            button(toolbar, `⚡ 批量批准 L1 · 全队列 ${items.length} 条`, () => {
+                new BatchApprovalModal(this.app, items, () => this.reload(false,
                     ["proposals", "approve-batch", "--tier", "L1", "--confirmed", "--by", "obsidian_ui", "--json"],
                     "L1 批量审批已完成")).open();
-            }).disabled = this.busy || ids.length === 0;
+            }).disabled = this.busy || items.length === 0;
         }
-        this.filterNotes(master, this.data[this.queue], this.reviewFilters, (list, items) => {
-            let selected = items.find(item => item.id === this.reviewSelection[this.queue]) || items[0];
-            const rows = [];
-            const showDetail = () => {
-                this.visibleStudio?.unmount();
-                this.visibleStudio = null;
-                detail.empty();
-                if (selected) this.renderReviewDetail(detail, selected, proposals);
-            };
-            const markSelection = () => {
-                for (const [item, card] of rows) {
-                    card.classList.toggle("is-selected", item === selected);
-                    card.setAttribute("aria-pressed", String(item === selected));
-                }
-            };
-            const queue = list.createDiv({ cls: "amh-master-list" });
-            for (const item of items) {
-                const card = queue.createEl("article", {
-                    cls: "amh-master-card", attr: { role: "button", tabindex: "0" },
-                });
-                const select = () => {
-                    this.reviewSelection[this.queue] = item.id;
-                    selected = item;
-                    markSelection();
-                    showDetail();
-                };
-                card.addEventListener("click", select);
-                card.addEventListener("keydown", event => {
-                    if (event.key !== "Enter" && event.key !== " ") return;
-                    event.preventDefault();
-                    select();
-                });
-                rows.push([item, card]);
-                card.createEl("h3", { text: item.title });
-                const labels = this.noteBadges(card, item);
-                badge(labels, item.scope || (item.project ? "project" : "global"));
-                if (item.tier) badge(labels, item.tier, { L1: "allow", L2: "reference", L3: "deny" }[item.tier]);
-                if (item.summary) card.createEl("p", { cls: "amh-summary", text: item.summary });
-            }
-            markSelection();
-            showDetail();
+        this.reviewSearch = this.filterNotes(master, this.data[this.queue], state.filters, (list, items, changed) => {
+            if (changed) state.listScroll = 0;
+            this.renderReviewList(split, list, detail, items, state, proposals);
+        }, {
+            review: {
+                empty: proposals ? t("暂无待审批提案。", "No pending proposals.") : t("暂无待审采集。", "No pending captures."),
+                clear: () => {
+                    state.filters = noteFilters();
+                    state.listScroll = 0;
+                    this.reviewDetailOpen = false;
+                    this.render();
+                    this.reviewSearch.focus({ preventScroll: true });
+                },
+            },
         });
     }
 
+    renderReviewList(split, list, detail, items, state, proposals) {
+        let selected = items.find(item => item.id === state.selectedId);
+        if (!selected) this.reviewDetailOpen = false;
+        selected ||= items[0];
+        split.dataset.view = this.reviewDetailOpen ? "detail" : "list";
+        const rows = new Map();
+        const queue = list.createDiv({ cls: "amh-master-list" });
+        const showDetail = (focusTitle = false) => {
+            this.visibleStudio?.unmount();
+            this.visibleStudio = null;
+            detail.empty();
+            if (!selected) return;
+            const back = button(detail, this.t("← 返回列表", "← Back to list"), () => {
+                this.reviewDetailOpen = false;
+                split.dataset.view = "list";
+                rows.get(selected.id)?.focus({ preventScroll: true });
+                this.contentEl.scrollTop = state.pageScroll;
+                queue.scrollTop = state.listScroll;
+            }, "amh-review-back");
+            const title = this.renderReviewDetail(detail, selected, proposals);
+            this.reviewDetailHeading = title;
+            if (focusTitle && back.getClientRects().length) {
+                this.contentEl.scrollTop = 0;
+                title.focus({ preventScroll: true });
+            }
+        };
+        const markSelection = () => {
+            for (const [id, card] of rows) {
+                const current = id === selected?.id;
+                card.classList.toggle("is-selected", current);
+                card.setAttribute("aria-pressed", String(current));
+            }
+        };
+        for (const item of items) {
+            const card = queue.createEl("article", {
+                cls: "amh-master-card", attr: { role: "button", tabindex: "0" },
+            });
+            const select = () => {
+                state.selectedId = item.id;
+                state.listScroll = queue.scrollTop;
+                state.pageScroll = this.contentEl.scrollTop;
+                selected = item;
+                this.reviewDetailOpen = true;
+                split.dataset.view = "detail";
+                markSelection();
+                showDetail(true);
+            };
+            card.addEventListener("click", select);
+            card.addEventListener("keydown", event => {
+                if (event.key !== "Enter" && event.key !== " ") return;
+                event.preventDefault();
+                select();
+            });
+            rows.set(item.id, card);
+            card.createEl("h3", { text: item.title });
+            const labels = this.noteBadges(card, item);
+            badge(labels, item.scope || (item.project ? "project" : "global"));
+            if (item.tier) badge(labels, item.tier, REVIEW_TIERS[item.tier]?.tone);
+        }
+        queue.addEventListener("scroll", () => {
+            if (queue.getClientRects().length) state.listScroll = queue.scrollTop;
+        });
+        queue.scrollTop = state.listScroll;
+        markSelection();
+        showDetail();
+    }
+
     renderReviewDetail(parent, item, proposals) {
+        const t = this.t;
         const detail = parent.createDiv({ cls: "amh-detail-pane" });
-        detail.createEl("h3", { text: item.title });
+        const tier = REVIEW_TIERS[item.tier];
+        if (tier) {
+            detail.dataset.tone = tier.tone;
+            badge(detail, t(...tier.label), tier.tone);
+        }
+        const title = detail.createEl("h3", { text: item.title, attr: { tabindex: "-1" } });
         const labels = this.noteBadges(detail, item);
-        if (item.approval_target) badge(labels, `→ ${item.approval_target}`);
         const provenance = proposals ? [item.proposed_by, item.created_at] : [item.captured_by, item.captured_at];
         if (provenance.some(Boolean)) badge(labels, provenance.filter(Boolean).join(" · "));
+        const context = detail.createDiv({ cls: "amh-review-context" });
+        if (proposals) {
+            const destination = context.createDiv({ cls: "amh-review-destination" });
+            destination.createEl("strong", { text: t("批准后写入", "Write after approval") });
+            if (item.approval_target) destination.createEl("code", { text: item.approval_target });
+            else destination.createEl("span", { cls: "amh-muted", text: t("写入位置尚未确定", "Destination unavailable") });
+        }
+        const evidence = context.createDiv({ cls: "amh-review-evidence" });
+        evidence.createEl("strong", { text: t("来源证据", "Source evidence") });
+        const refs = item.evidence ?? (item.source_path
+            ? [{ title: item.source_title || t("打开原始来源", "Open original source"), path: item.source_path }] : []);
+        if (!refs.length) evidence.createEl("span", { cls: "amh-muted", text: t("此条目未附来源证据", "No source evidence attached") });
+        for (const { title, path } of refs) {
+            if (path) button(evidence, title, () => this.openNote(path), "amh-evidence-link");
+            else evidence.createEl("span", { cls: "amh-muted", text: t(
+                `${title}（未关联本地笔记）`, `${title} (no linked local note)`) });
+        }
         if (item.summary) detail.createEl("p", { cls: "amh-summary", text: item.summary });
         const key = item.path || item.id;
         const session = this.studios.get(key);
         const studio = this.openStudioKey === key ? session : null;
         const actions = detail.createDiv({ cls: "amh-actions" });
-        button(actions, studio ? "收起定稿工作台" : proposals ? "✨ 对话改写 / 编辑定稿" : "✨ 对话改写并入库", () => {
+        button(actions, t("复制条目 ID", "Copy item ID"), () => this.copyText(item.id));
+        button(actions, studio ? "收起定稿工作台" : proposals ? "✨ 对话改写 / 编辑定稿" : "✨ 编辑并生成待审提案", () => {
             if (studio) {
                 this.openStudioKey = null;
                 this.render();
@@ -1015,24 +2001,20 @@ class GovernanceView extends ItemView {
             }
         }).disabled = this.busy;
         if (proposals) {
-            button(actions, "✓ 批准入库", () => this.confirmReview(item, "approve"), "amh-button mod-cta")
-                .disabled = this.busy || !item.approval_target
-                    || Boolean(session?.loading || session?.busy || session?.dirty || session?.conflict || studio?.editable);
-            button(actions, "✕ 驳回", () => this.confirmReview(item, "reject"), "amh-button amh-reject")
-                .disabled = this.busy;
-        } else {
-            button(actions, "🔗 打开原始来源", () => this.openNote(item.source_path)).disabled = !item.source_path;
+            const approve = button(actions, "✓ 批准入库", () => this.confirmReview(item, "approve", approve), "amh-button mod-cta");
+            approve.disabled = this.busy || !item.approval_target
+                || Boolean(session?.loading || session?.busy || session?.dirty || session?.conflict || studio?.editable);
+            const reject = button(actions, "✕ 驳回", () => this.confirmReview(item, "reject", reject), "amh-button amh-reject");
+            reject.disabled = this.busy;
         }
         button(actions, "📄 查看原文件", () => this.openNote(item.path));
         const related = detail.createDiv({ cls: "amh-pills amh-similar" });
-        if (item.source_id && item.source_path) {
-            button(related, item.source_id, () => this.openNote(item.source_path), "amh-pill");
-        }
         if (item.similar?.length) {
-            related.createEl("span", { cls: "amh-muted", text: "相似记忆" });
-            for (const match of item.similar) button(related, match.id, () => this.openNote(match.path), "amh-pill");
+            related.createEl("span", { cls: "amh-muted", text: t("相似记忆", "Related memories") });
+            for (const match of item.similar) button(related, match.title || match.id, () => this.openNote(match.path), "amh-pill");
         }
         if (studio) this.mountStudio(detail, studio);
+        return title;
     }
 
     mountStudio(parent, studio) {
@@ -1046,6 +2028,10 @@ class GovernanceView extends ItemView {
         if (!this.studios.has(key)) this.studios.set(key, new CoauthorStudio(this, item, key));
         const studio = this.studios.get(key);
         this.tab = "review";
+        if (!focused) {
+            this.reviewQueues[this.queue].selectedId = item.id;
+            this.reviewDetailOpen = true;
+        }
         this.openStudioKey = focused ? null : key;
         this.focusedStudioKey = focused ? key : null;
         if (!studio.review && !studio.loading) void studio.load();
@@ -1061,20 +2047,39 @@ class GovernanceView extends ItemView {
     selectNewProposal(id) {
         this.tab = "review";
         this.queue = "proposals";
-        this.reviewFilters = noteFilters();
-        this.reviewSelection.proposals = id;
+        this.reviewQueues.proposals = { ...reviewQueueState(), selectedId: id };
+        this.reviewDetailOpen = true;
         this.openStudioKey = null;
         this.focusedStudioKey = null;
     }
 
-    confirmReview(item, action) {
-        if (this.busy) return;
+    confirmReview(item, action, origin) {
+        if (this.busy || !proposalKeyAllowed(item)) return;
         new ReviewModal(this.app, item, action, reason => {
             if (action === "approve") {
-                return this.reload(false, ["proposals", "approve", item.proposal_key, "--by", "obsidian_ui", "--exact"], "已批准入库");
+                return this.reload(this.tab === "health",
+                    ["proposals", "approve", item.proposal_key, "--by", "obsidian_ui", "--exact"], this.t("已批准入库", "Proposal approved"));
             }
-            return this.reload(true, ["proposals", "reject", item.proposal_key, `--reason=${reason}`, "--exact"], "已驳回提案");
-        }).open();
+            return this.reload(true, ["proposals", "reject", item.proposal_key, `--reason=${reason}`, "--exact"], this.t("已驳回提案", "Proposal rejected"));
+        }, this.locale, origin).open();
+    }
+
+    confirmRecall(item) {
+        if (this.busy || !item.stale_warning || !canonicalPath(item.path)
+                || !item.path.startsWith("wiki/") || !validId(item.id)) return;
+        new ReviewModal(this.app, item, "recall", reason => this.reload(true,
+            ["memory", "recall", item.id, `--reason=${reason}`, "--json"], this.t("已撤回记忆", "Memory recalled")), this.locale).open();
+    }
+
+    feedbackButtons(parent, item, override = false) {
+        if (!feedbackAllowed(item)) return;
+        for (const [signal, label, notice] of FEEDBACK) {
+            const helpful = signal === "helpful";
+            const title = override ? (helpful ? this.t("人工确认有效", "Mark helpful") : this.t("人工标记误导", "Mark misleading")) : label;
+            const message = override ? this.t(notice, helpful ? "Helpful verdict recorded" : "Misleading verdict recorded") : notice;
+            button(parent, title, () => this.reload(false,
+                ["hygiene", "feedback", item.id, "--signal", signal, "--json"], message)).disabled = this.busy;
+        }
     }
 
     renderDebugger(parent) {
@@ -1151,16 +2156,15 @@ class GovernanceView extends ItemView {
 
     renderPack(parent, pack, title = "Context Pack") {
         const { budget_tokens: limit, estimated_tokens: used } = pack;
-        const usage = `预算用量 ${used} / ${limit}`;
-        parent.createEl("h2", { text: title });
-        parent.createDiv({ cls: "amh-muted", text: usage });
-        parent.createEl("progress", { cls: "amh-budget", attr: {
-            "aria-label": usage, max: String(limit), value: String(used),
-        } });
+        parent = panelSection(parent, title);
+        const budgetLabel = this.t(`预算单位（估算） ${used} / ${limit}`, `Estimated budget units ${used} / ${limit}`);
+        badge(parent, budgetLabel, used >= limit ? "reference" : "project");
+        meter(parent, [[ratio(used, limit), used >= limit ? "reference" : "project"]], budgetLabel);
+        if (pack.content) button(parent, this.t("复制上下文包", "Copy context pack"), () => this.copyText(pack.content));
         parent.createEl("pre", { cls: "amh-pack", text: pack.content || "预算不足以显示 Context Pack。" });
-        const totals = parent.createDiv({ cls: "amh-pills" });
+        const interventions = parent.createDiv({ cls: "amh-pills" });
         for (const [field, label] of Object.entries(FILTERED_LABELS)) {
-            badge(totals, `${label} ${pack.filtered_summary[field] || 0}`);
+            if (pack.filtered_summary[field]) badge(interventions, label + " " + pack.filtered_summary[field], "reference");
         }
         const list = parent.createDiv({ cls: "amh-list" });
         for (const item of pack.explanations) {
@@ -1232,7 +2236,8 @@ class GovernanceView extends ItemView {
         if (result?.proposal_id) {
             new Notice(`已生成待审提案 ${result.proposal_id}`);
             if (!this.closed) {
-                this.reviewFilters = noteFilters();
+                this.reviewQueues.proposals.filters = noteFilters();
+                this.reviewQueues.proposals.listScroll = 0;
                 this.changeTab("review", "proposals");
             }
         }
@@ -1245,6 +2250,9 @@ class GovernanceView extends ItemView {
             return;
         }
         if (!agents.some(agent => agent.id === this.agent)) this.agent = agents[0].id;
+        const accessBuckets = result => Object.keys(ACCESS).map(key => [
+            ACCESS[key].badge, result[key + "_count"], key,
+        ]);
         const grid = parent.createDiv({ cls: "amh-agents" });
         for (const agent of agents) {
             const card = selectButton(grid, "", agent.id === this.agent, () => {
@@ -1256,14 +2264,16 @@ class GovernanceView extends ItemView {
             const labels = card.createEl("span", { cls: "amh-pills" });
             badge(labels, agent.max_sensitivity || "—", LEVEL_COLORS[agent.max_sensitivity]);
             badge(labels, agent.write_mode || "—");
+            const policy = this.data.exposure_by_agent[agent.id];
+            const buckets = accessBuckets(policy);
+            meter(card, buckets.map(([, count, tone]) => [ratio(count, policy.items.length), tone]),
+                buckets.map(([label, count]) => label + " " + count).join(" · "));
         }
 
         const result = this.data.exposure_by_agent[this.agent];
-        const totals = parent.createDiv({ cls: "amh-pills amh-totals" });
-        for (const [key, labels] of Object.entries(ACCESS)) {
-            badge(totals, `${labels.count} ${result[key + "_count"]} 条`, key);
-        }
-        this.pills(parent, [["", "全部"], ...Object.entries(ACCESS).map(([key, labels]) => [key, labels.filter])],
+        const filters = parent.createDiv({ cls: "amh-controls" });
+        this.pills(filters, [["", "全部 · " + result.items.length], ...Object.entries(ACCESS).map(([key, labels]) =>
+            [key, labels.filter + " · " + result[key + "_count"]])],
             this.access, access => {
                 this.access = access;
                 this.render();
@@ -1283,9 +2293,17 @@ class GovernanceView extends ItemView {
         this.filterNotes(parent, this.data.active_memories, this.activeFilters, (list, notes) => {
             for (const item of notes) {
                 const card = list.createEl("article", { cls: "amh-card amh-active-card" });
-                const row = button(card, "", () => this.openNote(item.path), "amh-row");
+                const team = item.layer === "team";
+                const row = team ? card.createDiv({ cls: "amh-row amh-team-row" })
+                    : button(card, "", () => this.openNote(item.path), "amh-row");
                 row.createEl("span", { cls: "amh-row-title", text: item.title });
                 const labels = this.noteBadges(row, item);
+                badge(labels, team ? "team · 只读" : "personal", team ? "project" : "");
+                if (team) {
+                    badge(labels, item.path);
+                    if (item.topic_key) badge(labels, item.topic_key);
+                    continue;
+                }
                 if (item.pack_id) badge(labels, `pack:${item.pack_id}`);
                 badge(labels, `召回 ${item.recall_count ?? 0} 次`);
                 if (item.topic_key) badge(labels, item.topic_key);
@@ -1294,7 +2312,9 @@ class GovernanceView extends ItemView {
                 }
                 if (item.anchor_missing?.length) badge(labels, "锚点缺失", "deny");
                 if (item.invalid_anchors?.length) badge(labels, "锚点无效", "deny");
-                if (item.feedback?.misleading >= 2) badge(labels, "多次误导已降权", "deny");
+                if (item.feedback_warning || (item.feedback?.effective_score == null && item.feedback?.misleading >= 2)) {
+                    badge(labels, "多次误导已降权", "deny");
+                }
                 const anchorIssues = [
                     ["缺失锚点", item.anchor_missing || []], ["无效锚点", item.invalid_anchors || []],
                 ];
@@ -1305,18 +2325,19 @@ class GovernanceView extends ItemView {
                 }
                 const { helpful = 0, misleading = 0 } = item.feedback || {};
                 const actions = card.createDiv({ cls: "amh-actions" });
+                if (this.data.lineage.nodes?.[item.path]) {
+                    button(actions, this.t("查看血缘", "View lineage"), () => {
+                        this.lineageFocus = item.path;
+                        this.changeTab("lineage");
+                    });
+                }
                 if (item.path.startsWith("wiki/")) {
                     button(actions, "✨ 对话改写提案", () => this.openStudio(item, true)).disabled = this.busy;
                 }
                 actions.createEl("span", { cls: "amh-muted", text: `有用 ${helpful} · 误导 ${misleading}` });
-                for (const [signal, label, notice] of [
-                    ["helpful", "👍 有用", "已记录有用反馈"], ["misleading", "👎 误导", "已记录误导反馈"],
-                ]) {
-                    button(actions, label, () => this.reload(false,
-                        ["hygiene", "feedback", item.id, "--signal", signal, "--json"], notice)).disabled = this.busy;
-                }
+                this.feedbackButtons(actions, item);
             }
-        }, true);
+        }, { withHygiene: true });
     }
 
     renderTimeline(parent) {
@@ -1336,9 +2357,14 @@ class GovernanceView extends ItemView {
         });
         const visible = events.filter(event => !this.timelineProject || event.project === this.timelineProject);
         if (!visible.length) empty(parent, "暂无时间线事件。");
+        const types = parent.createDiv({ cls: "amh-pills" });
+        for (const [kind, count] of distribution(visible, "kind")) {
+            badge(types, (TIMELINE_LABELS[kind] || kind) + " · " + count, "project");
+        }
         const feed = parent.createDiv({ cls: "amh-list" });
         for (const event of visible) {
             const row = feed.createEl("article", { cls: "amh-card amh-timeline-event" });
+            row.dataset.tone = ({ recalled: "deny", rejected: "deny", approved: "allow", feedback: "capture" })[event.kind] || "project";
             const meta = row.createDiv({ cls: "amh-pills" });
             badge(meta, TIMELINE_LABELS[event.kind] || event.kind);
             meta.createEl("time", { cls: "amh-muted", text: event.timestamp, attr: { datetime: event.timestamp } });
@@ -1349,23 +2375,143 @@ class GovernanceView extends ItemView {
     }
 
     renderLineage(parent) {
-        this.graphButton(parent, "🕸️ 拉开全景力导向图谱");
-        const { supersessions, evidence } = this.data.lineage;
-        const groups = [
-            ["新规替代链 (Supersessions)", supersessions, "new", "old"],
-            ["采集证据链 (Captured Evidence)", evidence, "node", "source"],
-        ];
-        for (const [label, edges, from, to] of groups) {
-            parent.createEl("h2", { text: label });
-            if (!edges.length) empty(parent, "暂无记录。");
-            const list = parent.createDiv({ cls: "amh-list" });
-            for (const edge of edges) {
-                const row = list.createDiv({ cls: "amh-edge" });
-                button(row, edge[from + "_title"], () => this.openNote(edge[from + "_path"]), "amh-edge-node");
-                row.createEl("span", { cls: "amh-arrow", text: "→", attr: { "aria-hidden": "true" } });
-                button(row, edge[to + "_title"], () => this.openNote(edge[to + "_path"]), "amh-edge-node");
-                if (edge.status) badge(row, edge.status);
+        const t = this.t;
+        const { nodes = {}, edges = [] } = this.data.lineage;
+        const graph = lineageAdjacency(edges);
+        const keys = Object.keys(nodes).sort((a, b) => nodes[a].title.localeCompare(nodes[b].title, this.locale) || a.localeCompare(b));
+        const controls = parent.createDiv({ cls: "amh-lineage-controls amh-instrument" });
+        const actions = controls.createDiv({ cls: "amh-actions" });
+        button(actions, t("打开血缘画布", "Open lineage canvas"), () => this.openNote(LINEAGE_CANVAS));
+        this.graphButton(actions, t("打开全景图谱", "Open vault graph"));
+        if (!keys.length) {
+            empty(parent, t("暂无可浏览的血缘节点。", "No lineage nodes are available."));
+            return;
+        }
+        if (!nodes[this.lineageFocus]) {
+            const preferred = ["archive", "refine", "supersede"].map(kind => edges.find(edge => edge.kind === kind)?.to);
+            const candidates = [...new Set([...preferred, ...edges.map(edge => edge.to), keys[0]])].filter(key => nodes[key]);
+            this.lineageFocus = nodes[this.plugin.activeNotePath] ? this.plugin.activeNotePath
+                : candidates.find(key => [...lineageDistances(graph.both, key, 2).values()].includes(2)) || candidates[0];
+        }
+        const fields = controls.createDiv({ cls: "amh-fields" });
+        const search = fields.createEl("input", { attr: {
+            type: "search", placeholder: t("搜索血缘节点", "Search lineage nodes"), "aria-label": t("搜索血缘节点", "Search lineage nodes"),
+        } });
+        const focus = fields.createEl("select", { attr: { "aria-label": t("血缘焦点", "Lineage focus") } });
+        const depths = controls.createDiv({ cls: "amh-pills" });
+        const depthButtons = new Map();
+        const chart = parent.createDiv({ attr: { "aria-label": t("血缘多跳图", "Multi-hop lineage") } });
+        const fillChoices = () => {
+            const query = search.value.trim().toLocaleLowerCase();
+            focus.empty();
+            for (const key of keys) {
+                const node = nodes[key];
+                if (key !== this.lineageFocus && ![node.title, key].some(value => value.toLocaleLowerCase().includes(query))) continue;
+                const [layer] = lineageLayer(node, t);
+                focus.createEl("option", { value: key, text: layer + " · " + node.title });
             }
+            focus.value = this.lineageFocus;
+        };
+        const jump = (key, moveFocus = false) => {
+            this.lineageFocus = key;
+            if (moveFocus) search.value = "";
+            fillChoices();
+            draw();
+            if (moveFocus) focus.focus({ preventScroll: true });
+        };
+        const draw = () => {
+            chart.empty();
+            for (const [depth, control] of depthButtons) {
+                control.setAttribute("aria-pressed", String(depth === this.lineageDepth));
+            }
+            const anchor = this.lineageFocus;
+            const upstream = lineageDistances(graph.up, anchor, this.lineageDepth);
+            const downstream = lineageDistances(graph.down, anchor, this.lineageDepth);
+            const connected = lineageDistances(graph.both, anchor, Infinity);
+            const neighbors = new Set([...connected].filter(([, distance]) => distance <= this.lineageDepth).map(([key]) => key));
+            const visible = edges.filter(edge => neighbors.has(edge.from) && neighbors.has(edge.to));
+            const furthest = [...connected.values()].reduce((maximum, distance) => Math.max(maximum, distance), 0);
+            chart.createDiv({ cls: "amh-lineage-count amh-muted", attr: { role: "status" },
+                text: t(`${neighbors.size} 个节点 · ${visible.length} 条关系 · 本链最远 ${furthest} 跳`,
+                    `${neighbors.size} nodes · ${visible.length} relations · max ${furthest} hops`) });
+            const links = new Map([...neighbors].map(key => [key, []]));
+            for (const edge of visible) {
+                // Show each arrow on its downstream card, or on its upstream card when it points toward the focus.
+                const location = edge.to === anchor || (upstream.has(edge.from) && upstream.has(edge.to)) ? edge.from : edge.to;
+                links.get(location).push(edge);
+            }
+            const lanes = chart.createDiv({ cls: "amh-lineage-lanes" });
+            const order = (entries, direction) => entries.sort((a, b) =>
+                direction * (a[1] - b[1]) || nodes[a[0]].title.localeCompare(nodes[b[0]].title, this.locale));
+            const before = order([...upstream].filter(([key]) => key !== anchor &&
+                (!downstream.has(key) || upstream.get(key) <= downstream.get(key))), -1);
+            const after = order([...downstream].filter(([key]) => key !== anchor &&
+                (!upstream.has(key) || downstream.get(key) < upstream.get(key))), 1);
+            const branches = order([...connected].filter(([key]) => neighbors.has(key) &&
+                !upstream.has(key) && !downstream.has(key)), 1);
+            for (const [name, list, direction] of [
+                [t("上游", "Upstream"), before, "-"],
+                [t("当前焦点", "Focus"), [[anchor, 0]], ""],
+                [t("下游", "Downstream"), after, "+"],
+                ...(branches.length ? [[t("关联分支", "Related branches"), branches, ""]] : []),
+            ]) {
+                const lane = panelSection(lanes, name, "amh-lineage-lane");
+                if (!list.length) empty(lane, t("此方向无已记录的关系", "No recorded relations in this direction"));
+                const showCards = (container, entries) => {
+                    for (const [key, distance] of entries) {
+                        this.renderLineageNode(container, nodes, key, links.get(key),
+                            distance ? direction + distance + t(" 跳", " hops") : t("当前焦点", "Focus"), jump, key === anchor);
+                    }
+                };
+                showCards(lane, list.slice(0, 8));
+                if (list.length > 8) {
+                    const more = lane.createEl("details", { cls: "amh-bars-more" });
+                    more.createEl("summary", { text: t(`展开其余 ${list.length - 8} 个节点`, `Show ${list.length - 8} more nodes`) });
+                    showCards(more, list.slice(8));
+                }
+            }
+        };
+        for (const depth of [1, 2, 3, Infinity]) {
+            const label = depth === Infinity ? t("全链路", "Full chain") : t(`${depth} 跳`, `${depth} hops`);
+            depthButtons.set(depth, selectButton(depths, label, this.lineageDepth === depth, () => {
+                this.lineageDepth = depth;
+                draw();
+            }));
+        }
+        search.addEventListener("input", fillChoices);
+        focus.addEventListener("change", () => jump(focus.value));
+        fillChoices();
+        draw();
+    }
+
+    renderLineageNode(parent, nodes, key, relations, hop, jump, isFocus) {
+        const t = this.t;
+        const node = nodes[key];
+        const [layer, tone] = lineageLayer(node, t);
+        const card = parent.createEl("article", { cls: "amh-lineage-card" });
+        card.dataset.tone = tone;
+        const badges = card.createDiv({ cls: "amh-pills" });
+        badge(badges, layer, tone);
+        badge(badges, hop);
+        if (node.type && node.type !== node.layer) badge(badges, node.type);
+        const heading = card.createEl("h3");
+        if (node.path) button(heading, node.title, () => this.openNote(node.path), "amh-evidence-link");
+        else heading.createEl("span", { text: node.title });
+        const excerpt = card.createEl("p", { cls: "amh-lineage-excerpt",
+            text: node.summary || t("原笔记暂无可提取的正文。", "No text excerpt is available."),
+            attr: node.summary ? { title: node.summary } : {} });
+        if (!node.path) excerpt.classList.toggle("is-snapshot", true);
+        for (const edge of relations) {
+            const row = card.createDiv({ cls: "amh-lineage-relation" });
+            const incoming = edge.to === key;
+            const other = incoming ? edge.from : edge.to;
+            badge(row, incoming ? "← " + t(edge.label, edge.label_en) : t(edge.label, edge.label_en) + " →", tone);
+            button(row, nodes[other].title, () => jump(other, true), "amh-evidence-link");
+        }
+        const actions = card.createDiv({ cls: "amh-actions" });
+        if (!isFocus) button(actions, t("设为焦点", "Set focus"), () => jump(key, true));
+        if (!node.path && node.archive_path) {
+            button(actions, t("打开归档记忆", "Open archived memory"), () => this.openNote(node.archive_path));
         }
     }
 }
@@ -1436,6 +2582,20 @@ class InspectorView extends ItemView {
         root.createEl("h3", { text: "召回与反馈" });
         root.createDiv({ text: `召回 ${item.recall_count} 次 · 最近 ${item.last_recalled_at || "—"}` });
         root.createDiv({ text: `有用 ${item.feedback.helpful} · 误导 ${item.feedback.misleading}` });
+        if (item.status === "active" && feedbackAllowed(item)) {
+            const actions = root.createDiv({ cls: "amh-actions" });
+            for (const [signal, label] of FEEDBACK) {
+                const control = button(actions, label, async () => {
+                    if (control.disabled) return;
+                    control.disabled = true;
+                    try {
+                        await this.plugin.runCommand(() => this.plugin.recordFeedback(item, signal, item.path));
+                    } finally {
+                        control.disabled = false;
+                    }
+                });
+            }
+        }
         root.createEl("h3", { text: "锚点" });
         if (!item.anchor_missing.length && !item.anchor_invalid.length) root.createDiv({ text: "无锚点异常" });
         for (const [label, paths] of [["缺失", item.anchor_missing], ["无效", item.anchor_invalid]]) {
@@ -1464,18 +2624,29 @@ class InspectorView extends ItemView {
 }
 
 module.exports = class AgentMemoryHubPlugin extends Plugin {
+    get uiLocale() {
+        return (this.locale ?? this.language) === "en" ? "en" : "zh";
+    }
+
     async onload() {
         this.registerView(VIEW_TYPE, leaf => new GovernanceView(leaf, this));
         this.registerView(VIEW_TYPE_INSPECTOR, leaf => new InspectorView(leaf, this));
         const open = () => this.activateView().catch(error => new Notice("无法打开治理台：" + error.message));
         this.addRibbonIcon("shield", "打开 Agent Memory Hub 可视化治理台", open);
         this.addCommand({ id: "open-governance-console", name: "打开可视化治理台", callback: open });
+        this.addCommand({ id: "open-health-maintenance", name: localizer(this.uiLocale)("健康与维护", "Open Health & Maintenance"),
+            callback: () => this.runCommand(async () => {
+                const leaf = await this.activateView();
+                leaf.view.changeTab("health");
+            }) });
         this.addCommand({ id: "open-inspector-sidebar", name: "打开当前笔记透视侧栏",
             callback: () => this.runCommand(() => this.openInspector()) });
         this.addCommand({ id: "approve-active-proposal", name: "批准当前打开的提案笔记",
             callback: () => this.runCommand(() => this.approveActiveProposal()) });
         this.addCommand({ id: "flag-active-memory-misleading", name: "标记当前打开记忆为误导",
-            callback: () => this.runCommand(() => this.flagActiveMemory()) });
+            callback: () => this.runCommand(() => this.flagActiveMemory("misleading")) });
+        this.addCommand({ id: "flag-active-memory-helpful", name: "标记当前打开记忆为有用",
+            callback: () => this.runCommand(() => this.flagActiveMemory("helpful")) });
         const { workspace } = this.app;
         this.activeNotePath = this.currentMarkdownPath();
         this.registerEvent(workspace.on("active-leaf-change", leaf => this.inspectActiveLeaf(leaf)));
@@ -1483,7 +2654,10 @@ module.exports = class AgentMemoryHubPlugin extends Plugin {
             if (file) return this.inspectFile(file);
         }));
         const statusEl = this.addStatusBarItem();
-        this.statusButton = button(statusEl, "🛡️ AMH: 正在读取…", open, "amh-status");
+        this.statusButton = button(statusEl, "🛡️ AMH: 正在读取…", async () => {
+            const leaf = await open();
+            if (this.reviewInbox?.highRisk) leaf?.view.openReviewInbox(this.reviewInbox);
+        }, "amh-status");
         this.registerObsidianProtocolHandler("agent-memory-hub", async params => {
             const leaf = await open();
             if (leaf && params.graph === "1") await this.openGraph(leaf);
@@ -1498,13 +2672,12 @@ module.exports = class AgentMemoryHubPlugin extends Plugin {
     async loadGovernanceData() {
         try {
             const data = await this.cli("obsidian", "data");
-            const summary = data.action_summary;
-            this.statusButton.setText(
-                `🛡️ AMH: ${summary.emergency_mode} · 待审 ${pendingTotal(summary)} · 冲突 ${summary.conflicts_count}`,
-            );
+            this.reviewInbox = inboxBrief(data, this.uiLocale);
+            this.statusButton.setText(`🛡️ AMH · ${this.reviewInbox.headline}`);
             return data;
         } catch (error) {
-            this.statusButton.setText("🛡️ AMH: 数据不可用");
+            this.reviewInbox = null;
+            this.statusButton.setText(localizer(this.uiLocale)("🛡️ AMH · 数据不可用", "🛡️ AMH · Data unavailable"));
             throw error;
         }
     }
@@ -1540,6 +2713,10 @@ module.exports = class AgentMemoryHubPlugin extends Plugin {
         const notePath = this.markdownPath(file);
         if (!force && this.activeNotePath === notePath) return;
         this.activeNotePath = notePath;
+        const governance = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0]?.view;
+        if (governance instanceof GovernanceView && governance.tab === "health" && !governance.busy && !governance.closed) {
+            governance.render();
+        }
         return Promise.all(this.app.workspace.getLeavesOfType(VIEW_TYPE_INSPECTOR)
             .filter(leaf => leaf.view instanceof InspectorView)
             .map(leaf => leaf.view.show(notePath)));
@@ -1563,7 +2740,7 @@ module.exports = class AgentMemoryHubPlugin extends Plugin {
             return;
         }
         const item = await this.inspectNote(notePath);
-        if (!item.found || item.status !== "proposed" || !item.proposal_key || !item.approval_target) {
+        if (!item.found || item.status !== "proposed" || item.path !== notePath || !proposalKeyAllowed(item) || !item.approval_target) {
             new Notice("当前笔记没有可批准的待审提案。");
             return;
         }
@@ -1571,30 +2748,37 @@ module.exports = class AgentMemoryHubPlugin extends Plugin {
             await this.cli("proposals", "approve", item.proposal_key, "--by", "obsidian_ui", "--exact");
             new Notice("已批准入库");
             await this.refreshGovernance();
-        })).open();
+        }), this.uiLocale).open();
     }
 
-    async flagActiveMemory() {
+    async flagActiveMemory(signal) {
         const notePath = this.currentMarkdownPath();
-        if (!notePath) {
+        if (!canonicalPath(notePath)) {
             new Notice("请先打开正式记忆笔记。");
             return;
         }
         const item = await this.inspectNote(notePath);
-        if (!item.found || item.status !== "active" || !/^(wiki|profile|agents|projects)\//.test(item.path)) {
+        if (!item.found || item.status !== "active" || item.path !== notePath || !feedbackAllowed(item)) {
             new Notice("当前笔记没有正式记忆。");
             return;
         }
-        await this.cli("hygiene", "feedback", item.id, "--signal", "misleading", "--json");
-        new Notice("已记录误导反馈");
+        await this.recordFeedback(item, signal, notePath);
+    }
+
+    async recordFeedback(item, signal, notePath) {
+        const feedback = FEEDBACK.find(([value]) => value === signal);
+        if (!feedback || !feedbackAllowed(item)) return;
+        await this.cli("hygiene", "feedback", item.id, "--signal", signal, "--json");
+        new Notice(feedback[2]);
         if (this.activeNotePath === notePath) await this.inspectFile({ path: notePath }, true);
         await this.refreshGovernance();
     }
 
     async refreshGovernance() {
         const view = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0]?.view;
-        if (view instanceof GovernanceView) await view.reload(false);
-        else await this.loadGovernanceData();
+        if (!(view instanceof GovernanceView)) await this.loadGovernanceData();
+        else if (view.busy) view.refreshPending = true;
+        else await view.reload(false);
     }
 
     openNote(notePath, consoleLeaf) {

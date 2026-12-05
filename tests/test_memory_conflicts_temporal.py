@@ -418,6 +418,22 @@ class MemoryConflictsTemporalTests(unittest.TestCase):
                 "SELECT stems FROM memory_stems_fts WHERE memory_id = 'secret'"
             ).fetchone())
 
+    def test_version_two_index_backfills_session_and_supplied_summary(self):
+        self.memory("episode", session_id="vintage-session", summary="migrationneedle", pack_pin=True)
+        self.m.refresh_index()
+        with closing(self.m.connect_db()) as conn, conn:
+            conn.execute("PRAGMA user_version = 2")
+            conn.execute("UPDATE memories SET summary = '', evidence_meta = '{}' WHERE id = 'episode'")
+            conn.execute("UPDATE memory_fts SET summary = '' WHERE memory_id = 'episode'")
+
+        item, = self.search(query="migrationneedle")["items"]
+        self.assertEqual(("vintage-session", "migrationneedle"), (item["session_id"], item["summary"]))
+        with closing(self.m.connect_db()) as conn:
+            self.assertEqual(max(self.m.EVIDENCE_INDEX_VERSION, self.m.STEM_INDEX_VERSION),
+                             conn.execute("PRAGMA user_version").fetchone()[0])
+            evidence = conn.execute("SELECT evidence_meta FROM memories WHERE id = 'episode'").fetchone()[0]
+            self.assertIs(json.loads(evidence)["pack_pin"], True)
+
     def test_search_indexes_session_ids_and_emits_no_private_ranking_fields(self):
         for ident, session, start, budget in (
             ("old", "one", "2024-01-01", 100), ("new", "two", "2024-01-02", 200),

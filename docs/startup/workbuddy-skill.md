@@ -11,10 +11,9 @@ description: >-
 
 # Personal Agent Memory Workflow (WorkBuddy and WorkBuddy AI)
 
-Use the `agent_memory` MCP tools with `agent = "workbuddy"`. The
-`UserPromptSubmit` hook may already supply a task-scoped context pack.
-Markdown + Git in `~/agent-memory` is the canonical source of truth.
-SQLite FTS5 is a rebuildable derived index.
+Use the `agent_memory` MCP tools with `agent = "workbuddy"`. The `UserPromptSubmit` hook may already supply a task-scoped context pack. Markdown + Git in
+`~/agent-memory` is the canonical source of truth; SQLite FTS5 is a rebuildable
+derived index.
 
 ## 1. Recall at Task Start
 
@@ -67,6 +66,12 @@ SQLite FTS5 is a rebuildable derived index.
 
 ## 4. Non-Negotiable Red Lines
 
-- Store only secret backend references in `~/agent-memory/secrets/refs.yaml`.
+- Never store plaintext credentials or keys; store only macOS Keychain references
+  in `~/agent-memory/secrets/refs.yaml`.
 - Never edit `~/agent-memory/wiki/` directly.
 - Remote Dreaming (`cloud_processing`) is disabled (`false`) for `workbuddy`.
+
+## Verified Recall Feedback
+
+When a command, code run, or test verifies that a recalled memory (`prop_*`, rule, pitfall, or runbook) prevented an error or contains an outdated path, command, or fact,
+call `memory.feedback(id=..., verdict=..., evidence=...)` once with brief execution evidence. Use `helpful` for a prevented error and `misleading` for outdated information. Skip background-only recall.

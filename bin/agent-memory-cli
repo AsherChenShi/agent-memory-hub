@@ -39,12 +39,17 @@ ROTATION_LOG = ROOT / "logs" / "secret-rotation.ndjson"
 sys.path.insert(0, str(ROOT / "scripts"))
 import secret_backend as sb  # noqa: E402
 import memory_changes
+import memory_feedback
 import memory_coauthor
 import memory_conflicts
 import memory_emergency
 import memory_delegation
+import memory_overlay
+import memory_sessions
+import memory_team_pr
 import memory_tiers
 from memory_episodes import vault_lock
+from memory_tombstones import TombstoneBlocked
 
 
 def _now() -> str:
@@ -231,7 +236,6 @@ def _v02_placeholder(name: str) -> int:
 
 PROPOSALS_DIR = ROOT / "inbox" / "proposals"
 MCP_PATH = ROOT / "bin" / "agent-memory-mcp"
-SESSIONS_DIR = ROOT / "reports" / "sessions"
 
 _mcp_mod = None
 
@@ -307,9 +311,11 @@ def _proposal_query_text(meta: Dict[str, Any], body: str) -> str:
 
 
 def proposals_list(args: argparse.Namespace) -> int:
+    from memory_provenance import RootProvenance
     from memory_review import active_pool, describe_scope, rank_candidates
 
     mcp = _mcp()
+    provenance = RootProvenance(ROOT, mcp.split_frontmatter)
     show_similar = not getattr(args, "no_similar", False)
     rows: List[Dict[str, Any]] = []
     pools = {}
@@ -336,6 +342,7 @@ def proposals_list(args: argparse.Namespace) -> int:
                     "created_at": meta.get("created_at"),
                     "age_days": _age_days(meta),
                     "tier": memory_tiers.proposal_tier(conn, mcp, meta, body, governance_pool, conflicts=conflicts),
+                    "distinct_root_evidence_count": len(provenance.resolve(meta)),
                 }
                 if meta.get("topic_key") is not None:
                     row["topic_key"] = meta["topic_key"]
@@ -347,7 +354,8 @@ def proposals_list(args: argparse.Namespace) -> int:
                         pools[project, agent] = list(active_pool(conn, mcp, project, agent))
                     pool = [item for item in pools[project, agent] if item["id"] != row["id"]]
                     candidates = rank_candidates(conn, mcp, pool,
-                                                 [str(meta.get("title") or ""), body], source=meta)
+                                                 [str(meta.get("title") or ""), body], source=meta,
+                                                 provenance=provenance)
                     row["review_scope"] = describe_scope(meta)
                     row["review_candidates"] = candidates
                     row["similar"] = [{key: candidate[key] for key in ("id", "path", "type")}
@@ -362,6 +370,9 @@ def proposals_approve(args: argparse.Namespace) -> int:
         with vault_lock(ROOT):
             memory_changes.recover(ROOT)
             return _proposals_approve(args)
+    except TombstoneBlocked as exc:
+        _print({"error": exc.details["code"], **exc.details})
+        return 1
     except ValueError as exc:
         if getattr(args, "if_revision", None) is None:
             raise
@@ -403,11 +414,12 @@ def _proposals_approve(args: argparse.Namespace) -> int:
     except ValueError as exc:
         _print({"error": "invalid_target", "message": str(exc)})
         return 2
-    target_dir.mkdir(parents=True, exist_ok=True)
-
     if revision is not None:
         memory_coauthor.check_revision(path.read_bytes(), revision)
-    result = memory_changes.approve(ROOT, mcp, path, meta, body, target_dir, getattr(args, "by", None) or "user")
+    result = memory_changes.approve(
+        ROOT, mcp, path, meta, body, target_dir, getattr(args, "by", None) or "user",
+        override_tombstone=getattr(args, "override_tombstone", False),
+    )
     result["similar"] = similar
     _print(result)
     return 0
@@ -609,7 +621,7 @@ def evolve_command(args):
     try:
         if args.action == "renew":
             result = memory_evolve.renew(ROOT, _mcp(), apply=args.apply, min_recalls=args.min_recalls,
-                                         min_helpful=args.min_helpful, repo=args.repo)
+                                         min_helpful=args.min_helpful, repo=args.repo, if_preview=args.if_preview)
             message = [f"{len(result['eligible'])} eligible, {len(result['updated_paths'])} renewed."]
             message.extend(f"  {candidate['id']} ({candidate['path']})" for candidate in result["eligible"])
         elif args.action == "propose":
@@ -700,7 +712,7 @@ def hygiene_stale(args: argparse.Namespace) -> int:
     conn = mcp.connect_db()
     try:
         rows = conn.execute(
-            "SELECT id, path, title, type, status, project, authority_level, "
+            "SELECT id, path, title, type, status, scope, project, authority_level, "
             "updated_at, last_validated_at, evidence_meta FROM memories"
         ).fetchall()
     finally:
@@ -713,14 +725,8 @@ def hygiene_stale(args: argparse.Namespace) -> int:
         if wanted != "all" and str(row["status"] or "") != wanted:
             continue
         scanned += 1
-        keys = row.keys()
-        last_validated = row["last_validated_at"] if "last_validated_at" in keys else None
         try:
-            warning = mcp.compute_stale_warning(
-                row["type"], row["authority_level"], last_validated,
-                json.loads(row["evidence_meta"] or "{}").get("observed_at")
-                or json.loads(row["evidence_meta"] or "{}").get("created_at") or row["updated_at"]
-            )
+            warning = mcp.row_stale_warning(row, json.loads(row["evidence_meta"] or "{}"))
         except Exception:
             warning = None  # staleness is advisory; never crash a hygiene scan
         if not warning:
@@ -732,7 +738,7 @@ def hygiene_stale(args: argparse.Namespace) -> int:
             "type": row["type"],
             "project": row["project"],
             "authority_level": row["authority_level"],
-            "last_validated_at": last_validated or None,
+            "last_validated_at": row["last_validated_at"] or None,
             "days_since": warning["days_since"],
             "threshold_days": warning["threshold_days"],
             "validated": warning.get("validated", False),
@@ -741,6 +747,12 @@ def hygiene_stale(args: argparse.Namespace) -> int:
     stale.sort(key=lambda m: m["days_since"], reverse=True)
     report = {"status_filter": wanted, "scanned": scanned,
               "stale_count": len(stale), "items": stale}
+    if args.with_metrics:
+        import memory_metrics
+        try:
+            report["metrics"] = memory_metrics.analyze(ROOT, mcp, home=args.home)
+        except (OSError, ValueError) as error:
+            return hygiene_error(args, str(error))
 
     if args.json:
         _print(report)
@@ -748,6 +760,8 @@ def hygiene_stale(args: argparse.Namespace) -> int:
 
     if not stale:
         print(f"No stale memories (status={wanted}, scanned {scanned}).")
+        if args.with_metrics:
+            memory_metrics.summary(report["metrics"])
         return 0
 
     print(f"{len(stale)} stale item(s) of {scanned} scanned (status={wanted}):\n")
@@ -759,6 +773,22 @@ def hygiene_stale(args: argparse.Namespace) -> int:
         print(f"        last validated: {validated}  ·  authority: {m['authority_level']}")
     print("\nThresholds are advisory and never auto-change status. For each item,")
     print("re-validate it (bump last_validated_at), supersede it, or deprecate it.")
+    if args.with_metrics:
+        memory_metrics.summary(report["metrics"])
+    return 0
+
+
+def hygiene_metrics(args: argparse.Namespace) -> int:
+    import memory_metrics
+
+    try:
+        report = memory_metrics.analyze(ROOT, _mcp(), home=args.home)
+    except (OSError, ValueError) as error:
+        return hygiene_error(args, str(error))
+    if args.json:
+        _print(report)
+    else:
+        memory_metrics.summary(report)
     return 0
 
 
@@ -795,43 +825,92 @@ def hygiene_error(args: argparse.Namespace, message: str) -> int:
     return 1
 
 
-def hygiene_feedback(args: argparse.Namespace) -> int:
-    from memory_episodes import private_write, vault_lock
-
-    mcp = _mcp()
-    if args.note and any(finding["rule"] != "high_entropy"
-                         for finding in mcp.secret_scan_text(args.note)):
-        return hygiene_error(args, "Feedback note contains a likely secret")
-    with vault_lock(ROOT):
-        mcp.refresh_index()
-        with closing(mcp.connect_db()) as conn, conn:
-            if not conn.execute("SELECT 1 FROM memories WHERE id = ?", (args.id,)).fetchone():
-                return hygiene_error(args, f"Unknown memory ID: {args.id}")
-            event = {"memory_id": args.id, "signal": args.signal, "updated_at": mcp.now_iso()}
-            if args.note is not None:
-                event["note"] = args.note
-            path = mcp.feedback_log_path()
-            history = path.read_text(encoding="utf-8") if path.exists() else ""
-            if history and not history.endswith("\n"):
-                history += "\n"
-            # Replace atomically with the previous events and the new line.
-            private_write(path, history + json.dumps(event, ensure_ascii=False) + "\n")
-            mcp.replay_memory_feedback(conn)
-            helpful, misleading = conn.execute(
-                "SELECT helpful, misleading FROM memory_feedback WHERE memory_id = ?", (args.id,),
-            ).fetchone()
-
+def refresh_feedback_views(mcp):
     if (ROOT / "obsidian").is_dir():
         try:
             from memory_obsidian import sync_views
             sync_views(ROOT, mcp)
-        except Exception as exc:  # Feedback is already durable if a derived view cannot be refreshed.
+        except Exception as exc:  # Feedback is already durable.
             print(f"Feedback recorded; Obsidian refresh failed: {exc}", file=sys.stderr)
-    demoted = misleading >= mcp.MISLEADING_THRESHOLD
+
+
+def hygiene_feedback(args: argparse.Namespace) -> int:
+    from memory_episodes import vault_lock
+
+    mcp = _mcp()
+    try:
+        if args.actor_kind == "agent":
+            if args.note is not None:
+                raise ValueError("Use --evidence for agent feedback")
+            result = mcp.submit_feedback({**vars(args), "verdict": args.signal})
+            counts = result["feedback"]
+            demoted = result["demoted"]
+        else:
+            if args.note and any(finding["rule"] != "high_entropy"
+                                 for finding in mcp.secret_scan_text(args.note)):
+                raise ValueError("Feedback note contains a likely secret")
+            session = memory_feedback.valid_session(args.session_key)
+            evidence = (memory_feedback.validate_text(mcp.secret_scan_text, args.evidence, "Evidence", minimum=10)
+                        if args.evidence is not None else None)
+            with vault_lock(ROOT):
+                mcp.refresh_index()
+                with closing(mcp.connect_db()) as conn, conn:
+                    if not conn.execute("SELECT 1 FROM memories WHERE id = ?", (args.id,)).fetchone():
+                        raise ValueError(f"Unknown memory ID: {args.id}")
+                    entry = memory_feedback.event(
+                        args.id, args.signal, "human", "human", session_key=session, evidence=evidence,
+                        created_at=mcp.now_iso(), **({"note": args.note} if args.note is not None else {}),
+                    )
+                    memory_feedback.record(ROOT, [entry], memory_feedback.LEGACY_LOG)
+                    mcp.replay_memory_feedback(conn)
+                    row = conn.execute("SELECT * FROM memory_feedback_buckets WHERE memory_id = ?",
+                                       (args.id,)).fetchone()
+                    buckets = memory_feedback.buckets(row)
+                    counts = {"helpful": buckets["human_helpful"] + buckets["agent_helpful"],
+                              "misleading": buckets["human_misleading"] + buckets["agent_misleading"]}
+                    demoted = memory_feedback.demoted(buckets)
+    except (ValueError, PermissionError) as exc:
+        return hygiene_error(args, str(exc))
+
+    refresh_feedback_views(mcp)
+    helpful, misleading = counts["helpful"], counts["misleading"]
     if args.json:
         _print({"ok": True, "id": args.id, "helpful": helpful, "misleading": misleading, "demoted": demoted})
     else:
         print(f"Feedback recorded for {args.id} (helpful: {helpful}, misleading: {misleading}).")
+    return 0
+
+
+def hygiene_auto_feedback(args: argparse.Namespace) -> int:
+    from memory_episodes import digest, vault_lock
+
+    mcp = _mcp()
+    try:
+        mcp.require_agent_access(write=args.apply)
+        with vault_lock(ROOT):
+            if args.apply:
+                memory_changes.recover(ROOT)
+            mcp._refresh_index()
+            with closing(mcp.connect_db()) as conn, conn:
+                candidates = memory_feedback.episode_candidates(ROOT, mcp, conn, args.project)
+                revision = digest(json.dumps([
+                    {key: value for key, value in entry.items() if key not in {"created_at", "updated_at"}}
+                    for entry in candidates
+                ], sort_keys=True))
+                if args.if_preview is not None and (not args.apply or args.if_preview != revision):
+                    raise ValueError("Episode feedback candidates changed. Preview again before applying.")
+                if args.apply and memory_feedback.record(ROOT, candidates):
+                    mcp.replay_memory_feedback(conn)
+    except (OSError, PermissionError, ValueError) as exc:
+        return hygiene_error(args, str(exc))
+    if args.apply and candidates:
+        refresh_feedback_views(mcp)
+    if args.json:
+        _print({"applied": args.apply, "project": args.project, "candidates": candidates, "preview_revision": revision})
+    else:
+        print(f"{'Applied' if args.apply else 'Found'} {len(candidates)} episode feedback candidates.")
+        for entry in candidates:
+            print(f"- {entry['memory_id']} {entry['verdict']} · {entry['evidence']}")
     return 0
 
 
@@ -845,70 +924,47 @@ def hygiene_feedback(args: argparse.Namespace) -> int:
 
 
 def session_checkpoint(args: argparse.Namespace) -> int:
-    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-    ts = dt.datetime.now().astimezone()
-    sid = "session_" + ts.strftime("%Y%m%dT%H%M%S")
-    threads = args.thread or []
-    nexts = getattr(args, "next") or []
-
-    lines = [
-        "---",
-        f'id: "{sid}"',
-        f'created_at: "{ts.isoformat(timespec="seconds")}"',
-        'type: "session_checkpoint"',
-        'status: "open"',
-        f"scope: {json.dumps(args.scope or '')}",
-        "---",
-        "",
-        f"# Session checkpoint — {ts.strftime('%Y-%m-%d %H:%M')}",
-        "",
-    ]
-    if args.scope:
-        lines += [f"**Scope:** {args.scope}", ""]
-    lines += ["## Open threads"]
-    lines += [f"- {t}" for t in threads] if threads else ["- (none)"]
-    lines += ["", "## Next steps"]
-    lines += [f"- {n}" for n in nexts] if nexts else ["- (none)"]
-    if args.note:
-        lines += ["", "## Notes", "", args.note]
-    lines += [""]
-
-    path = SESSIONS_DIR / f"{sid}.md"
-    path.write_text("\n".join(lines), encoding="utf-8")
-    _print({"id": sid, "path": str(path.relative_to(ROOT)),
-            "open_threads": len(threads), "next_steps": len(nexts)})
+    try:
+        result = memory_sessions.checkpoint(ROOT, args, _mcp().detect_project)
+    except (OSError, ValueError) as exc:
+        print(f"Checkpoint failed: {exc}", file=sys.stderr)
+        return 1
+    _print(result)
     return 0
 
 
 def session_resume(args: argparse.Namespace) -> int:
-    files = sorted(SESSIONS_DIR.glob("session_*.md")) if SESSIONS_DIR.is_dir() else []
-    if not files:
-        msg = ('No session checkpoints yet. End a session with:\n'
-               '  agent-memory-cli session checkpoint --thread "..." --next "..."')
+    try:
+        result = memory_sessions.resume(ROOT, args, _mcp())
+    except (OSError, ValueError) as exc:
+        print(f"Resume failed: {exc}", file=sys.stderr)
+        return 1
+    if result is None:
         if args.json:
             _print({"id": None, "message": "no checkpoints"})
         else:
-            print(msg)
-        return 0
-
-    latest = files[-1]
-    text = latest.read_text(encoding="utf-8")
-    if args.json:
-        meta, body = _mcp().split_frontmatter(text)
-        _print({"id": meta.get("id"), "created_at": meta.get("created_at"),
-                "scope": meta.get("scope"), "path": str(latest.relative_to(ROOT)),
-                "body": body.strip()})
-        return 0
-
-    print(f"# Resuming from {latest.relative_to(ROOT)}\n")
-    print(text.split("---", 2)[-1].strip())
+            print('No matching session checkpoints. End a session with:\n'
+                  '  agent-memory-cli session checkpoint --thread "..." --next "..."')
+    elif args.json:
+        _print(result)
+    else:
+        print(f"# Resuming from {result['path']}\n")
+        print(result["body"])
     return 0
 
 
 # ---------------------------------------------------------------------------
 
 
-def add_delegation_parser(groups):
+def add_overlay_delegation_parsers(groups):
+    overlay = groups.add_parser("overlay", help="Manage a read-only team vault")
+    actions = overlay.add_subparsers(dest="action", required=True)
+    for name in ("status", "attach", "detach"):
+        action = actions.add_parser(name)
+        action.add_argument("--json", action="store_true")
+        if name == "attach":
+            action.add_argument("team_vault_path")
+
     delegation = groups.add_parser("delegation", help="Manage scoped worker tokens")
     actions = delegation.add_subparsers(dest="action", required=True)
     issue = actions.add_parser("issue")
@@ -927,10 +983,16 @@ def add_delegation_parser(groups):
         action.add_argument("--json", action="store_true")
 
 
-def delegation_command(args):
+def overlay_delegation_command(args):
     mcp = _mcp()
     try:
-        if args.action == "issue":
+        if args.group == "overlay":
+            if args.action == "status":
+                result = memory_overlay.status(ROOT, mcp.yaml_like_load)
+            else:
+                result = memory_overlay.configure(ROOT, mcp.yaml_like_load,
+                                                  getattr(args, "team_vault_path", None))
+        elif args.action == "issue":
             mcp.require_agent_access(write=True)
             parent = mcp.delegation_parent(args.parent)
             token, claims = memory_delegation.issue(
@@ -961,7 +1023,8 @@ def delegation_command(args):
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-memory-cli")
     groups = parser.add_subparsers(dest="group", required=True)
-    add_delegation_parser(groups)
+    add_overlay_delegation_parsers(groups)
+    memory_team_pr.add_parser(groups)
 
     secrets = groups.add_parser("secrets", help="Manage Keychain-backed secrets")
     sub = secrets.add_subparsers(dest="action", required=True)
@@ -988,6 +1051,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_app = psub.add_parser("approve", help="Approve a proposal into the canonical wiki")
     p_app.add_argument("id")
     p_app.add_argument("--if-revision", help="Approve only the exact saved proposal revision")
+    p_app.add_argument("--override-tombstone", action="store_true", help="Explicitly override a rejection or recall")
     p_app.add_argument("--target", help="Target dir relative to repo root (default: by type)")
     p_app.add_argument("--by", default="user",
                        help="Approver identity for audit (default: user). "
@@ -1081,6 +1145,7 @@ def build_parser() -> argparse.ArgumentParser:
     evolve_sub = evolve.add_subparsers(dest="action", required=True)
     renew = evolve_sub.add_parser("renew", help="Preview or apply validation date updates")
     renew.add_argument("--apply", action="store_true")
+    renew.add_argument("--if-preview", help="Apply only to the date and file revisions shown in this preview")
     renew.add_argument("--min-recalls", type=nonnegative_int, default=2)
     renew.add_argument("--min-helpful", type=nonnegative_int, default=1)
     renew.add_argument("--repo")
@@ -1092,30 +1157,57 @@ def build_parser() -> argparse.ArgumentParser:
     for command in (renew, propose, golden):
         command.add_argument("--json", action="store_true")
 
-    hygiene = groups.add_parser("hygiene", help="Review stale memories, verify anchors, and record retrieval feedback")
+    hygiene = groups.add_parser("hygiene", help="Review memory health, verify anchors, and record retrieval feedback")
     hsub = hygiene.add_subparsers(dest="action", required=True)
     p_stale = hsub.add_parser("stale", help="List active memories past their staleness threshold")
     p_stale.add_argument("--status", default="active",
                          help="status filter (default: active; 'all' = every status)")
     p_stale.add_argument("--json", action="store_true", help="emit raw JSON")
+    p_stale.add_argument("--with-metrics", action="store_true", help="Include recall and lifecycle metrics")
+    p_metrics = hsub.add_parser("metrics", help="Measure recall quality, lifecycle churn, and startup size")
+    p_metrics.add_argument("--json", action="store_true", help="emit raw JSON")
+    for command in (p_stale, p_metrics):
+        command.add_argument("--home", type=Path, help="Override the home directory for startup size checks")
     p_anchors = hsub.add_parser("anchors", help="Check active memory anchors against a repository")
     p_anchors.add_argument("--repo", required=True)
     p_anchors.add_argument("--json", action="store_true", help="emit raw JSON")
     p_feedback = hsub.add_parser("feedback", help="Record a human retrieval feedback signal")
     p_feedback.add_argument("id")
-    p_feedback.add_argument("--signal", choices=("helpful", "misleading"), required=True)
+    signals = p_feedback.add_mutually_exclusive_group(required=True)
+    signals.add_argument("--signal", choices=("helpful", "misleading"))
+    signals.add_argument("--helpful", dest="signal", action="store_const", const="helpful")
+    signals.add_argument("--misleading", dest="signal", action="store_const", const="misleading")
     p_feedback.add_argument("--note")
+    p_feedback.add_argument("--actor-kind", choices=("human", "agent"), default="human")
+    p_feedback.add_argument("--evidence")
+    p_feedback.add_argument("--session-key")
+    p_feedback.add_argument("--agent")
+    p_auto = hsub.add_parser("auto-feedback", help="Preview or apply verified episode feedback")
+    p_auto.add_argument("--project")
+    p_auto.add_argument("--apply", action="store_true")
+    p_auto.add_argument("--if-preview")
+    p_auto.add_argument("--json", action="store_true")
     p_feedback.add_argument("--json", action="store_true", help="emit raw JSON")
 
-    session = groups.add_parser("session", help="Persist/recall session scope + open threads")
+    session = groups.add_parser("session", help="Save and recall local session checkpoints")
     esub = session.add_subparsers(dest="action", required=True)
-    p_ck = esub.add_parser("checkpoint", help="Save scope + open threads at session end")
-    p_ck.add_argument("--scope", help="one-line scope of what this session covered")
+    p_ck = esub.add_parser("checkpoint", help="Append an entry to a session checkpoint stream")
     p_ck.add_argument("--thread", action="append", help="an open/unfinished thread (repeatable)")
     p_ck.add_argument("--next", action="append", help="a concrete next step (repeatable)")
     p_ck.add_argument("--note", help="freeform notes")
+    p_ck.add_argument("--decided", help="decision made during the session")
+    p_ck.add_argument("--rejected", help="approach ruled out during the session")
+    p_ck.add_argument("--next-files", help="files to read first next session")
+    p_ck.add_argument("--replace", action="store_true", help="archive and replace the whole stream")
+    p_ck.add_argument("--max-bytes", type=_positive_int, default=memory_sessions.DEFAULT_MAX_BYTES,
+                      help="UTF-8 byte budget for entries (default: %(default)s)")
     p_re = esub.add_parser("resume", help="Show the most recent session checkpoint")
     p_re.add_argument("--json", action="store_true", help="emit raw JSON")
+    for command in (p_ck, p_re):
+        command.add_argument("--scope", help="session scope")
+        command.add_argument("--project", help="project name")
+        command.add_argument("--cwd", help="working directory used to detect the project")
+        command.add_argument("--agent", help="agent name")
 
     import memory_episodes
     memory_episodes.add_parser(groups)
@@ -1138,8 +1230,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.group == "delegation":
-        return delegation_command(args)
+    if args.group in {"overlay", "delegation"}:
+        return overlay_delegation_command(args)
+    if args.group == "team":
+        return memory_team_pr.command(ROOT, _mcp(), args)
     if args.group == "emergency":
         return emergency_command(args)
     if args.group == "memory":
@@ -1193,7 +1287,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     if args.group == "dream":
         import memory_dream
-        _print(memory_dream.dispatch(args, ROOT, _mcp()))
+        try:
+            _print(memory_dream.dispatch(args, ROOT, _mcp()))
+        except TombstoneBlocked as exc:
+            _print({"error": exc.details["code"], **exc.details})
+            return 1
         return 0
     if args.group == "episodes":
         import memory_episodes
@@ -1233,10 +1331,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.group == "hygiene":
         if args.action == "stale":
             return hygiene_stale(args)
+        if args.action == "metrics":
+            return hygiene_metrics(args)
         if args.action == "anchors":
             return hygiene_anchors(args)
         if args.action == "feedback":
             return hygiene_feedback(args)
+        if args.action == "auto-feedback":
+            return hygiene_auto_feedback(args)
     if args.group == "session":
         if args.action == "checkpoint":
             return session_checkpoint(args)

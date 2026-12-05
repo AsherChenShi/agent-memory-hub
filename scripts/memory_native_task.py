@@ -17,13 +17,14 @@ REFINEMENT_INSTRUCTIONS = (
 )
 
 
-def _assert_remote(root,mcp,run_id,*,agent=None):
+def _assert_remote(root,mcp,run_id,*,agent=None,check_live=True):
     directory,status,snapshot=dream.read_run(root,run_id)
     if agent is not None:
         agents=mcp.load_policy().get('agents',{})
         if resolve_agent(agents,snapshot['agent']) != agent:
             raise PermissionError('Dreaming run belongs to a different agent')
-    dream.assert_live(root,mcp,snapshot)
+    if check_live:
+        dream.assert_live(root,mcp,snapshot)
     authorize_remote(mcp,snapshot,load_config(root,mcp))
     return directory,status,snapshot
 
@@ -186,13 +187,16 @@ def refine(root, mcp, run_id, input_hash, queries, *, agent=None):
 
 def submit(root,mcp,run_id,input_hash,response,*,agent=None):
     with vault_lock(root):
+        from memory_changes import recover
+        recover(root)
         mcp.require_agent_access(write=True)
-        directory,status,snapshot=_assert_remote(root,mcp,run_id,agent=agent)
+        directory,status,snapshot=_assert_remote(root,mcp,run_id,agent=agent,check_live=False)
         if input_hash!=status['input_hash']:
             raise ValueError('response does not match the selected input snapshot')
-        plan=dream.validate(snapshot,response)
+        plan=dream.validate(snapshot,response,root=root,mcp=mcp)
         plan_text=json.dumps(plan,ensure_ascii=False,indent=2)
         if status['state']=='analyzed':
+            dream.assert_live(root,mcp,snapshot)
             if status['plan_hash']!=digest(plan_text):
                 raise ValueError('analyzed plan cannot be overwritten; prepare a new run')
             return {'run_id':run_id,'state':'analyzed','changes':len(plan['changes']),'duplicate':True}

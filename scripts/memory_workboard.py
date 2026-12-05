@@ -1,6 +1,8 @@
 """Zone W task handoffs, stored separately from the durable memory index."""
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import datetime as dt
 import json
 import math
@@ -136,7 +138,7 @@ def post(root, mcp, agent, task_id, note, sensitivity=None, ttl_hours=DEFAULT_TT
 def read(root, mcp, agent, task_id, *, now=None, prune=True):
     _agent_policy(mcp, agent)
     path = _task_path(root, task_id)
-    with vault_lock(root):
+    with vault_lock(root) if prune else nullcontext():
         entries, _ = _active_entries(path, now if now is not None else _now(), prune=prune)
     visible = []
     denied_count = 0

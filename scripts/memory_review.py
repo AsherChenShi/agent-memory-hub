@@ -214,7 +214,8 @@ def fts_matches(conn, mcp, queries, eligible_ids):
     return hits
 
 
-def rank_candidates(conn, mcp, pool, queries, source=None, limit=10, *, expand=True, min_score=0):
+def rank_candidates(conn, mcp, pool, queries, source=None, limit=10, *, expand=True, min_score=0,
+                    provenance=None):
     source = describe_scope(source or {})
     # Bound work per call and keep different evidence events separate for ranking.
     queries = [query[:1600] for query in queries if query.strip()]
@@ -279,4 +280,8 @@ def rank_candidates(conn, mcp, pool, queries, source=None, limit=10, *, expand=T
             candidate["topics"] = sorted(shared_topics)
         ranked.append((text_score, candidate))
     ranked.sort(key=lambda entry: (-entry[0], entry[1]["path"]))
-    return [entry for _, entry in ranked[:limit]]
+    matches = [entry for _, entry in ranked[:limit]]
+    if provenance is not None:
+        for candidate in matches:
+            candidate["distinct_root_evidence_count"] = len(provenance.resolve("memory:" + candidate["id"]))
+    return matches

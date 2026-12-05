@@ -7,7 +7,9 @@ import re
 import secrets
 
 import memory_changes
+import memory_feedback
 from memory_episodes import digest, private_write, safe_path, vault_lock
+from memory_provenance import RootProvenance
 from memory_tiers import pending_proposals
 from memory_trace import recall_counts, references
 
@@ -24,11 +26,11 @@ def active_notes(root, mcp, project=None):
     # recovering canonical transactions in preview or proposal mode.
     mcp._refresh_index()
     with closing(mcp.connect_db()) as conn:
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT m.id, m.path, m.title, m.project, m.scope, m.sensitivity,
-                   m.last_validated_at, files.file_hash, f.helpful, f.misleading
+                   m.last_validated_at, files.file_hash, {mcp.feedback_projection()}
             FROM memories m JOIN files ON files.path = m.path
-            LEFT JOIN memory_feedback f ON f.memory_id = m.id
+            LEFT JOIN memory_feedback_buckets b ON b.memory_id = m.id
             WHERE m.status = 'active' AND (m.path GLOB 'wiki/*' OR m.path GLOB 'projects/*')
               AND (? IS NULL OR m.project = ?)
             ORDER BY m.path
@@ -76,35 +78,54 @@ def renewal_text(mcp, text, today):
     return after
 
 
-def renew(root, mcp, *, apply=False, min_recalls=2, min_helpful=1, repo=None):
+def renew(root, mcp, *, apply=False, min_recalls=2, min_helpful=1, repo=None, if_preview=None):
+    if if_preview is not None and (not apply or not re.fullmatch(r"[0-9a-f]{64}", if_preview)):
+        raise ValueError("--if-preview requires --apply and a valid preview revision")
     repo_root = anchor_root(mcp, repo or root)
-    candidates, changes = [], {}
+    candidates, revisions, changes = [], [], {}
     today = date.today().isoformat()
     with vault_lock(root):
         if apply:
             memory_changes.recover(root)
         recalls = recall_counts(root)
+        provenance = RootProvenance(root, mcp.split_frontmatter)
         for row, meta, before in active_notes(root, mcp):
             ident = row["id"]
-            helpful = row["helpful"] or 0
-            if recalls[ident] < min_recalls or helpful < min_helpful or row["misleading"]:
+            counts = memory_feedback.buckets(row)
+            verified = (counts["verified_agent_helpful"] if counts["human_misleading"] == 0
+                        and counts["agent_helpful"] > counts["agent_misleading"] else 0)
+            helpful = counts["human_helpful"] + verified
+            if (recalls[ident] < min_recalls or helpful < min_helpful
+                    or counts["human_misleading"] or memory_feedback.demoted(counts)):
                 continue
-            if mcp.probe_anchors(mcp.anchor_metadata(meta), repo_root):
+            anchors = mcp.anchor_metadata(meta)
+            if mcp.probe_anchors(anchors, repo_root):
+                continue
+            root_count = len(provenance.resolve(meta))
+            if ((recalls[ident] > 0 or counts["followup_gets"] > 0) and not helpful
+                    and not root_count and not anchors.get("anchors")
+                    and (meta.get("authority_level") or "inferred") == "inferred"):
                 continue
             relative = row["path"]
+            revisions.append((ident, relative, row["file_hash"]))
             candidates.append({"id": ident, "path": relative, "recall_count": recalls[ident],
-                               "helpful": helpful, "last_validated_at": row["last_validated_at"] or None})
+                               "helpful": helpful, "last_validated_at": row["last_validated_at"] or None,
+                               "distinct_root_evidence_count": root_count})
             if apply:
                 after = renewal_text(mcp, before, today)
                 if after != before:
                     changes[relative] = {"before": before, "after": after}
+        preview_revision = digest(json.dumps([today, revisions]))
+        if if_preview is not None and if_preview != preview_revision:
+            raise ValueError("Renewal candidates changed. Preview again before applying.")
         if changes:
             for relative, change in changes.items():
                 path = safe_path(root, relative)
                 if path != root / relative or path.read_bytes() != change["before"].encode("utf-8"):
                     raise ValueError(f"Memory changed during renewal: {relative}")
             memory_changes._apply_transaction(root, mcp, f"renew-{mcp.now_stamp()}-{secrets.token_hex(6)}", "renew", changes)
-    return {"applied": apply, "last_validated_at": today, "eligible": candidates, "updated_paths": list(changes)}
+    return {"applied": apply, "last_validated_at": today, "eligible": candidates,
+            "updated_paths": list(changes), "preview_revision": preview_revision}
 
 
 def open_targets(root, mcp):
@@ -140,7 +161,7 @@ def propose(root, mcp, *, project=None, repo=None):
                              and project_dir.resolve() == project_dir and project_dir.is_dir())
             issues = mcp.probe_anchors(mcp.anchor_metadata(meta), override or (project_dir if local_project else root))
             reasons = list(issues)
-            if (row["misleading"] or 0) >= mcp.MISLEADING_THRESHOLD:
+            if memory_feedback.demoted(memory_feedback.buckets(row)):
                 reasons.append("feedback_demoted")
             if not reasons:
                 continue

@@ -42,6 +42,30 @@ WORKBUDDY_TYPES = {
     'file-history-snapshot', 'ai-title', 'reasoning', 'resend-fork-notice',
 }
 WORKBUDDY_TURN_TYPES = {'message', 'function_call', 'function_call_result'}
+RECALL_BLOCK = re.compile(r'<agent-memory-auto-recall\b|(?:^\s*|")# Agent Memory Context Pack\b',
+                          re.IGNORECASE | re.MULTILINE)
+RECALL_TOOL_NAME = r"(?:(?:mcp__)?agent[-_]memory__)?memory[._](?:context_pack|search|get|answer|navigation)"
+RECALL_TOOL = re.compile(RECALL_TOOL_NAME, re.IGNORECASE)
+RECALL_PAYLOAD = re.compile(
+    rf'(?:^\s*|"(?:name|method|tool|tool_name)"\s*:\s*"){RECALL_TOOL_NAME}(?![\w.])',
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def recall_echo(event):
+    content = event.get("content", "")
+    return bool(event.get("is_recall_echo") or RECALL_BLOCK.search(content)
+                or (event.get("kind") in ("tool_call", "tool_result")
+                    and (RECALL_TOOL.fullmatch(event.get("tool_name", "")) or RECALL_PAYLOAD.search(content))))
+
+
+def mark_recall_echoes(events):
+    calls = {(event["session_id"], event["tool_call_id"]) for event in events
+             if event["kind"] == "tool_call" and event.get("tool_call_id") and recall_echo(event)}
+    return [dict(event, is_recall_echo=True)
+            if recall_echo(event) or (event["kind"] == "tool_result"
+                and (event["session_id"], event.get("tool_call_id")) in calls)
+            else event for event in events]
 
 
 def local_path(root, relative):
@@ -88,11 +112,12 @@ def safe_path(root,relative):
 
 def private_write(path,text,*,overwrite=True):
     path=Path(path)
+    content=text.encode('utf-8') if isinstance(text,str) else text
     path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
     fd,tmp=tempfile.mkstemp(prefix='.pending-',dir=path.parent)
     try:
-        with os.fdopen(fd,'w',encoding='utf-8') as handle:
-            handle.write(text)
+        with os.fdopen(fd,'wb') as handle:
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         if overwrite:
@@ -414,7 +439,7 @@ def read_events(root,project):
         if normalized!=rows:
             raise ValueError('episode content or metadata hash mismatch')
         events.extend(rows)
-    return events
+    return mark_recall_echoes(events)
 
 def access(mcp,event,agent):
     agents=mcp.load_policy().get('agents',{})

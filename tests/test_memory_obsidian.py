@@ -1,8 +1,10 @@
 import contextlib
-from datetime import datetime
+from datetime import date, datetime
 import io
 import json
+import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -53,9 +55,15 @@ class ObsidianTests(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, str(self.root / "bin/agent-memory-cli"), *args],
             cwd=self.root, capture_output=True, text=True, check=False,
+            env={**os.environ, "HOME": str(self.root / "test-home")},
         )
         self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
         return json.loads(proc.stdout)
+
+    @staticmethod
+    def canvas_files(canvas):
+        return {node["id"]: re.search(r"\[\[([^|]+)\|打开原笔记\]\]", node["text"])[1] + ".md"
+                for node in canvas["nodes"]}
 
     def test_index_and_get_exclude_obsidian_artifacts_including_legacy_rows(self):
         artifacts = [
@@ -121,6 +129,7 @@ class ObsidianTests(unittest.TestCase):
         status = self.command("obsidian", "sync")
         self.assertEqual({
             "obsidian_dir_present": False,
+            "plugin_version": "3.7.0",
             "views_synced": True,
             "graph_color_groups": 0,
             "bookmarks_configured": False,
@@ -142,22 +151,25 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(5, len(ignored.splitlines()))
         dashboard = (directory / "Dashboard.md").read_text()
         self.assertIn("Repo edits, tests, code review, local automation", dashboard)
-        self.assertIn("| public | 2 |", dashboard)
-        self.assertIn("| confidential | 1 |", dashboard)
+        self.assertNotIn("| Sensitivity | Active memories |", dashboard)
+        headings = [line for line in dashboard.splitlines() if line.startswith("#")]
+        self.assertTrue(all(re.search(r"[\u4e00-\u9fff]", heading) for heading in headings), headings)
+        self.assertIn("## 日常维护", headings)
+        self.assertIn("## 待审收件箱（B 区）", headings)
         ident = proposal["proposal_id"]
         self.assertIn(f"[[inbox/proposals/{ident}|Review process]]", dashboard)
         self.assertIn(f"proposals approve {ident}", dashboard)
         self.assertIn(f'proposals reject {ident} --reason "..."', dashboard)
         self.assertIn("[[inbox/needs-review/node_example|Review process evidence]]", dashboard)
-        matches = [line for line in dashboard.splitlines() if "Similar active memories:" in line]
+        matches = [line for line in dashboard.splitlines() if "相似正式记忆 ·" in line]
         self.assertEqual(2, len(matches))
         self.assertTrue(all("[[wiki/nodes/current|current]]" in line for line in matches))
         self.assertTrue(all("hidden" not in line and "elsewhere" not in line for line in matches))
-        self.assertIn("[[wiki/nodes/current|current]] — ", dashboard.split("## Stale Memory Hygiene Alerts")[1])
+        self.assertIn("[[wiki/nodes/current|current]] — ", dashboard.split("## 超期记忆预警")[1])
         graph = (directory / "Lineage-Graph.md").read_text()
         self.assertIn("[[projects/ours/overview|ours]]", graph)
-        self.assertIn("[[wiki/nodes/current|current]] -> [[wiki/nodes/legacy|legacy]]", graph)
-        self.assertIn("[[inbox/needs-review/node_example|node_example]] -> [[sources/web/src_example|src_example]]", graph)
+        self.assertRegex(graph, r"\[\[wiki/nodes/legacy\|.*?\]\] — 覆盖演化 → \[\[wiki/nodes/current\|Review process\]\]")
+        self.assertIn("[[sources/web/src_example|src_example]] — 拆解切片 → [[inbox/needs-review/node_example|Review process evidence]]", graph)
         for file, state, label, last_column in (
             ("Active-Memories.base", "active", "Active Canonical Memories", "note.updated_at"),
             ("Review-Inbox.base", "proposed", "Pending Review Queue", "note.created_at"),
@@ -177,14 +189,213 @@ class ObsidianTests(unittest.TestCase):
         self.assertIn('type: table\n    name: "Governance Alerts"', alerts)
         self.assertIn("note.topic_key", alerts)
         canvas = json.loads((directory / "Lineage.canvas").read_text())
-        files = {node["id"]: node["file"] for node in canvas["nodes"]}
+        files = self.canvas_files(canvas)
         self.assertEqual({"wiki/nodes/current.md", "wiki/nodes/legacy.md", "inbox/needs-review/node_example.md",
-                          "sources/web/src_example.md"}, set(files.values()))
-        self.assertEqual({
-            ("wiki/nodes/current.md", "wiki/nodes/legacy.md", "5"),
-            ("inbox/needs-review/node_example.md", "sources/web/src_example.md", "3"),
-        }, {(files[edge["fromNode"]], files[edge["toNode"]], edge["color"]) for edge in canvas["edges"]})
+                          "sources/web/src_example.md", "projects/ours/overview.md", proposal["path"]}, set(files.values()))
+        self.assertTrue({
+            ("wiki/nodes/legacy.md", "wiki/nodes/current.md", "5"),
+            ("sources/web/src_example.md", "inbox/needs-review/node_example.md", "3"),
+        }.issubset({(files[edge["fromNode"]], files[edge["toNode"]], edge["color"]) for edge in canvas["edges"]}))
+        self.assertIn("Original evidence", next(node["text"] for node in canvas["nodes"]
+                                                if files[node["id"]] == "sources/web/src_example.md"))
         self.assertEqual(before, {path: path.read_bytes() for path in (old, current)})
+
+    def test_lineage_reconnects_real_approval_history_and_typed_links(self):
+        self.install_cli()
+        def write_note(path, body, **meta):
+            self.write(path, self.m.markdown_with_frontmatter(meta, body))
+            return path
+
+        source = write_note("sources/web/document.md", "# Original\n\nRecover the saved configuration.",
+                            id="src_chain", title="Original source", type="source")
+        capture = write_note("inbox/needs-review/slice.md", "The backup includes the environment configuration.",
+                             id="slice", title="Capture slice", source_id="src_chain", status="proposed")
+        pending = self.m.propose_write({"title": "Recovery decision", "body": "Read the latest backup before recovering."})
+        proposal, ident = pending["path"], pending["proposal_id"]
+        meta, body = self.m.split_frontmatter((self.root / proposal).read_text())
+        revision = write_note("wiki/nodes/revision.md", "Use the reviewed snapshot instead.",
+                              id="revision", supersedes=[ident], derived_from=[ident], status="active")
+        citation = write_note("wiki/nodes/citation.md", "[[revision#How to restore|Reference]]",
+                              id="citation", status="active")
+        followup = write_note("wiki/nodes/followup.md", f"Use [[{ident}]] as a baseline.",
+                              id="followup", evidence_refs=[f"proposal:{ident}"], status="active")
+        write_note(proposal, body, **dict(meta, captured_from="slice", target_page=revision))
+        before = self.command("obsidian", "data")["lineage"]
+        self.assertIn((capture, proposal, "refine"), {(e["from"], e["to"], e["kind"]) for e in before["edges"]})
+        self.assertIn((proposal, revision, "target"), {(e["from"], e["to"], e["kind"]) for e in before["edges"]})
+        approved = self.command("proposals", "approve", ident, "--exact")["to"]
+        self.assertFalse((self.root / proposal).exists())
+
+        snapshot = self.command("obsidian", "data")
+        lineage = snapshot["lineage"]
+        edges = {(e["from"], e["to"], e["kind"]) for e in lineage["edges"]}
+        self.assertTrue({
+            (source, capture, "slice"), (capture, proposal, "refine"), (proposal, approved, "archive"),
+            (approved, revision, "supersede"), (citation, revision, "cite"),
+            (proposal, followup, "evidence"), (followup, approved, "cite"),
+        } <= edges)
+        self.assertNotIn((approved, revision, "derive"), edges)
+        archive = lineage["nodes"][proposal]
+        self.assertEqual(("proposal", "approved", None, approved),
+                         (archive["layer"], archive["status"], archive["path"], archive["archive_path"]))
+        for key, excerpt in ((source, "saved configuration"), (capture, "environment configuration"),
+                             (proposal, "latest backup"), (approved, "latest backup"), (revision, "reviewed snapshot")):
+            self.assertIn(excerpt, lineage["nodes"][key]["summary"])
+        self.assertTrue(all(edge["label"] and edge["label_en"] for edge in lineage["edges"]))
+        self.command("obsidian", "sync")
+        canvas = json.loads((self.root / "obsidian/Lineage.canvas").read_text())
+        self.assertTrue(any("审批归档" == edge["label"] for edge in canvas["edges"]))
+        self.assertTrue(any("打开归档记忆" in node["text"] and "latest backup" in node["text"] for node in canvas["nodes"]))
+
+    def test_lineage_ignores_ambiguous_names_prepared_approval_and_code_examples(self):
+        self.install_cli()
+        proposal = "inbox/proposals/historical.md"
+        path = self.memory("historical")
+        self.write("wiki/other/same.md", "# Other file")
+        self.write("wiki/nodes/same.md", "# Different file")
+        self.write("wiki/links.md", "# Links\n\n[[same]]\n\n```md\n[[historical]]\n```\n\n[[wiki/other/same|Exact link]]")
+        self.write("inbox/transactions/historical.json", json.dumps({
+            "state": "prepared", "operation": "create", "files": {
+                proposal: {"before": self.m.markdown_with_frontmatter({"id": "historical", "status": "proposed"}, "Pending"),
+                           "after": None},
+                path.relative_to(self.root).as_posix(): {"before": None, "after": path.read_text()},
+            },
+        }))
+        lineage = memory_obsidian.lineage_data(self.m, memory_obsidian.vault_notes(self.root, self.m))
+        self.assertNotIn(proposal, lineage["nodes"])
+        self.assertEqual([("wiki/links.md", "wiki/other/same.md", "cite")],
+                         [(edge["from"], edge["to"], edge["kind"]) for edge in lineage["edges"]])
+
+    def test_health_facets_separate_validation_and_age_from_policy_warnings(self):
+        today = date.today().isoformat()
+        self.assertEqual({"age_days": 0, "verification": "verified"}, memory_obsidian.health_facets({
+            "last_validated_at": today, "observed_at": "2000-01-01", "verification_kind": "inferred",
+        }))
+        self.assertEqual({"age_days": None, "verification": "inferred"}, memory_obsidian.health_facets({
+            "created_at": "2999-01-01", "authority_level": "inferred",
+        }))
+        self.assertEqual({"age_days": 0, "verification": "unverified"}, memory_obsidian.health_facets({
+            "last_validated_at": "invalid", "observed_at": today,
+        }))
+
+    def test_health_dashboard_compares_live_metrics_and_splits_stale_memory_by_m4_policy(self):
+        self.install_cli()
+        today = date.today().isoformat()
+        fact = self.memory("fact", type="knowledge_node")
+        self.memory("preference", type="preference")
+        self.memory("protected", type="procedural", authority_level="project_rule")
+        self.memory("project-rule", type="project_rule")
+        self.memory("refreshed", type="knowledge_node", last_validated_at=today)
+        self.memory("retired", type="decision", status="superseded", superseded_at=today)
+        self.m.propose_write({"title": "Pending", "body": "Pending proposal evidence."})
+        self.write("inbox/needs-review/capture.md", self.m.markdown_with_frontmatter(
+            {"id": "capture", "status": "proposed", "type": "knowledge_node"}, "Pending capture",
+        ))
+        self.write("sources/web/proposed.md", self.m.markdown_with_frontmatter(
+            {"id": "external", "status": "proposed", "type": "source"}, "Outside the review inbox",
+        ))
+        self.write("exports/codex/AGENTS.md", "x\n" * 180)
+        self.write("exports/claude/CLAUDE.md", "x\n" * 181)
+        self.write("test-home/.codex/AGENTS.md", "x" * 25001)
+        for idx in range(10):
+            append_pack(self.root, {"pack_id": f"pack-{idx}", "source_ids": ["fact", "fact"], "created_at": today,
+                                    "agent": "codex" if idx < 7 else "gemini_cli"})
+        append_pack(self.root, {"pack_id": "pack-0", "agent": "duplicate", "source_ids": ["fact"]})
+        dashboard = self.root / "obsidian/Dashboard.md"
+        views = self.command("obsidian", "sync", "--configure-vault")
+        self.assertTrue(views["plugin_installed"])
+        self.assertEqual(1, views["pending_proposals_count"])
+        self.assertEqual(1, views["needs_review_count"])
+        content = dashboard.read_text()
+        for label in ("总体运行诊断", "默认上下文召回已有运行记录", "尚无反馈",
+                      "近 30 天有记忆被替代", "提案与采集收件箱有待分拣",
+                      "exports/claude/CLAUDE.md 接近宿主读取上限", "AGENTS.md 超过高水位",
+                      "已自动移出默认上下文注入（保留按需搜索）", "尚无深读或有用反馈",
+                      "bin/agent-memory-cli evolve renew", "bin/agent-memory-cli proposals list",
+                      "hygiene feedback MEMORY_ID --helpful", "memory recall MEMORY_ID --reason"):
+            self.assertIn(label, content)
+        self.assertNotIn("| Signal |", content)
+        self.assertNotIn("| Startup file |", content)
+        protected, decays = content.split("### 排序保护的规则与偏好")[1].split("### 超期的事实与推断记忆")
+        for ident in ("preference", "protected", "project-rule"):
+            self.assertIn(f"[[wiki/nodes/{ident}|{ident}]]", protected)
+        self.assertIn("[[wiki/nodes/fact|fact]]", decays)
+        self.assertNotIn("[[wiki/nodes/refreshed|refreshed]]", decays)
+        alerts = json.loads(subprocess.check_output(
+            ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(File.read(ARGV[0])))",
+             str(self.root / "obsidian/Governance-Alerts.base")],
+            text=True,
+        ))
+        expressions = alerts["filters"]["and"][1]["or"]
+        self.assertIn('file.path == "wiki/nodes/fact.md"', expressions)
+        self.assertNotIn('file.path == "wiki/nodes/refreshed.md"', expressions)
+        views_by_name = {view["name"]: view for view in alerts["views"]}
+        decay_view = views_by_name["Decay-Demoted Factual / Inferred Notes"]
+        self.assertEqual(['file.path == "wiki/nodes/fact.md"'], decay_view["filters"]["or"])
+        snapshot = self.command("obsidian", "data")
+        self.assertEqual("3.7.0", snapshot["vault_status"]["plugin_version"])
+        telemetry = snapshot["telemetry"]
+        self.assertEqual({"codex": 7, "gemini_cli": 3}, telemetry["packs_by_agent"])
+        self.assertEqual(1, telemetry["source_notes"])
+        self.assertEqual(int(dashboard.stat().st_mtime),
+                         int(datetime.fromisoformat(telemetry["dashboard_updated_at"]).timestamp()))
+        diagnosis = snapshot["diagnostics"]
+        self.assertEqual({"helpful": 0, "misleading": 0, "verified": 0}, diagnosis["feedback_counts"])
+        self.assertEqual("pack", diagnosis["recall_state"])
+        self.assertEqual("unobserved", diagnosis["feedback_state"])
+        self.assertTrue(diagnosis["recent_lifecycle_changes"])
+        self.assertEqual("warning", diagnosis["startup_state"])
+        self.assertEqual({"warning", "high"}, {file["level"] for file in diagnosis["startup_warnings"]})
+        self.assertIn("提案与采集收件箱有待分拣", diagnosis["overview"]["review"]["headline"])
+        self.assertIn("提案《Pending》", diagnosis["overview"]["review"]["detail"])
+        suppressed, = diagnosis["auto_suppressed_from_pack"]
+        self.assertEqual("fact", suppressed["id"])
+        self.assertTrue(suppressed["auto_demoted_from_pack"])
+        self.assertIn("尚无深读或有用反馈", suppressed["explanation"])
+        groups = {note["id"]: note["stale_group"] for note in snapshot["active_memories"]
+                  if note["path"].startswith("wiki/")}
+        self.assertEqual({"fact": "decay", "refreshed": "decay", "preference": "protected",
+                          "protected": "protected", "project-rule": "protected"}, groups)
+        metrics = self.command("hygiene", "metrics", "--json")
+        self.assertEqual(10, metrics["total_recalled_entries"])
+        stale = self.command("hygiene", "stale", "--json", "--with-metrics")
+        self.assertEqual(metrics, stale["metrics"])
+        self.assertEqual({"fact", "preference", "protected", "project-rule"}, {item["id"] for item in stale["items"]})
+
+        before = fact.read_bytes()
+        self.command("hygiene", "feedback", "fact", "--helpful", "--json")
+        self.command("hygiene", "feedback", "fact", "--misleading", "--json")
+        self.command("hygiene", "feedback", "fact", "--signal", "misleading", "--json")
+        content = dashboard.read_text()
+        self.assertNotIn("尚无反馈", content)
+        self.assertNotIn("已自动移出默认上下文注入（保留按需搜索）", content)
+        self.assertIn("已收到 2 次误导反馈", content)
+        self.assertEqual(before, fact.read_bytes())
+
+    def test_governance_renewal_confirmation_rejects_changed_preview_then_applies_current_revisions(self):
+        self.install_cli()
+        first = self.memory("first")
+        second = self.memory("second")
+        for index in range(2):
+            append_pack(self.root, {"pack_id": f"pack-{index}", "source_ids": ["first", "second"]})
+        self.command("hygiene", "feedback", "first", "--helpful", "--json")
+        preview = self.command("evolve", "renew", "--json")
+        self.assertEqual(["first"], [item["id"] for item in preview["eligible"]])
+        before = (first.read_bytes(), second.read_bytes())
+        self.command("hygiene", "feedback", "second", "--helpful", "--json")
+        apply = ("evolve", "renew", "--apply", "--if-preview")
+        result = subprocess.run(
+            [sys.executable, str(self.root / "bin/agent-memory-cli"), *apply, preview["preview_revision"], "--json"],
+            cwd=self.root, capture_output=True, text=True,
+        )
+        self.assertEqual(1, result.returncode)
+        self.assertIn("Preview again", json.loads(result.stdout)["error"])
+        self.assertEqual(before, (first.read_bytes(), second.read_bytes()))
+        reviewed = self.command("evolve", "renew", "--json")
+        applied = self.command(*apply, reviewed["preview_revision"], "--json")
+        self.assertEqual(["wiki/nodes/first.md", "wiki/nodes/second.md"], applied["updated_paths"])
+        self.command("obsidian", "sync")
+        self.assertIn("巡检范围内没有超期记忆", (self.root / "obsidian/Dashboard.md").read_text())
 
     def test_cli_simulate_pack_explains_without_creating_or_appending_pack_log(self):
         self.install_cli()
@@ -216,7 +427,41 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual("", limited["content"])
         self.assertEqual(before, log.read_bytes())
 
-    def test_cli_delegation_preview_caps_personal_recall_without_issuing_token(self):
+    def test_cli_data_reports_runtime_and_environment_team_overlay(self):
+        self.install_cli()
+        self.memory("personal")
+        empty = {"attached": False, "team_vault_path": None, "team_memory_count": 0,
+                 "team_firewall_blocked": 0}
+        with mock.patch.dict(os.environ, {"AGENT_MEMORY_TEAM_VAULT": ""}):
+            self.assertEqual(empty, self.command("obsidian", "data")["overlay"])
+            with tempfile.TemporaryDirectory() as folder:
+                team = Path(folder).resolve()
+                (team / "wiki/nodes").mkdir(parents=True)
+                for ident, sensitivity, status in (
+                    ("shared", "project-public", "active"),
+                    ("private-team", "local-private", "active"),
+                    ("proposed-team", "public", "proposed"),
+                ):
+                    (team / "wiki/nodes" / f"{ident}.md").write_text(self.m.markdown_with_frontmatter(
+                        dict(id=ident, title=ident, type="decision", sensitivity=sensitivity, status=status),
+                        "Team note",
+                    ))
+                before = sorted((path.relative_to(team), path.read_bytes()) for path in team.rglob("*.md"))
+                expected = {"attached": True, "team_vault_path": str(team), "team_memory_count": 1,
+                            "team_firewall_blocked": 1}
+                with mock.patch.dict(os.environ, {"AGENT_MEMORY_TEAM_VAULT": str(team)}):
+                    data = self.command("obsidian", "data")
+                self.assertEqual(expected, data["overlay"])
+                self.assertEqual({"agents_registry": "personal", "personal": "personal", "shared": "team"},
+                                 {item["id"]: item["layer"] for item in data["active_memories"]})
+                self.assertEqual(3, data["counts"]["active"])
+                self.command("overlay", "attach", str(team), "--json")
+                self.assertEqual(expected, self.command("obsidian", "data")["overlay"])
+                self.assertEqual(before, sorted((p.relative_to(team), p.read_bytes()) for p in team.rglob("*.md")))
+                self.command("overlay", "detach", "--json")
+                self.assertEqual(empty, self.command("obsidian", "data")["overlay"])
+
+    def test_cli_delegation_preview_caps_personal_and_team_recall_without_issuing_token(self):
         self.install_cli()
         self.memory("public", "ours", "project")
         self.memory("shared", "ours", "project", sensitivity="project-public")
@@ -224,16 +469,27 @@ class ObsidianTests(unittest.TestCase):
         self.memory("foreign", "other", "project")
         args = ("obsidian", "simulate-pack", "--agent", "codex", "--task", "memory overview sharedneedle",
                 "--project", "ours", "--json")
-        full = self.command(*args)
-        public = self.command(*args, "--delegation-sensitivity", "public")
-        project = self.command(*args, "--delegation-sensitivity", "project-public")
-        parent_capped = self.command(
-            *args[:3], "chatgpt", *args[4:], "--delegation-sensitivity", "project-public",
-        )
-        fixtures = {"public", "shared", "personal-private", "foreign"}
-        self.assertEqual({"public", "shared", "personal-private"}, fixtures.intersection(full["source_ids"]))
-        self.assertEqual({"public"}, fixtures.intersection(public["source_ids"]))
-        self.assertEqual({"public", "shared"}, fixtures.intersection(project["source_ids"]))
+        with tempfile.TemporaryDirectory() as folder:
+            team = Path(folder).resolve()
+            note = team / "wiki/nodes/team-public.md"
+            note.parent.mkdir(parents=True)
+            note.write_text(self.m.markdown_with_frontmatter(
+                dict(id="team-public", title="memory overview sharedneedle", sensitivity="public",
+                     scope="global", type="decision"), "Team note",
+            ))
+            with mock.patch.dict(os.environ, {"AGENT_MEMORY_TEAM_VAULT": str(team)}):
+                full = self.command(*args)
+                public = self.command(*args, "--delegation-sensitivity", "public")
+                project = self.command(*args, "--delegation-sensitivity", "project-public")
+                parent_capped = self.command(
+                    *args[:3], "chatgpt", *args[4:], "--delegation-sensitivity", "project-public",
+                )
+        fixtures = {"public", "shared", "personal-private", "team-public", "foreign"}
+        self.assertEqual(fixtures - {"foreign"}, fixtures.intersection(full["source_ids"]))
+        self.assertEqual({"public", "team-public"}, fixtures.intersection(public["source_ids"]))
+        self.assertEqual({"public", "shared", "team-public"}, fixtures.intersection(project["source_ids"]))
+        self.assertEqual({"team-public": "team", "public": "personal"},
+                         {item["id"]: item["layer"] for item in public["explanations"] if item["id"] in fixtures})
         self.assertNotIn("shared", parent_capped["source_ids"])
         self.assertNotIn("personal-private", json.dumps(project))
         self.assertFalse((self.root / "logs/packs.ndjson").exists())
@@ -344,10 +600,10 @@ class ObsidianTests(unittest.TestCase):
         self.command("obsidian", "sync")
         canvas = json.loads(canvas_path.read_text())
         nodes = canvas["nodes"]
-        files = {node["id"]: node["file"] for node in nodes}
+        files = self.canvas_files(canvas)
         self.assertEqual({"wiki/nodes/left.md", "wiki/nodes/right.md", "wiki/nodes/old.md"}, set(files.values()))
         self.assertEqual(len(nodes), len({(node["x"], node["y"]) for node in nodes}))
-        self.assertTrue(all(node["type"] == "file" and node["width"] > 0 and node["height"] > 0 for node in nodes))
+        self.assertTrue(all(node["type"] == "text" and node["width"] > 0 and node["height"] > 0 for node in nodes))
         self.assertEqual({"1", "5"}, {edge["color"] for edge in canvas["edges"]})
         self.assertTrue(all(edge["fromNode"] in files and edge["toNode"] in files for edge in canvas["edges"]))
         self.assertEqual(len(canvas["edges"]), len({edge["id"] for edge in canvas["edges"]}))
@@ -392,6 +648,8 @@ class ObsidianTests(unittest.TestCase):
         proposal = self.m.propose_write({
             "type": "decision", "title": "Shared review process", "project": "ours",
             "body": "Shared review process update.",
+            "evidence_refs": ["raw_source", "sources/web/active.md", "memory:public",
+                              "session:event", "../outside.md"],
         })
         capture = self.m.write_capture_source("text", {
             "text": "Shared review process and supporting evidence.", "project": "ours",
@@ -435,11 +693,19 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(proposal["path"], entry["path"])
         self.assertEqual("codex", entry["proposed_by"])
         self.assertIn("Shared review process update.", entry["summary"])
-        self.assertEqual({"id": "public", "path": "wiki/nodes/public.md", "type": "pitfall"}, entry["similar"][0])
+        self.assertEqual({"id": "public", "path": "wiki/nodes/public.md", "type": "pitfall",
+                          "title": "Shared review process"}, entry["similar"][0])
+        self.assertEqual([
+            {"title": "Raw source", "path": "sources/web/active.md"},
+            {"title": "Shared review process", "path": "wiki/nodes/public.md"},
+            {"title": "session:event", "path": None},
+            {"title": "../outside.md", "path": None},
+        ], entry["evidence"])
         self.assertEqual(f"wiki/decisions/{entry['proposal_key']}.md", entry["approval_target"])
         node, = snapshot["captures"]
         self.assertEqual(capture["source_id"], node["source_id"])
         self.assertEqual(capture["source_path"], node["source_path"])
+        self.assertEqual([capture["source_path"]], [item["path"] for item in node["evidence"]])
         self.assertEqual(capture["node_paths"][0], node["path"])
         self.assertEqual("codex", node["captured_by"])
         self.assertIn("supporting evidence", node["summary"])
@@ -530,6 +796,50 @@ class ObsidianTests(unittest.TestCase):
                          [group["color"]["rgb"] for group in result["colorGroups"]])
         self.assertEqual(before, bookmarks.read_bytes())
 
+    def test_plain_sync_repairs_stale_or_partial_plugin_without_enabling_it(self):
+        self.install_cli()
+        source = self.root / "integrations/obsidian-plugin"
+        # A byte comparison catches newline-only differences too.
+        (source / "main.js").write_bytes(b"// fixture\r\n")
+        config = self.write(".obsidian/community-plugins.json", '["another-plugin"]\n')
+        before = config.read_bytes()
+        installed = self.root / ".obsidian/plugins/agent-memory-hub"
+        installed.mkdir(parents=True)
+        for name in memory_obsidian.PLUGIN_FILES:
+            (installed / name).write_text("stale\n")
+        for missing in (None, "styles.css"):
+            with self.subTest(missing=missing):
+                if missing:
+                    (installed / missing).unlink()
+                status = self.command("obsidian", "sync")
+                self.assertTrue(status["plugin_installed"])
+                self.assertFalse(status["plugin_enabled_in_config"])
+                self.assertEqual(before, config.read_bytes())
+                for name in memory_obsidian.PLUGIN_FILES:
+                    self.assertEqual((source / name).read_bytes(), (installed / name).read_bytes())
+        mtimes = {name: (installed / name).stat().st_mtime_ns for name in memory_obsidian.PLUGIN_FILES}
+        self.command("obsidian", "sync")
+        self.assertEqual(mtimes, {name: (installed / name).stat().st_mtime_ns for name in memory_obsidian.PLUGIN_FILES})
+
+    def test_plain_sync_validates_asset_destinations_before_replacing_any(self):
+        self.install_cli()
+        installed = self.root / ".obsidian/plugins/agent-memory-hub"
+        installed.mkdir(parents=True)
+        main = installed / "main.js"
+        main.write_bytes(b"stale")
+        target = self.root / "unrelated.css"
+        target.write_bytes(b"untouched")
+        (installed / "styles.css").symlink_to(target)
+        proc = subprocess.run(
+            [sys.executable, str(self.root / "bin/agent-memory-cli"), "obsidian", "sync"],
+            cwd=self.root, capture_output=True, text=True,
+        )
+        self.assertNotEqual(0, proc.returncode)
+        self.assertIn("cannot be a symbolic link: styles.css", proc.stderr)
+        self.assertEqual(b"stale", main.read_bytes())
+        self.assertEqual(b"untouched", target.read_bytes())
+        self.assertFalse((installed / "manifest.json").exists())
+
     def test_cli_plugin_configuration_defaults_to_array_and_rejects_invalid_config(self):
         self.install_cli()
         self.command("obsidian", "sync", "--configure-vault")
@@ -585,7 +895,9 @@ class ObsidianTests(unittest.TestCase):
         self.assertIn("## Lineage\n- Supersede: [[wiki/nodes/current|current]]", new_body)
         backlink = self.m.obsidian_wikilink(result["to"], proposal["proposal_id"])
         self.assertIn(f"- Superseded by: {backlink}", old_body)
-        self.assertIn(f"{backlink} -> [[wiki/nodes/current|current]]", (self.root / "obsidian/Lineage-Graph.md").read_text())
+        revised = self.m.obsidian_wikilink(result["to"], "Updated review")
+        graph = (self.root / "obsidian/Lineage-Graph.md").read_text()
+        self.assertIn("— 覆盖演化 → " + revised, graph)
         self.assertNotIn(proposal["proposal_id"], (self.root / "obsidian/Dashboard.md").read_text())
         self.assertFalse((self.root / ".obsidian").exists())
 

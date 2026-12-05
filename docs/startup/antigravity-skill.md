@@ -70,3 +70,8 @@ derived index.
   in `~/agent-memory/secrets/refs.yaml`.
 - Never edit `~/agent-memory/wiki/` directly.
 - Remote Dreaming (`cloud_processing`) is disabled (`false`) for `antigravity`.
+
+## Verified Recall Feedback
+
+When a command, code run, or test verifies that a recalled memory (`prop_*`, rule, pitfall, or runbook) prevented an error or contains an outdated path, command, or fact,
+call `memory.feedback(id=..., verdict=..., evidence=...)` once with brief execution evidence. Use `helpful` for a prevented error and `misleading` for outdated information. Skip background-only recall.

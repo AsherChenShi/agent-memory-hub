@@ -89,8 +89,12 @@ class WorkBuddyIdentityTests(unittest.TestCase):
             self.assertEqual(identity(arguments), 'workbuddy')
         denied = self.rpc('get', {'id_or_path': 'public-body', 'agent': 'claude-code'})
         self.assertEqual(denied['error']['message'], "MCP session is bound to agent 'workbuddy'; got 'claude-code'")
-        schema = next(item for item in self.m.tool_schemas() if item['name'] == 'memory.get')
-        self.assertEqual(schema['inputSchema']['properties']['agent']['default'], 'workbuddy')
+        schemas = {item['name']: item['inputSchema'] for item in self.m.tool_schemas()}
+        for name in ('memory.get', 'memory.feedback'):
+            self.assertEqual(schemas[name]['properties']['agent']['default'], 'workbuddy')
+        feedback = self.rpc('feedback', {'id': 'public-body', 'verdict': 'helpful',
+                                         'evidence': 'Local test confirmed the documented command.'})
+        self.assertTrue(json.loads(feedback['result']['content'][0]['text'])['ok'])
 
     def test_bound_identity_cannot_be_replaced_by_delegation_or_dream_run(self):
         grant, _ = self.m.memory_delegation.issue(

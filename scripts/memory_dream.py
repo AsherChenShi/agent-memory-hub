@@ -15,10 +15,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from memory_changes import recover
 from memory_episodes import (LEVELS, access, clean_content, digest, get_event, identifier,
-                             private_write, read_events, resolve_agent, safe_path, vault_lock)
+                             mark_recall_echoes, private_write, read_events, resolve_agent,
+                             safe_path, vault_lock)
 from memory_conflicts import normalize_topic_key, topic_metadata
 from memory_review import active_pool, rank_candidates, validate_scope
+from memory_tombstones import active_tombstones, check_tombstones, overlaps
 
 DREAM_TOPIC_FIELDS = ('topic_key', 'valid_from', 'valid_until')
 
@@ -36,6 +39,7 @@ secrets. Return JSON only: {"changes": [{"operation": "create|supersede|merge|re
 "evidence_refs": ["session-id:event-id"]}]}. Use supplied target IDs and evidence refs only.
 No more than 20 changes. A tool observation is evidence only about what that tool
 returned at that time, not a guarantee about the environment now.
+Events marked is_recall_echo are ineligible as evidence.
 Review signals are retrieval hints. Similar language does not establish a conflict.
 If supported by the evidence, include review_scope with a single-valued subject,
 its exact value, version_axis (the project or component being versioned), and a
@@ -100,48 +104,68 @@ def budget_snapshot(snapshot, budget, total_memories):
     return text
 
 
+def snapshot_event(event):
+    if event.get("is_recall_echo"):
+        return dict(event, content="[Memory recall omitted]")
+    return event
+
+
 def prepare(root,mcp,project,agent='codex',max_bytes=96000,exclude_sessions=(),sessions=(),
             remote_sensitivities=None):
     identifier(project)
     agents=mcp.load_policy().get('agents',{})
     if resolve_agent(agents,agent) not in agents:
         raise PermissionError('unknown dreaming identity')
-    all_events=read_events(root,project)
-    pending=[e for e in all_events if e['session_id'] not in exclude_sessions and (not sessions or e['session_id'] in sessions)]
-    if not pending:
-        return {'status':'unchanged','project':project}
-    if any(access(mcp,e,agent)!='allow' for e in pending):
-        raise PermissionError('dream input contains reference-only or denied episodes')
-    snapshot={'project':project,'agent':agent,'events':pending,'memories':{},'memories_omitted':0}
-    budget = min(max_bytes, 256000)
-    if len(json.dumps(snapshot, ensure_ascii=False, indent=2).encode()) > budget:
-        raise ValueError('dream input exceeds byte budget; import/select a smaller project batch')
-    mcp.refresh_index()
-    with closing(mcp.connect_db()) as conn:
-        pool = list(active_pool(conn, mcp, project, agent, remote_sensitivities))
-        queries = [event['content'] for event in pending if event['kind'] != 'tool_call']
-        hints = {candidate['id']: candidate for candidate in
-                 rank_candidates(conn, mcp, pool, queries, limit=100)}
-    items_by_id = {item['id']: item for item in pool}
-    ordered_ids = dict.fromkeys((*hints, *items_by_id))
-    snapshot['memories'] = {
-        ident: snapshot_memory(root, mcp, items_by_id[ident], hints.get(ident))
-        for ident in list(ordered_ids)[:100]
-    }
-    text = budget_snapshot(snapshot, budget, len(ordered_ids))
-    run_id='dream_'+dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S')+'_'+secrets.token_hex(4)
-    directory=run_dir(root,run_id)
-    private_write(directory/'input.json',text)
-    private_write(directory/'status.json',json.dumps({'state':'prepared','input_hash':digest(text),'project':project,'agent':agent}))
-    return {'run_id':run_id,'state':'prepared','events':len(pending),'sessions':sorted({e['session_id'] for e in pending})}
+    with vault_lock(root):
+        recover(root)
+        all_events=read_events(root,project)
+        pending=[e for e in all_events if e['session_id'] not in exclude_sessions and (not sessions or e['session_id'] in sessions)]
+        if not pending:
+            return {'status':'unchanged','project':project}
+        if any(access(mcp,e,agent)!='allow' for e in pending):
+            raise PermissionError('dream input contains reference-only or denied episodes')
+        snapshot={'project':project,'agent':agent,'events':[snapshot_event(e) for e in pending],
+                  'memories':{},'memories_omitted':0}
+        budget = min(max_bytes, 256000)
+        if len(json.dumps(snapshot, ensure_ascii=False, indent=2).encode()) > budget:
+            raise ValueError('dream input exceeds byte budget; import/select a smaller project batch')
+        mcp.refresh_index()
+        with closing(mcp.connect_db()) as conn:
+            pool = list(active_pool(conn, mcp, project, agent, remote_sensitivities))
+            queries = [event['content'] for event in pending
+                       if event['kind'] != 'tool_call' and not event.get('is_recall_echo')]
+            hints = {candidate['id']: candidate for candidate in
+                     rank_candidates(conn, mcp, pool, queries, limit=100)}
+        items_by_id = {item['id']: item for item in pool}
+        ordered_ids = dict.fromkeys((*hints, *items_by_id))
+        snapshot['memories'] = {
+            ident: snapshot_memory(root, mcp, items_by_id[ident], hints.get(ident))
+            for ident in list(ordered_ids)[:100]
+        }
+        text = budget_snapshot(snapshot, budget, len(ordered_ids))
+        run_id='dream_'+dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S')+'_'+secrets.token_hex(4)
+        directory=run_dir(root,run_id)
+        private_write(directory/'input.json',text)
+        # Keep the evidence exclusions and rejection reasons in local snapshot metadata.
+        tombstones = [record for record in active_tombstones(root, mcp.split_frontmatter)
+                      if overlaps(record, snapshot)]
+        excluded_events = {}
+        event_refs = {e['session_id'] + ':' + e['event_id'] for e in pending}
+        for record in tombstones:
+            refs = set(record['excluded_evidence_refs'])
+            if len(refs) == 1 and refs <= event_refs:
+                excluded_events.setdefault(next(iter(refs)), []).append(record['memory_id'])
+        private_write(directory/'status.json',json.dumps({'state':'prepared','input_hash':digest(text),
+            'project':project,'agent':agent,'tombstones':tombstones,'excluded_events':excluded_events}, ensure_ascii=False))
+        return {'run_id':run_id,'state':'prepared','events':len(pending),'sessions':sorted({e['session_id'] for e in pending})}
 
 
-def validate(snapshot,response):
+def validate(snapshot,response,*,root=None,mcp=None,verify_evidence=True):
     if not isinstance(response,dict) or set(response)!={'changes'} or not isinstance(response['changes'],list):
         raise ValueError('expected a JSON object containing changes array')
     if len(response['changes'])>20:
         raise ValueError('too many dream changes')
-    refs={e['session_id']+':'+e['event_id']:e for e in snapshot['events']}
+    refs={e['session_id']+':'+e['event_id']:e for e in mark_recall_echoes(snapshot['events'])}
     valid=[]
     allowed={'operation','target_ids','title','type','claim','reason','applicability','verification_kind','evidence_refs'}
     optional={'review_scope', *DREAM_TOPIC_FIELDS}
@@ -166,6 +190,8 @@ def validate(snapshot,response):
         evidence=item['evidence_refs']
         if not isinstance(evidence,list) or not evidence or any(ref not in refs for ref in evidence):
             raise ValueError('evidence reference missing from snapshot')
+        if verify_evidence and any(refs[ref].get('is_recall_echo') for ref in evidence):
+            raise ValueError('RECALL_FEEDBACK_LOOP: non_independent_evidence')
         for target in targets:
             memory=snapshot['memories'].get(target)
             if not memory or not memory['path'].startswith('wiki/') or memory['metadata'].get('project')!=snapshot['project']:
@@ -184,6 +210,8 @@ def validate(snapshot,response):
             if not clean_content(item[key]).strip() or len(item[key])>4000:
                 raise ValueError('missing or oversized '+key)
         valid.append(item)
+    if root is not None:
+        check_dream_tombstones(root, mcp, snapshot, valid)
     return {'changes':valid}
 
 
@@ -220,11 +248,11 @@ def local_infer(endpoint,model,snapshot,max_tokens=2048):
     return json.loads(answer['choices'][0]['message']['content'])
 
 
-def assert_live(root,mcp,snapshot):
+def assert_live(root,mcp,snapshot,*,allow_recalled_candidates=False):
     for original in snapshot['events']:
         ref=original['session_id']+':'+original['event_id']
         live=get_event(root,mcp,snapshot['project'],ref,snapshot['agent'])
-        if live.get('access')!='allow' or {k:v for k,v in live.items() if k!='access'}!=original:
+        if live.get('access')!='allow' or snapshot_event({k:v for k,v in live.items() if k!='access'})!=original:
             raise ValueError('episode changed or is no longer permitted')
     if not snapshot['memories']:
         return
@@ -233,8 +261,13 @@ def assert_live(root,mcp,snapshot):
         live_paths = {item['id']: item['path'] for item in
                       active_pool(conn, mcp, snapshot['project'], snapshot['agent'])}
     for ident,memory in snapshot['memories'].items():
+        current = safe_path(root,memory['path'])
+        if allow_recalled_candidates and ident not in live_paths and current.is_file():
+            meta, _ = mcp.split_frontmatter(current.read_text())
+            if meta.get('id') == ident and meta.get('status') == 'recalled':
+                continue
         if (live_paths.get(ident) != memory['path']
-                or digest(safe_path(root,memory['path']).read_text()) != memory['hash']):
+                or digest(current.read_text()) != memory['hash']):
             raise ValueError('memory changed or is no longer permitted')
 
 
@@ -244,18 +277,20 @@ def analyze(root,run_id,response=None,endpoint=None,model=None,mcp=None,backend=
         raise ValueError('run already analyzed; prepare a new run')
     if mcp is None:
         raise PermissionError('a live policy reader is required')
-    assert_live(root,mcp,snapshot)
     inference=None
     if response is None:
+        assert_live(root,mcp,snapshot)
         from memory_inference import infer
         inference=infer(root,mcp,snapshot,backend,endpoint,model)
         response=inference['response']
     plan=validate(snapshot,response)
     text=json.dumps(plan,ensure_ascii=False,indent=2)
     with vault_lock(root):
+        recover(root)
         _, current, _ = read_run(root, run_id)
         if current['state'] != 'prepared' or current['input_hash'] != status['input_hash']:
             raise ValueError('dream snapshot changed during analysis; read the current snapshot')
+        check_dream_tombstones(root, mcp, snapshot, plan['changes'])
         assert_live(root, mcp, snapshot)
         private_write(directory/'plan.json',text)
         current.update(state='analyzed',plan_hash=digest(text))
@@ -272,7 +307,8 @@ def show(root,run_id):
     text=(directory/'plan.json').read_text()
     if digest(text)!=status['plan_hash']:
         raise ValueError('dream plan changed since analysis')
-    return {'run_id':run_id,'project':snapshot['project'],'changes':validate(snapshot,json.loads(text))['changes']}
+    return {'run_id':run_id,'project':snapshot['project'],
+            'changes':validate(snapshot,json.loads(text),verify_evidence=False)['changes']}
 
 
 def proposal_topic(project, change):
@@ -289,16 +325,28 @@ def proposal_topic(project, change):
     return topic
 
 
-def propose(root,mcp,run_id,selections,confirmed=False):
+def check_dream_tombstones(root, mcp, snapshot, changes):
+    records = active_tombstones(root, mcp.split_frontmatter)
+    for change in changes:
+        if change['operation'] == 'retract':
+            continue
+        meta = dict(change, project=snapshot['project']) | proposal_topic(snapshot['project'], change)
+        check_tombstones(root, mcp.split_frontmatter, meta, change['claim'], records=records)
+
+
+def propose(root,mcp,run_id,selections,confirmed=False,*,override_tombstone=False):
     if not confirmed:
         raise PermissionError('review dream show and explicitly confirm selected changes first')
     with vault_lock(root):
+        recover(root)
         directory,status,snapshot=read_run(root,run_id)
-        assert_live(root,mcp,snapshot)
         changes=show(root,run_id).get('changes',[])
         selections=sorted(set(selections))
         if not selections or any(n<1 or n>len(changes) for n in selections):
             raise ValueError('select 1-based change numbers from dream show')
+        if not override_tombstone:
+            check_dream_tombstones(root, mcp, snapshot, (changes[n-1] for n in selections))
+        assert_live(root,mcp,snapshot,allow_recalled_candidates=override_tombstone)
         # Recheck *all selected* inputs before creating even the first proposal.
         for n in selections:
             change=changes[n-1]
@@ -307,6 +355,8 @@ def propose(root,mcp,run_id,selections,confirmed=False):
                 original=next(e for e in snapshot['events'] if ref==e['session_id']+':'+e['event_id'])
                 if live.get('access')!='allow' or live['content_hash']!=original['content_hash']:
                     raise ValueError('evidence changed or unavailable')
+                if live.get('is_recall_echo'):
+                    raise ValueError('RECALL_FEEDBACK_LOOP: non_independent_evidence')
             for target in change['target_ids']:
                 memory=snapshot['memories'][target]
                 if digest(safe_path(root,memory['path']).read_text())!=memory['hash']:
@@ -321,19 +371,22 @@ def propose(root,mcp,run_id,selections,confirmed=False):
             sensitivity=max([e['sensitivity'] for e in sources]+[
                 snapshot['memories'][t]['metadata'].get('sensitivity','confidential') for t in change['target_ids']],key=LEVELS.get)
             body=change['claim']+'\n\nReason: '+change['reason']+'\n\nApplicability: '+change['applicability']
+            reviewed_change = {
+                'observed_at': max(e['timestamp'] for e in sources),
+                'change_plan': json.dumps({
+                    'operation': change['operation'],
+                    'targets': {t: {'path': snapshot['memories'][t]['path'], 'hash': snapshot['memories'][t]['hash']}
+                                for t in change['target_ids']},
+                    'evidence_hashes': {r: refs[r]['content_hash'] for r in change['evidence_refs']},
+                }),
+            }
             result=mcp.propose_write({'title':change['title'],'body':body,'type':change['type'],
                 'project':snapshot['project'],'agent':snapshot['agent'],'sensitivity':sensitivity,
                 'task':'Reviewed dream '+run_id,'source_trust':'inferred',
                 'verification_kind':change['verification_kind'],'evidence_refs':change['evidence_refs'],
                 'applicability':change['applicability'],'review_scope':change.get('review_scope'),
-                **proposal_topic(snapshot['project'], change)})
-            path=safe_path(root,result['path'])
-            meta,content=mcp.split_frontmatter(path.read_text())
-            meta['observed_at']=max(e['timestamp'] for e in sources)
-            meta['change_plan']=json.dumps({'operation':change['operation'],
-                'targets':{t:{'path':snapshot['memories'][t]['path'],'hash':snapshot['memories'][t]['hash']} for t in change['target_ids']},
-                'evidence_hashes':{r:refs[r]['content_hash'] for r in change['evidence_refs']}})
-            private_write(path,mcp.markdown_with_frontmatter(meta,content))
+                'override_tombstone':override_tombstone,
+                **proposal_topic(snapshot['project'], change)}, reviewed_change=reviewed_change)
             done[str(n)]=result['proposal_id']
             private_write(directory/'status.json',json.dumps(status))
         return {'run_id':run_id,'proposals':{str(n):done[str(n)] for n in selections}}
@@ -350,6 +403,7 @@ def add_parser(groups):
     p=sub.add_parser('show');p.add_argument('run_id')
     p=sub.add_parser('propose');p.add_argument('run_id');p.add_argument('--select',type=int,action='append',required=True)
     p.add_argument('--confirmed',action='store_true',help='Human acknowledgement after reviewing selected changes; not a substitute for harness authorization')
+    p.add_argument('--override-tombstone',action='store_true')
 
 
 def dispatch(args,root,mcp):
@@ -366,4 +420,4 @@ def dispatch(args,root,mcp):
         return analyze(root,args.run_id,response,args.endpoint,args.model,mcp,args.backend)
     if args.action=='show':
         return show(root,args.run_id)
-    return propose(root,mcp,args.run_id,args.select,args.confirmed)
+    return propose(root,mcp,args.run_id,args.select,args.confirmed,override_tombstone=args.override_tombstone)

@@ -13,7 +13,10 @@ import memory_views as views
 def fingerprints(events):
     sessions={}
     for event in events:
-        sessions.setdefault(event['session_id'],[]).append(event)
+        # The content hash identifies the original immutable event in both
+        # stored transcripts and snapshots with recall output removed.
+        identity = {key: value for key, value in event.items() if key not in ('content', 'is_recall_echo')}
+        sessions.setdefault(event['session_id'],[]).append(identity)
     return {sid:digest(json.dumps(rows,ensure_ascii=False,sort_keys=True)) for sid,rows in sessions.items()}
 
 

@@ -30,6 +30,20 @@ class StartupTests(unittest.TestCase):
         self.target = self.root / 'client/AGENTS.md'
         self.target.parent.mkdir()
 
+    def test_feedback_rule_syncs_to_all_managed_startup_files_and_skills(self):
+        for path in sorted((foundation.ROOT / "docs/startup").glob("*.md")):
+            with self.subTest(template=path.name):
+                text = path.read_text(encoding="utf-8")
+                self.assertEqual(1, text.count("memory.feedback(id=..., verdict=..., evidence=...)"))
+                self.assertLess(len(text.splitlines()), startup.STARTUP_SIZE_BUDGET["warn_lines"])
+        for agent, profile in startup.PROFILES.items():
+            body = (foundation.ROOT / profile["source"]).read_text(encoding="utf-8")
+            prior, _, _ = body.partition(startup.FEEDBACK_HEADING)
+            updated = startup.update(prior + "\nPersonal rules\n", body, agent)
+            self.assertEqual(startup.render(body, agent) + "Personal rules\n", updated)
+            self.assertEqual(startup.render_export(body, agent),
+                             (foundation.ROOT / profile["export"]).read_text(encoding="utf-8"))
+
     def test_legacy_migration_preserves_all_other_rule_bytes_and_is_idempotent(self):
         suffix = '\n<!-- thinking-guide:start -->\n我的规则\n<!-- thinking-guide:end -->\n'
         self.target.write_text(self.body + suffix, encoding='utf-8')
@@ -100,6 +114,13 @@ class StartupTests(unittest.TestCase):
 
     def test_antigravity_plugin_bundle_sync_check_drift_and_symlink_guard(self):
         plugin_dir = self.root / 'plugins/agent-memory'
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / 'mcp_config.json').write_text(json.dumps({
+            'mcpServers': {'agent_memory': {
+                'command': str(self.root / 'bin/agent-memory-mcp'), 'args': ['serve'],
+            }},
+        }), encoding='utf-8')
+        self.assertFalse(startup.plugin_check(self.root, plugin_dir)['ok'])
         res = startup.plugin_sync(self.root, plugin_dir)
         self.assertTrue(res['ok'])
         self.assertTrue(res['changed'])
@@ -108,7 +129,8 @@ class StartupTests(unittest.TestCase):
         mcp_cfg = json.loads((plugin_dir / 'mcp_config.json').read_text(encoding='utf-8'))
         self.assertEqual(
             mcp_cfg['mcpServers']['agent_memory'],
-            {'command': str(self.root / 'bin/agent-memory-mcp'), 'args': ['serve']},
+            {'command': str(self.root / 'bin/agent-memory-mcp'),
+             'args': ['serve', '--default-agent', 'antigravity']},
         )
         skill_text = (plugin_dir / 'skills/agent-memory/SKILL.md').read_text(encoding='utf-8')
         self.assertIn('name: agent-memory', skill_text)
@@ -136,9 +158,13 @@ class StartupTests(unittest.TestCase):
         settings = self.root / 'gemini/settings.json'
         settings.parent.mkdir(parents=True, exist_ok=True)
         settings.write_text(
-            json.dumps({'theme': 'dark', 'mcpServers': {'other': {'command': 'echo'}}}),
+            json.dumps({'theme': 'dark', 'mcpServers': {
+                'other': {'command': 'echo'},
+                'agent_memory': {'command': str(self.root / 'bin/agent-memory-mcp'), 'args': ['serve']},
+            }}),
             encoding='utf-8',
         )
+        self.assertFalse(startup.gemini_mcp_check(self.root, settings)['ok'])
         res = startup.gemini_mcp_sync(self.root, settings)
         self.assertTrue(res['ok'])
         self.assertTrue(res['changed'])
@@ -147,7 +173,8 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(parsed['mcpServers']['other'], {'command': 'echo'})
         self.assertEqual(
             parsed['mcpServers']['agent_memory'],
-            {'command': str(self.root / 'bin/agent-memory-mcp'), 'args': ['serve']},
+            {'command': str(self.root / 'bin/agent-memory-mcp'),
+             'args': ['serve', '--default-agent', 'gemini_cli']},
         )
         self.assertFalse(startup.gemini_mcp_sync(self.root, settings)['changed'])
         # Invalid JSON is flagged by check

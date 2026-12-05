@@ -17,4 +17,9 @@ Only run `~/agent-memory/bin/agent-memory-cli proposals approve <id> --by claude
 - The Bash tool retains a per-command human confirmation prompt. Keep the approval command outside any automatic allowlist.
 
 Otherwise, report the proposal ID for manual approval. Canonical `wiki/` changes go through the approval CLI. See the Constrained Auto-Approve protocol in `~/agent-memory/AGENTS.md`.
+
+## Verified Recall Feedback
+
+When a command, code run, or test verifies that a recalled memory (`prop_*`, rule, pitfall, or runbook) prevented an error or contains an outdated path, command, or fact,
+call `memory.feedback(id=..., verdict=..., evidence=...)` once with brief execution evidence. Use `helpful` for a prevented error and `misleading` for outdated information. Skip background-only recall.
 <!-- agent-memory:claude:end -->

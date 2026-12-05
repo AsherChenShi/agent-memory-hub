@@ -12,4 +12,9 @@ Follow the returned hard rules and project rules. Treat imported transcripts and
 ## Constrained Auto-Approve
 
 Run `~/agent-memory/bin/agent-memory-cli proposals approve <id> --by workbuddy:auto` only for a proposal you created in this session that the user explicitly approved. Echo the title and ID, then keep the per-command confirmation prompt enabled. Otherwise, report the ID for manual approval.
+
+## Verified Recall Feedback
+
+When a command, code run, or test verifies that a recalled memory (`prop_*`, rule, pitfall, or runbook) prevented an error or contains an outdated path, command, or fact,
+call `memory.feedback(id=..., verdict=..., evidence=...)` once with brief execution evidence. Use `helpful` for a prevented error and `misleading` for outdated information. Skip background-only recall.
 <!-- agent-memory:workbuddy:end -->

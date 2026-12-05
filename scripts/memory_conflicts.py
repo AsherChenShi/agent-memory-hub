@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta
 import json
 from math import exp, log
 import re
+import unicodedata
 
 from memory_episodes import LEVELS, clean_content, digest, identifier, safe_path
 
@@ -13,6 +14,11 @@ from memory_episodes import LEVELS, clean_content, digest, identifier, safe_path
 TOPIC_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_:./-]{0,127}"
 DATE_PATTERN = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
 TOPIC_FIELDS = ("topic_key", "valid_from", "valid_until", "applies_when")
+BOUNDARY_DESCRIPTIONS = {
+    "tradeoffs": "Constraints, costs, or rejected alternatives at the time of this decision/rule.",
+    "invalidated_when": "Conditions or counterexamples under which this memory expires or must be re-verified.",
+}
+BOUNDARY_LIMIT = 500
 HISTORY_FIELDS = ("approved_at", "recalled_at", "superseded_by", "superseded_at")
 HISTORICAL_STATUSES = {"superseded", "recalled"}
 AUTHORITY_RANK = {
@@ -113,6 +119,27 @@ def topic_metadata(meta):
             raise ValueError("applies_when must be a single line of at most 500 characters")
         fields["applies_when"] = condition.strip()
     return fields
+
+
+def boundary_metadata(meta):
+    fields = {}
+    for field in BOUNDARY_DESCRIPTIONS:
+        value = meta.get(field)
+        if value is None:
+            continue
+        if (not isinstance(value, str) or len(value) > BOUNDARY_LIMIT
+                or any(unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"} for char in value)):
+            raise ValueError(f"{field} must be a single line of at most {BOUNDARY_LIMIT} characters without control characters")
+        if value.strip():
+            fields[field] = value.strip()
+    return fields
+
+
+def render_boundaries(meta):
+    bullets = [f"- {label}: {meta[field]}" for field, label in (
+        ("tradeoffs", "Tradeoffs"), ("invalidated_when", "Invalidated when"),
+    ) if meta.get(field)]
+    return "\n".join(["## Context & Boundaries", *bullets]) if bullets else ""
 
 
 def active_canonical(conn):

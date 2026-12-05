@@ -1,11 +1,16 @@
 """Serialized, journaled memory changes for human review workflows."""
 import datetime as dt
 import json
+from contextlib import closing
 from pathlib import Path
 import re
 import sys
+import memory_feedback
 from memory_conflicts import governing_rule, topic_metadata
 from memory_episodes import clean_content, digest, get_event, private_write, safe_path
+from memory_provenance import RootProvenance
+from memory_tombstones import LEDGER, check_tombstones, ledger_change, record_for
+from memory_trace import references
 
 
 def recover(root):
@@ -17,6 +22,8 @@ def recover(root):
     directory=safe_path(root,'inbox/transactions')
     for path in sorted(directory.glob('*.json')):
         entry=json.loads(path.read_text())
+        if entry["state"] == "committed" and entry.get("feedback_events"):
+            _flush_feedback(root, path, entry)
         if entry['state']!='prepared':
             continue
         for rel,change in entry['files'].items():
@@ -33,6 +40,7 @@ def recover(root):
                 file.unlink(missing_ok=True)
             else:
                 private_write(file,change['before'])
+        entry.pop('feedback_events', None)
         entry['state']='rolled_back'
         private_write(path,json.dumps(entry,ensure_ascii=False,indent=2))
 
@@ -60,11 +68,19 @@ def append_lineage(body, entries):
     return _append_lineage_bullets(body, bullets)
 
 
-def _apply_transaction(root, mcp, transaction_id, operation, changes, *, resolution=None):
+def _flush_feedback(root, journal, record):
+    memory_feedback.record(root, record["feedback_events"])
+    del record["feedback_events"]
+    private_write(journal, json.dumps(record, ensure_ascii=False, indent=2))
+
+
+def _apply_transaction(root, mcp, transaction_id, operation, changes, *, resolution=None, feedback=()):
     journal = safe_path(root, f"inbox/transactions/{transaction_id}.json")
     record = {"state": "prepared", "operation": operation, "files": changes}
     if resolution is not None:
         record["resolution"] = resolution
+    if feedback:
+        record["feedback_events"] = feedback
     private_write(journal, json.dumps(record, ensure_ascii=False, indent=2))
     try:
         for relative, change in changes.items():
@@ -82,6 +98,10 @@ def _apply_transaction(root, mcp, transaction_id, operation, changes, *, resolut
         recover(root)
         mcp._refresh_index()
         raise
+    if feedback:
+        _flush_feedback(root, journal, record)
+        with closing(mcp.connect_db()) as conn, conn:
+            mcp.replay_memory_feedback(conn)
     return result
 
 
@@ -121,8 +141,13 @@ def recall(root, mcp, memory_id, reason):
     meta.update(status="recalled", recalled_at=today, recall_reason=reason, updated_at=today)
     body = _append_lineage_bullets(body, "- Recalled: " + " ".join(reason.split()))
     relative = path.relative_to(root).as_posix()
-    changes = {relative: {"before": before, "after": mcp.markdown_with_frontmatter(meta, body)}}
-    _apply_transaction(root, mcp, f"recall-{memory_id}", "recall", changes)
+    provenance = RootProvenance(root, mcp.split_frontmatter)
+    record = record_for(meta, body, "recalled", reason, mcp.now_iso(), provenance)
+    changes = {relative: {"before": before, "after": mcp.markdown_with_frontmatter(meta, body)},
+               LEDGER: ledger_change(root, [record])}
+    transition = f"recall-{memory_id}"
+    feedback = memory_feedback.corrections(root, [memory_id], "recall", transition)
+    _apply_transaction(root, mcp, transition, "recall", changes, feedback=feedback)
     _refresh_obsidian(root, mcp, "recall")
     return {"recalled": memory_id, "path": relative, "status": "recalled",
             "recalled_at": today, "reason": reason}
@@ -144,15 +169,18 @@ def reject(root, mcp, proposal, meta, body, reason):
     rejected = dict(meta, status="rejected", rejected_at=today, updated_at=today, reject_reason=reason)
     body = body.rstrip() + f"\n\n## Rejection\n- {today}: " + " ".join(reason.split()) + "\n"
     source = proposal.relative_to(root).as_posix()
+    provenance = RootProvenance(root, mcp.split_frontmatter)
+    record = record_for(rejected, body, "rejected", reason, mcp.now_iso(), provenance)
     changes = {
         destination: {"before": None, "after": mcp.markdown_with_frontmatter(rejected, body)},
         source: {"before": proposal.read_text(encoding="utf-8"), "after": None},
+        LEDGER: ledger_change(root, [record]),
     }
     _apply_transaction(root, mcp, f"reject-{memory_id}", "reject", changes)
     return {"rejected": memory_id, "to": destination, "reason": reason}
 
 
-def approve(root,mcp,proposal,meta,body,target_dir,by):
+def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=False):
     """Apply one reviewed proposal. Caller serializes via vault_lock()."""
     clean_content(body)
     clean_content(meta.get('title',''))
@@ -177,6 +205,8 @@ def approve(root,mcp,proposal,meta,body,target_dir,by):
         event=get_event(root,mcp,project,ref,meta.get('proposed_by','codex'))
         if event.get('access')!='allow' or event.get('content_hash')!=expected:
             raise ValueError('evidence unavailable or changed')
+        if event.get("is_recall_echo"):
+            raise ValueError("RECALL_FEEDBACK_LOOP: non_independent_evidence")
     target=safe_path(root,str(target_dir.relative_to(Path(root).resolve()))+'/'+proposal.name)
     if target.exists():
         raise ValueError('approved target already exists')
@@ -193,6 +223,9 @@ def approve(root,mcp,proposal,meta,body,target_dir,by):
                   successor_path, mcp.obsidian_wikilink(successor_path, successor_id))]
     lineage = []
     changes={}
+    tombstones = []
+    inherited_refs = set()
+    provenance = RootProvenance(root, mcp.split_frontmatter)
     today=dt.date.today().isoformat()
     for ident,target in targets.items():
         relative=target['path']
@@ -218,6 +251,11 @@ def approve(root,mcp,proposal,meta,body,target_dir,by):
             old['superseded_at']=today
         if operation == 'retract':
             old['recalled_at']=today
+            tombstones.append(record_for(old, old_body, "recalled", "Retracted by " + successor_id,
+                                         mcp.now_iso(), provenance))
+        else:
+            inherited_refs.update(references(old.get("evidence_refs")))
+            inherited_refs.update(references(old.get("source_id")))
         old_body = append_lineage(old_body, backlinks)
         lineage.append((operation.capitalize(), relative, mcp.obsidian_wikilink(relative, ident)))
         changes[relative]={'before':before,'after':mcp.markdown_with_frontmatter(old,old_body)}
@@ -228,13 +266,26 @@ def approve(root,mcp,proposal,meta,body,target_dir,by):
     if targets:
         approved['supersedes']=list(targets)
         body = append_lineage(body, lineage)
+    if operation in ("merge", "supersede"):
+        approved["derived_from"] = list(dict.fromkeys([*references(meta.get("derived_from")), *targets]))
+        approved["evidence_refs"] = sorted(set(references(meta.get("evidence_refs"))) | inherited_refs)
     source=str(proposal.relative_to(Path(root).resolve()))
     if not retained:
         changes[destination]={'before':None,'after':mcp.markdown_with_frontmatter(approved,body)}
     before = proposal.read_bytes().decode("utf-8") if conflict_resolution else proposal.read_text()
     changes[source]={'before':before,'after':None}
     resolution = dict(approved_by=by, approved_at=today, successor=successor_id) if conflict_resolution else None
-    result = _apply_transaction(root, mcp, meta['id'], operation, changes, resolution=resolution)
+    if operation == "retract":
+        tombstones.append(record_for(approved, body, "recalled", "Retraction record", mcp.now_iso(), provenance))
+        changes[LEDGER] = ledger_change(root, tombstones)
+    elif not retained:
+        # Evaluate the proposal's own evidence. Inherited refs preserve lineage
+        # but cannot justify reviving another previously removed claim.
+        check_tombstones(root, mcp.split_frontmatter, meta, body, override=override_tombstone)
+    feedback = memory_feedback.lineage(mcp, meta, targets, meta["id"], operation)
+    if operation in {"supersede", "retract"}:
+        feedback += memory_feedback.corrections(root, targets, operation, successor_id)
+    result = _apply_transaction(root, mcp, meta['id'], operation, changes, resolution=resolution, feedback=feedback)
     _refresh_obsidian(root, mcp, "approval")
     return {'approved':meta['id'],'from':source,'to':successor_path,'status':approved['status'],
             'operation':operation,'indexed_total':result['total'],'similar':[]}

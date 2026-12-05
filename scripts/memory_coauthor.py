@@ -90,7 +90,7 @@ def sections(body):
             yield text[3:].strip(), line.start(), line.end()
 
 
-def proposal_parts(body):
+def proposal_parts(body, metadata=None):
     # Generated summary lines may quote a heading, so prefer the separator
     # used by the generated wrapper.
     detail = re.search(r"(?:\A|\n\n)## Detail[ \t]*\n", body)
@@ -101,7 +101,11 @@ def proposal_parts(body):
     provenance = list(re.finditer(r"^## Provenance[ \t]*\n", body, re.MULTILINE))
     if detail is not None and provenance and detail.end() <= provenance[-1].start():
         boundary = provenance[-1].start()
-        return body[detail.end():boundary].strip("\n"), body[boundary:].rstrip("\n")
+        authored = body[detail.end():boundary].strip("\n")
+        generated = memory_conflicts.render_boundaries(metadata or {})
+        if generated:
+            authored = authored.removesuffix("\n\n" + generated)
+        return authored, body[boundary:].rstrip("\n")
     return None, ""
 
 
@@ -120,7 +124,7 @@ def extract_editable_draft(kind, metadata, full_body):
         if metadata.get("promoted_proposal_id"):
             reason = "Capture already linked to a proposal."
     else:
-        detail, _ = proposal_parts(full_body)
+        detail, _ = proposal_parts(full_body, metadata)
         if detail is not None:
             body = detail
         if kind == "proposal" and operation(metadata, kind) == "keep":
@@ -146,7 +150,7 @@ def extract_editable_draft(kind, metadata, full_body):
 
 
 def render_proposal_markdown(metadata, authored_body, existing_body):
-    _, suffix = proposal_parts(existing_body)
+    _, suffix = proposal_parts(existing_body, metadata)
     if not suffix:
         headings = list(sections(existing_body))
         for name, start, _ in headings:
@@ -160,8 +164,10 @@ def render_proposal_markdown(metadata, authored_body, existing_body):
     summary = " ".join(line.strip().lstrip("#").strip() for line in authored_body.splitlines()
                        if line.strip())[:700]
     detail = authored_body.strip("\n")
-    return "\n\n".join((f"# {metadata['title']}", f"## Summary\n{summary}",
-                        f"## Detail\n{detail}", suffix)) + "\n"
+    parts = [f"# {metadata['title']}", f"## Summary\n{summary}", f"## Detail\n{detail}"]
+    if boundaries := memory_conflicts.render_boundaries(metadata):
+        parts.append(boundaries)
+    return "\n\n".join([*parts, suffix]) + "\n"
 
 
 def _read_item(root, mcp, id_or_path, *, kinds=("proposal", "capture", "canonical")):

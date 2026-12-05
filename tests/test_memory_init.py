@@ -131,7 +131,7 @@ class MemoryInitTests(unittest.TestCase):
             self.assertEqual(backup.read_bytes(), originals[path])
             self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
         for path, theme, expected in (
-            (claude, 'dark', startup.python_mcp_entry(self.root)),
+            (claude, 'dark', startup.python_mcp_entry(self.root, 'claude_code')),
             (gemini, 'light', startup.gemini_mcp_entry(self.root)),
         ):
             config = json.loads(path.read_text())
@@ -142,6 +142,7 @@ class MemoryInitTests(unittest.TestCase):
         for agent in startup.PROFILES:
             target = startup.default_target(agent, self.home)
             self.assertTrue(startup.check(self.root, target, agent)['ok'])
+            self.assertIn("memory.feedback(id=..., verdict=..., evidence=...)", target.read_text())
         hook = self.root / memory_init.HOOK
         self.assertTrue(os.access(hook, os.X_OK))
         self.assertEqual(hook.read_bytes(), (self.root / memory_init.HOOK_SOURCE).read_bytes())
@@ -320,7 +321,7 @@ class MemoryInitTests(unittest.TestCase):
                 self.assertFalse(startup.backup_path(codex).exists())
 
     def test_canonical_json_config_keeps_noncanonical_formatting(self):
-        expected = startup.python_mcp_entry(self.root)
+        expected = startup.python_mcp_entry(self.root, 'claude_code')
         original = json.dumps({'mcpServers': {'agent_memory': expected}})
         path = self.write('.claude.json', original)
         self.cli('init', '--yes', '--agents', 'claude', '--no-obsidian')
@@ -426,16 +427,44 @@ class MemoryInitTests(unittest.TestCase):
         self.assertEqual(self.cli('init')['agents'], ['antigravity'])
         self.assertEqual(list(self.cli('doctor')['checks']['client_wiring']['agents']), ['antigravity'])
 
-    def test_generated_python_mcp_registrations_complete_stdio_handshake(self):
-        self.cli('init', '--yes', '--agents', 'codex,claude', '--no-obsidian')
-        config = json.loads((self.home / '.claude.json').read_text())['mcpServers']['agent_memory']
-        request = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
-                              'params': {'protocolVersion': '2024-11-05'}}) + '\n'
-        for args in (config['args'], [*config['args'], 'serve']):
-            result = subprocess.run([sys.executable, *args], cwd=self.root, env=self.env, input=request,
-                                    capture_output=True, text=True, timeout=15)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(result.stdout)['result']['serverInfo']['name'], 'agent-memory')
+    def test_generated_mcp_registrations_start_with_registered_client_defaults(self):
+        self.cli('init', '--yes', '--agents', 'codex,claude,gemini,antigravity', '--no-obsidian')
+        codex = startup._codex_toml_entry((self.home / '.codex/config.toml').read_text())
+        configs = {'codex': codex}
+        for agent, path in (
+            ('claude_code', '.claude.json'),
+            ('gemini_cli', '.gemini/settings.json'),
+            ('antigravity', '.gemini/config/plugins/agent-memory/mcp_config.json'),
+        ):
+            configs[agent] = json.loads((self.home / path).read_text())['mcpServers']['agent_memory']
+
+        params = {'name': 'memory.search', 'arguments': {'query': 'fixture'}}
+        requests = (
+            ('initialize', {'protocolVersion': '2024-11-05'}),
+            ('tools/list', {}),
+            ('tools/call', params),
+            ('tools/call', {**params, 'arguments': {**params['arguments'], 'agent': ''}}),
+            ('tools/call', {**params, 'arguments': {**params['arguments'], 'agent': None}}),
+        )
+        payload = ''.join(json.dumps({'jsonrpc': '2.0', 'id': n, 'method': method, 'params': args}) + '\n'
+                          for n, (method, args) in enumerate(requests, 1))
+        for agent, config in configs.items():
+            with self.subTest(agent=agent):
+                self.assertEqual(config['args'][-3:], ['serve', '--default-agent', agent])
+                result = subprocess.run([config['command'], *config['args']], cwd=self.root, env=self.env,
+                                        input=payload, capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                initialize, tools, *calls = [json.loads(line)['result'] for line in result.stdout.splitlines()]
+                self.assertEqual(initialize['serverInfo']['name'], 'agent-memory')
+                search = next(item for item in tools['tools'] if item['name'] == 'memory.search')
+                self.assertEqual(search['inputSchema']['properties']['agent']['default'], agent)
+                for response in calls:
+                    self.assertEqual(json.loads(response['content'][0]['text'])['agent'], agent)
+
+        result = subprocess.run([sys.executable, str(self.root / 'bin/agent-memory-mcp')], cwd=self.root,
+                                env=self.env, input=payload, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout.splitlines()[0])['result']['serverInfo']['name'], 'agent-memory')
 
     def test_fts_probe_requires_supported_python_and_reports_missing_extension(self):
         with mock.patch.object(memory_init.sys, 'version_info', (3, 8)):
