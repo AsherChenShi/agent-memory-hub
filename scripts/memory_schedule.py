@@ -34,7 +34,7 @@ def job_lock(root,project):
 
 def tick(root,mcp,project,agent='codex',endpoint=None,model=None,backend=None):
     with job_lock(root,project):
-        current=fingerprints(read_events(root,project))
+        current=fingerprints(read_events(root,project,include_harvest=False))
         seen=set()
         for path in sorted(safe_path(root,'reports/dreams').glob('dream_*/status.json')):
             status=json.loads(path.read_text())

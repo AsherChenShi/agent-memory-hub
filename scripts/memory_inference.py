@@ -5,7 +5,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from memory_episodes import clean_content, private_write
+from memory_episodes import HARVEST_ORIGIN, clean_content, private_write
 from memory_review import scope_schema
 
 BACKENDS=('codex-task','api','local')
@@ -44,12 +44,14 @@ def load_config(root,mcp):
 
 
 def authorize_remote(mcp,snapshot,config):
+    if snapshot.get('local_harvest'):
+        raise PermissionError('local harvest snapshots stay on this machine')
     agent=mcp.load_policy().get('agents',{}).get(snapshot['agent'],{})
     if agent.get('cloud_processing') is not True:
         raise PermissionError('remote inference is not authorized for this agent')
     allowed=set(config['remote_allowed_sensitivities'])
     for event in snapshot['events']:
-        if event.get('sensitivity') not in allowed:
+        if event.get('origin') == HARVEST_ORIGIN or event.get('sensitivity') not in allowed:
             raise PermissionError('episode sensitivity does not permit remote processing')
         clean_content(event['content'])
     for memory in snapshot['memories'].values():

@@ -1295,7 +1295,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.group == "episodes":
         import memory_episodes
         try:
-            mcp = _mcp() if args.action in ("search", "get") else None
+            mcp = _mcp() if args.action in ("search", "get", "harvest", "harvest-status") else None
             result = memory_episodes.dispatch(args, ROOT, mcp)
         except (OSError, ValueError, KeyError) as exc:
             print(str(exc), file=sys.stderr)

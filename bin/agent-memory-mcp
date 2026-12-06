@@ -3279,6 +3279,11 @@ def tool_schemas() -> List[Dict[str, Any]]:
             }, "required": ["agent", "worker", "task"]},
         },
         {
+            "name": "memory.episodes_status",
+            "description": "Local episode acquisition counts. Does not return any transcript text or paths.",
+            "inputSchema": {"type": "object", "properties": {"agent": {"type": "string"}}},
+        },
+        {
             "name": "memory.dream_next",
             "description": "Prepare or resume one eligible native Codex task job. Releases only approved sensitivity classes; never proposes or approves memory.",
             "inputSchema": {"type": "object", "properties": {
@@ -3584,7 +3589,7 @@ def tool_schemas() -> List[Dict[str, Any]]:
 
 READ_TOOLS = {
     "memory.search", "memory.get", "memory.context_pack", "memory.answer", "memory.task_read",
-    "memory.navigation", "memory.episodes_search", "memory.episodes_get", "memory.dream_read",
+    "memory.navigation", "memory.episodes_search", "memory.episodes_get", "memory.episodes_status", "memory.dream_read",
     "memory.handoff_read",
 }
 
@@ -3614,6 +3619,13 @@ def dispatch_tool(name, arguments):
     if name == "memory.delegate_pack":
         return content_result(delegate_pack(arguments))
     require_agent_access(write=not isinstance(name, str) or name not in READ_TOOLS)
+    if name == "memory.episodes_status":
+        import memory_harvester
+        policy = agent_policy(arguments.get("agent", "codex"))
+        if sensitivity_rank(policy.get("max_sensitivity", "public")) < sensitivity_rank("local-private"):
+            raise PermissionError("episode status requires local memory visibility")
+        counts = memory_harvester.status(ROOT)
+        return content_result({key: counts[key] for key in ("hosts", "sessions", "events")})
     if name in {"memory.handoff_read", "memory.handoff_ack"}:
         operation = memory_handoff.read if name == "memory.handoff_read" else memory_handoff.ack
         from types import SimpleNamespace

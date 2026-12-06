@@ -19,7 +19,9 @@ _LOCK_STATE = threading.local()
 
 from secret_scan import scan_text
 
-KINDS = {'user_message','assistant_message','tool_call','tool_result'}
+KINDS = {'user_message','assistant_message','tool_call','tool_result','system_prompt'}
+HARVEST_SENSITIVITY = 'local-private'
+HARVEST_ORIGIN = 'local-harvest'
 LEVELS = {'public':0,'project-public':1,'local-private':2,'confidential':3,'secret':4}
 AGENT_ALIASES = {
     'claude-code': 'claude_code',
@@ -103,6 +105,15 @@ def clean_content(value):
         raise ValueError('access-bearing URL refused; sanitize locally first')
     return value
 
+
+def harvest_content(value):
+    # Retain exact technical text and entropy-heavy hashes. Credentials remain in the host log.
+    if (not isinstance(value, str)
+            or scan_text(value, source='harvest', include_entropy=False)
+            or re.search(r'https?://[^\s]*(?:\w+:[^\s/@]+@|[?&](?:token|key|password|secret|signature|auth|access_token)=)', value, re.I)):
+        raise ValueError('credential-bearing harvest event')
+    return value
+
 def safe_path(root,relative):
     root=Path(root).resolve()
     path=(root/relative).resolve()
@@ -149,7 +160,7 @@ def vault_lock(root):
             fcntl.flock(handle,fcntl.LOCK_UN)
 
 
-def _normalize(rows,project,sensitivity):
+def _normalize(rows,project,sensitivity,*,harvested=False,prior_calls=(),check_credentials=True):
     identifier(project)
     if sensitivity not in LEVELS or sensitivity=='secret':
         raise ValueError('invalid episode sensitivity')
@@ -171,13 +182,23 @@ def _normalize(rows,project,sensitivity):
         parsed=dt.datetime.fromisoformat(timestamp.replace('Z','+00:00'))
         if parsed.tzinfo is None:
             raise ValueError('timestamp must include timezone')
-        content=clean_content(row['content'])
+        if harvested and (sensitivity != HARVEST_SENSITIVITY or row.get('origin') != HARVEST_ORIGIN):
+            raise ValueError('invalid local harvest classification')
+        content = (harvest_content(row['content']) if check_credentials else row['content']) if harvested else clean_content(row['content'])
+        if not isinstance(content, str):
+            raise ValueError('event content must be text')
         event=dict(session_id=sid,event_id=eid,timestamp=timestamp,project=project,
                    kind=row['kind'],content=content,content_hash=digest(content),
                    sensitivity=sensitivity,scope='project')
+        if harvested:
+            event['origin'] = HARVEST_ORIGIN
+        if row['kind'] == 'system_prompt':
+            if row.get('system_prompt_hash', event['content_hash']) != event['content_hash']:
+                raise ValueError('system prompt hash mismatch')
+            event['system_prompt_hash'] = event['content_hash']
         for name in ('agent','cwd','tool_call_id','tool_name'):
             if name in row:
-                event[name]=clean_content(row[name])
+                event[name]=(harvest_content if harvested else clean_content)(row[name])
         if 'exit_code' in row:
             if row['kind']!='tool_result' or type(row['exit_code']) is not int:
                 raise ValueError('exit_code belongs to a tool_result and must be integer')
@@ -185,7 +206,7 @@ def _normalize(rows,project,sensitivity):
         normalized.append(event)
     if not normalized:
         raise ValueError('empty episode')
-    calls={e.get('tool_call_id') for e in normalized if e['kind']=='tool_call' and e.get('tool_call_id')}
+    calls=set(prior_calls) | {e.get('tool_call_id') for e in normalized if e['kind']=='tool_call' and e.get('tool_call_id')}
     for event in normalized:
         if event['kind']=='tool_result' and event.get('tool_call_id') not in calls:
             raise ValueError('tool_result must refer to a tool_call in this episode')
@@ -301,6 +322,38 @@ def _workbuddy_id(value, fallback):
         return fallback
 
 
+def workbuddy_turn(kind, row, calls, *, include_system=False):
+    tool_data = {}
+    if kind == 'message':
+        role = row.get('role')
+        roles = ('user', 'assistant', 'system', 'developer') if include_system else ('user', 'assistant')
+        if role not in roles or not (content := _workbuddy_message(row.get('content'))).strip():
+            return None
+        return (f'{role}_message' if role in ('user', 'assistant') else 'system_prompt'), content, tool_data
+    call_id = _first_field(row, 'callId', 'call_id', 'tool_call_id')
+    name = _first_field(row, 'name', 'tool_name')
+    if kind == 'function_call':
+        event_kind = 'tool_call'
+        arguments = row.get('arguments', '')
+        content = arguments if isinstance(arguments, str) else _event_json(arguments)
+        if isinstance(call_id, str) and call_id:
+            calls[call_id] = name
+    else:
+        if not isinstance(call_id, str) or call_id not in calls:
+            return None
+        event_kind = 'tool_result'
+        content = _workbuddy_output(row.get('output'))
+        name = name or calls[call_id]
+        exit_code = _first_field(row, 'exitCode', 'exit_code')
+        if type(exit_code) is int:
+            tool_data['exit_code'] = exit_code
+    if isinstance(call_id, str) and call_id:
+        tool_data['tool_call_id'] = call_id
+    if isinstance(name, str):
+        tool_data['tool_name'] = name
+    return event_kind, content, tool_data
+
+
 def _normalize_workbuddy_rows(rows, path):
     metadata = {}
     processed = []
@@ -324,35 +377,12 @@ def _normalize_workbuddy_rows(rows, path):
     used = set()
     events = []
     for line, kind, row in processed:
-        tool_data = {}
-        if kind == 'message':
-            role = row.get('role')
-            if role not in ('user', 'assistant') or not (content := _workbuddy_message(row.get('content'))).strip():
-                continue
-            event_kind = f'{role}_message'
-        else:
-            call_id = _first_field(row, 'callId', 'call_id', 'tool_call_id')
-            name = _first_field(row, 'name', 'tool_name')
-            if kind == 'function_call':
-                event_kind = 'tool_call'
-                arguments = row.get('arguments', '')
-                content = arguments if isinstance(arguments, str) else _event_json(arguments)
-                if isinstance(call_id, str) and call_id:
-                    calls[call_id] = name
-            else:
-                if not isinstance(call_id, str) or call_id not in calls:
-                    # Partial logs can start with a result whose call is unavailable.
-                    continue
-                event_kind = 'tool_result'
-                content = _workbuddy_output(row.get('output'))
-                name = name or calls[call_id]
-                exit_code = _first_field(row, 'exitCode', 'exit_code')
-                if type(exit_code) is int:
-                    tool_data['exit_code'] = exit_code
-            if isinstance(call_id, str) and call_id:
-                tool_data['tool_call_id'] = clean_content(call_id)
-            if isinstance(name, str):
-                tool_data['tool_name'] = clean_content(name)
+        parsed = workbuddy_turn(kind, row, calls)
+        if parsed is None:
+            continue
+        event_kind, content, tool_data = parsed
+        tool_data = {key: clean_content(value) if isinstance(value, str) else value
+                     for key, value in tool_data.items()}
         raw_sid = _first_field(row, *session_keys)
         if raw_sid is not None and raw_sid != sid:
             raise ValueError(f'WorkBuddy line {line} belongs to a different session')
@@ -427,18 +457,26 @@ def import_episode(root,file,project,sensitivity='local-private',*,input_format=
         private_write(target,text,overwrite=False)
     return {'session_id':session,'events':len(events),'duplicate':False,'path':relative}
 
-def read_events(root,project):
+def read_session(root, project, session):
+    path = local_path(Path(root).resolve(), f'sources/conversations/{identifier(project)}/{identifier(session)}.jsonl')
+    with path.open(encoding='utf-8') as source:
+        rows = [json.loads(line) for line in source if line.strip()]
+    if not rows:
+        raise ValueError('empty episode file')
+    harvested = rows[0].get('origin') == HARVEST_ORIGIN
+    normalized = _normalize(rows, project, rows[0]['sensitivity'], harvested=harvested, check_credentials=False)
+    if normalized != rows or rows[0]['session_id'] != session:
+        raise ValueError('episode content or metadata hash mismatch')
+    return rows
+
+
+def read_events(root,project,*,include_harvest=True):
     identifier(project)
     directory=safe_path(root,f'sources/conversations/{project}')
     events=[]
     for path in sorted(directory.glob('*.jsonl')):
-        safe_path(root,path.relative_to(Path(root).resolve()))
-        rows=[json.loads(line) for line in path.read_text(encoding='utf-8').split('\n') if line.strip()]
-        # Revalidate records read from disk, including hashes and classifications.
-        normalized=_normalize(rows,project,rows[0]['sensitivity'])
-        if normalized!=rows:
-            raise ValueError('episode content or metadata hash mismatch')
-        events.extend(rows)
+        if include_harvest or not path.stem.startswith('harvest-'):
+            events.extend(read_session(root, project, path.stem))
     return mark_recall_echoes(events)
 
 def access(mcp,event,agent):
@@ -453,6 +491,8 @@ def access(mcp,event,agent):
             return 'deny'
     if sensitivity not in LEVELS or sensitivity=='secret':
         return 'deny'
+    if event.get('origin') == HARVEST_ORIGIN:
+        return 'reference' if LEVELS.get(policy.get('max_sensitivity','public'),0) >= LEVELS[sensitivity] else 'deny'
     if LEVELS[sensitivity]>LEVELS.get(policy.get('max_sensitivity','public'),0):
         return 'reference' if policy.get('sensitive_access')=='reference_only' else 'deny'
     if sensitivity in ('local-private','confidential') and policy.get('sensitive_access')=='reference_only':
@@ -470,7 +510,11 @@ def event_view(mcp,event,agent):
 def get_event(root,mcp,project,ref,agent='codex'):
     session,event=ref.split(':',1)
     identifier(session);identifier(event)
-    for item in read_events(root,project):
+    try:
+        rows = read_session(root, project, session)
+    except FileNotFoundError as error:
+        raise KeyError('evidence event not found') from error
+    for item in mark_recall_echoes(rows):
         if item['session_id']==session and item['event_id']==event:
             view=event_view(mcp,item,agent)
             if view is None:
@@ -512,12 +556,20 @@ def add_parser(groups):
     normalize.add_argument('--format', choices=('workbuddy',), default='workbuddy')
     normalize.add_argument('--file', required=True)
     normalize.add_argument('--out', help='Write JSONL to a new file instead of stdout')
+    harvest = sub.add_parser('harvest', help='Incrementally import episode evidence from local agent logs')
+    harvest.add_argument('--limit', type=int, help='Maximum changed files per host')
+    sub.add_parser('harvest-status', help='Show local acquisition counts without transcript text')
     for command in ('search','get'):
         p=sub.add_parser(command)
         p.add_argument('--project',required=True);p.add_argument('--agent',default='codex')
         p.add_argument('--query' if command=='search' else '--ref',required=True)
 
 def dispatch(args,root,mcp):
+    if args.action in ('harvest', 'harvest-status'):
+        import memory_harvester
+        mcp.require_agent_access(write=args.action == 'harvest')
+        return (memory_harvester.harvest(root, mcp, limit=args.limit) if args.action == 'harvest'
+                else memory_harvester.status(root))
     if args.action=='import':
         return import_episode(root,args.file,args.project,args.sensitivity,input_format=args.format)
     if args.action == 'normalize':

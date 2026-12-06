@@ -14,9 +14,9 @@ Deep command reference for the Memory Hub. For the high-level map see
 ```bash
 bin/agent-memory-mcp index
 bin/agent-memory-mcp search "SQLite FTS5" --agent codex
-bin/agent-memory-mcp get project_ai_security_rules --agent codex
+bin/agent-memory-mcp get project_example_rules --agent codex
 bin/agent-memory-mcp context-pack --task "Update AI Security architecture docs" \
-  --cwd "/path/to/your-project" --agent codex
+  --cwd "/work/example-project" --agent codex
 bin/agent-memory-mcp answer "SQLite FTS5" --agent codex
 ```
 
@@ -53,6 +53,22 @@ Reload the client after sync. The MCP server defaults to the shared
 local recall with a seven-second timeout and injects a pack only when it adds
 new source IDs. The cache contains a prompt hash and source IDs, with no raw
 prompt text. Skips and failures emit zero bytes, as required by WorkBuddy AI 5.7.6.
+
+### Harvest local agent episodes
+
+`bin/agent-memory-cli episodes harvest --limit 8` processes up to eight changed files
+per host across Antigravity, Codex, Claude Code, WorkBuddy and WorkBuddy AI. Omit
+`--limit` to process the full backlog. The collector records local file offsets and
+detects replacements. `episodes harvest-status` reports counts and project attribution.
+Normalized events and cursors are owner-readable local runtime files. Imported text
+preserves technical detail. Rows with detected credentials stay in the host log.
+`system_prompt` events carry a SHA-256 content hash. MCP episode retrieval exposes
+references for harvested events.
+
+`bin/agent-memory-cli dream plan-local` writes review drafts from failed commands and
+their successful retries or repeated user decisions. Every change cites episode events.
+The command prints counts and run IDs. Use `dream show <run_id>` to review locally.
+The native model receives only separately authorized evidence.
 
 ### Import a selected WorkBuddy session
 

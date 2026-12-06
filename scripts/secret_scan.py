@@ -125,7 +125,7 @@ def is_allowlisted(value: str) -> bool:
     return any(needle.lower() in lowered for needle in ALLOWLIST_SUBSTRINGS)
 
 
-def scan_text(text: str, source: str = "<text>") -> List[dict]:
+def scan_text(text: str, source: str = "<text>", *, include_entropy: bool = True) -> List[dict]:
     """Scan text for secret indicators. Returns list of findings.
 
     Runs on every file regardless of any `sensitivity:` label — a
@@ -168,6 +168,8 @@ def scan_text(text: str, source: str = "<text>") -> List[dict]:
             })
 
     # Layer 3: high-entropy strings (most false-positive prone — last)
+    if not include_entropy:
+        return findings
     for line_no, line in enumerate(lines, 1):
         for m in HIGH_ENTROPY_CANDIDATE.finditer(line):
             value = m.group(0)

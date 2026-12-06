@@ -43,10 +43,10 @@ def next_job(root,mcp,project=None,agent='codex'):
         runs=[]
         for path in safe_path(root,'reports/dreams').glob('dream_*/status.json'):
             status=json.loads(path.read_text())
-            if status.get('agent')==agent:
+            if status.get('agent')==agent and not status.get('case_keys'):
                 runs.append((path.parent.name,status))
         for name in projects:
-            all_events=read_events(root,name)
+            all_events=read_events(root,name,include_harvest=False)
             grouped={}
             for event in all_events:
                 grouped.setdefault(event['session_id'],[]).append(event)
