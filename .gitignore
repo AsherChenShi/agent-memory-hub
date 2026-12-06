@@ -91,3 +91,17 @@ reports/native-task-acceptance.json
 
 # Downloaded public benchmark datasets stay local.
 evals/datasets/cache/
+
+# All vault content and generated state stays outside the published tree.
+/wiki/
+/inbox/
+/sources/
+/indexes/
+/reports/
+/captures/
+/logs/
+/writing/
+/dist/
+/.amh-install
+/.agents/
+/DESIGN.md

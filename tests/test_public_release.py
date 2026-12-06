@@ -21,8 +21,13 @@ class PublicReleaseTests(unittest.TestCase):
         self.assertEqual(self.check_file('README.md', '/' + 'Users' + '/someone/project'), [('README.md', 'absolute-home-path')])
 
     def test_blocks_new_memories_and_captured_sources(self):
-        for relative, rule in [('wiki/nodes/new.md', 'unreviewed-memory'), ('sources/web/article.md', 'private-runtime-data'), ('projects/private/overview.md', 'personal-project')]:
+        for relative, rule in [('wiki/nodes/new.md', 'private-runtime-data'), ('sources/web/article.md', 'private-runtime-data'), ('projects/private/overview.md', 'personal-project')]:
             self.assertIn((relative, rule), self.check_file(relative, 'ordinary text'))
+
+    def test_blocks_runtime_placeholders_and_private_design(self):
+        for relative in ('inbox/.gitkeep', 'indexes/vectors/.gitkeep', 'reports/.gitkeep',
+                         '.agents/rules/one.md', 'DESIGN.md', 'dist/release.zip'):
+            self.assertIn((relative, 'private-runtime-data'), self.check_file(relative, 'placeholder'))
 
     def test_blocks_profiles_and_real_email(self):
         self.assertIn(('profile/user.md', 'personal-profile'), self.check_file('profile/user.md', 'real profile'))

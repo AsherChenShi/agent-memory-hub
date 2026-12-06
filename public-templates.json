@@ -1,12 +1,12 @@
 {
   "agents/registry.md": "3e71857846919180ea1b6ee43d5494f1f2aac469f7a1878520501ccd07937f98",
-  "exports/antigravity/AGENTS.md": "a9c365bbc4790509d9f87031bb91c1978795e615ea54d487470ff1874b38714c",
-  "exports/claude/CLAUDE.md": "7620a0b0fccdada484828f3b78347cacb28d845257798e0d28dea52de4709b29",
-  "exports/codex/AGENTS.md": "ccd128a179e53cf0b102f37ecd91e02668d894b214e7627059a35341cc7070df",
-  "exports/gemini/GEMINI.md": "8a8478e497c000d9d7aa8d35d8f6f527f57868606ec160def59b4402b1a66bfe",
+  "exports/antigravity/AGENTS.md": "1061f8d7f91f173965a01cafed5509944903f6d143396a5fb18dff196955cb01",
+  "exports/claude/CLAUDE.md": "5b8b97c459d7ec8453eae9cadde6f48e6d475e5990118db7322a3df0e5543209",
+  "exports/codex/AGENTS.md": "9cc517e0b132f95a9e58bb7464623bfae5155a513d99af28a4d7e568d0c95517",
+  "exports/gemini/GEMINI.md": "a1481b5690ebe4c563be8763133ffbfbc4018e1a905a770324462e11ebcf462f",
   "exports/hermes/HERMES.md": "b3d03cf8ca8d342bec1701eda69f7ef6eb986f4ef98fb900bc7046b33c3b3696",
   "exports/openclaw/MEMORY.md": "7108d1a7517f0ed869d55c053d1742d9fbfc34c883826458e11b09eaa46db38f",
-  "exports/workbuddy/AGENTS.md": "a5f7b7056c5663e54898aa4af42a6ec2c8c0c461bc36ea07029fc7e31cf654bb",
+  "exports/workbuddy/AGENTS.md": "58e5e58bfc5713855f2001a4187c4e71d23940b2dfd950f401e1b18b22db2e6d",
   "gateway/trusted-users.local.example.yaml": "31cbfaa1da25bc50b614db98fcc38992e989a0d4e9ef988fca70913d75228dc1",
   "gateway/trusted-users.yaml": "fd0ffad6069aa0fa57fac5c81e47321d174f9560d8a648a320adb0639c4ee757",
   "profile/communication.md": "b275d2013303e583413988aeb55eedc9676b64514b541550ea05b8d52aa06e9b",
@@ -17,11 +17,5 @@
   "projects/example-project/overview.md": "eb20eca6446455db83b900522a1595a60795efd4ab88af05f0efd71481e08c90",
   "projects/example-project/pitfalls.md": "b0b0f689be4fd829d3c7b35604d2a8609ab3764c1ee996a85e23d161b5457269",
   "projects/example-project/rules.md": "74ffbeb33c50939f87a5532059aa82c91d46cdf361474bf6a1c8523ceb0012b0",
-  "secrets/devices.yaml": "271dcd122f2bab2059956f6d3b2634cbdeef8e17dcd2510286cf5b064d0255b3",
-  "wiki/nodes/prop_20260620T180920_16130c54.md": "28c11b46d947c2f31f7601aef14e43f0eb69aa8ec3821725a10d76addf5073f1",
-  "wiki/nodes/prop_20260620T202300_c0ebea83.md": "49a15d8c819c056365ba3deba4326697e3c2f5fe937fe324e41c42ca7b0e762b",
-  "wiki/pitfalls/prop_20260620T171436_371cccac.md": "83d5f2e0146e960ab2911e226fa88b1c5c67b7991e18090b82a94d8a2847664f",
-  "wiki/pitfalls/prop_20260620T180915_ea938f35.md": "9bbb4168ef666d81c38bb46e9aa162a8739c4955277857d44bceedf59afc8604",
-  "wiki/pitfalls/prop_20260620T205836_1a869eda.md": "33fe400c245606b5e433ac3f3df19d4fd4f62f4bf22d80ab57208e09286f059b",
-  "wiki/runbooks/prop_20260620T210713_9c347c7e.md": "ac5340d768b068efd699c45c0ecae564b74f3bedb940a081a6b1832b079d4d39"
+  "secrets/devices.yaml": "271dcd122f2bab2059956f6d3b2634cbdeef8e17dcd2510286cf5b064d0255b3"
 }

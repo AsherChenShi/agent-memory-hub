@@ -7,13 +7,9 @@ from pathlib import Path
 import re
 import subprocess
 
-PUBLIC_WIKI = {
-    'wiki/nodes/prop_20260620T180920_16130c54.md',
-    'wiki/nodes/prop_20260620T202300_c0ebea83.md',
-    'wiki/pitfalls/prop_20260620T171436_371cccac.md',
-    'wiki/pitfalls/prop_20260620T180915_ea938f35.md',
-    'wiki/pitfalls/prop_20260620T205836_1a869eda.md',
-    'wiki/runbooks/prop_20260620T210713_9c347c7e.md',
+PRIVATE_ROOTS = {
+    '.agents', 'DESIGN.md', 'captures', 'dist', 'inbox', 'indexes',
+    'logs', 'reports', 'sources', 'wiki', 'writing',
 }
 HOME_PATH = re.compile(r'/(?:Users|home)/[^/\s\x22\x27`]+')
 EMAIL = re.compile(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}')
@@ -45,10 +41,8 @@ def check_paths(root, paths, deny=()):
         if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
             findings.append((relative, 'external-or-symbolic-path'))
             continue
-        if relative.startswith(('sources/', 'captures/', 'inbox/', 'reports/', 'logs/', 'indexes/')) and path.name != '.gitkeep':
+        if Path(relative).parts[0] in PRIVATE_ROOTS:
             findings.append((relative, 'private-runtime-data'))
-        if relative.startswith('wiki/') and relative not in PUBLIC_WIKI and path.name != '.gitkeep':
-            findings.append((relative, 'unreviewed-memory'))
         if relative.startswith('projects/') and not relative.startswith(('projects/example-project/', 'projects/agent-memory-hub/')):
             findings.append((relative, 'personal-project'))
         if _is_allowed_binary_asset(relative, path):
@@ -86,13 +80,19 @@ def check_templates(root, manifest, paths=()):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--deny-file', type=Path)
+    parser.add_argument('--snapshot', action='store_true', help='Audit an extracted Git archive')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     deny = json.loads(args.deny_file.read_text()) if args.deny_file else []
     if not isinstance(deny, list) or not all(isinstance(value, str) for value in deny):
         raise SystemExit('Invalid local deny list')
-    raw = subprocess.check_output(['git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'], cwd=root)
-    paths = sorted(set(p for p in raw.decode().split('\0') if p))
+    if args.snapshot:
+        paths = sorted(p.relative_to(root).as_posix()
+                       for p in root.rglob('*') if p.is_file() or p.is_symlink())
+    else:
+        raw = subprocess.check_output(
+            ['git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'], cwd=root)
+        paths = sorted(set(p for p in raw.decode().split('\0') if p))
     manifest = json.loads((root / 'public-templates.json').read_text())
     findings = check_paths(root, paths, deny) + check_templates(root, manifest, paths)
     for path, rule in findings:

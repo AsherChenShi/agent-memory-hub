@@ -109,6 +109,10 @@ required_files = %w[
   evals/security-tests.yaml
 ]
 
+check("portable vault initializes runtime directories") do
+  run("python3", File.join(ROOT, "scripts", "initialize_layout.py"))
+end if CI
+
 check("required directories exist") do
   missing = required_dirs.reject { |dir| Dir.exist?(File.join(ROOT, dir)) }
   assert(missing.empty?, "missing dirs: #{missing.join(', ')}")
