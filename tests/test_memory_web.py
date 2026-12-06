@@ -134,6 +134,48 @@ class WebConsoleTests(unittest.TestCase):
                                return_value=mock.Mock(is_loopback=False)):
             self.assertEqual(403, self.request("/api/bootstrap")[0])
 
+    def test_dreaming_review_is_fresh_private_and_read_only(self):
+        result = self.launch()
+        self.assertEqual({"runs": [], "count": 0, "unavailable": 0}, result["dreaming"])
+        run = "dream_20261206T020845_0123abcd"
+        folder = f"reports/dreams/{run}"
+        event = {"session_id": "session", "event_id": "event", "kind": "tool_result",
+                 "content": "Private transcript sentinel"}
+        snapshot = json.dumps({"project": "demo", "events": [event], "memories": {}})
+        change = {"operation": "create", "target_ids": [], "type": "pitfall", "title": "Verify a retry",
+                  "claim": "The repeated verification passed.", "reason": "The tool result records the exit code.",
+                  "applicability": "The sampled session only.", "verification_kind": "tool_observed",
+                  "evidence_refs": ["session:event"]}
+        plan = json.dumps({"changes": [change, change]})
+        self.write(f"{folder}/input.json", snapshot)
+        file = self.write(f"{folder}/plan.json", plan)
+        status = self.write(f"{folder}/status.json", json.dumps({
+            "state": "analyzed", "input_hash": digest(snapshot), "plan_hash": digest(plan),
+            "proposed_ids": {"1": "prop_existing"},
+        }))
+        self.write("reports/dreams/dream_20261206T020846_0123abcd/status.json", '{"state":"prepared"}')
+        code, result, headers = self.request("/api/bootstrap")
+        self.assertEqual(200, code)
+        self.assertEqual("no-store", headers["Cache-Control"])
+        review = result["dreaming"]
+        self.assertEqual({"runs": [{"run_id": run, "project": "demo", "changes": [{"number": 2, **change}]}],
+                          "count": 1, "unavailable": 0}, review)
+        self.assertNotIn(event["content"], json.dumps(result))
+        self.assertEqual([], result["proposals"])
+        self.assertEqual(plan, file.read_text())
+        self.assertEqual("prop_existing", json.loads(status.read_text())["proposed_ids"]["1"])
+        self.assertEqual(404, self.request("/" + folder + "/input.json")[0])
+        self.assertEqual(403, self.request("/api/bootstrap", headers={"Cookie": ""})[0])
+
+        outside = self.root / "outside-plan.json"
+        outside.write_text(plan)
+        file.unlink()
+        file.symlink_to(outside)
+        self.assertEqual({"runs": [], "count": 0, "unavailable": 1}, self.ok("/api/bootstrap")["dreaming"])
+        file.unlink()
+        file.write_text(plan + " ")
+        self.assertEqual({"runs": [], "count": 0, "unavailable": 1}, self.ok("/api/bootstrap")["dreaming"])
+
     def test_note_path_allowlist_and_outbound_symlink(self):
         self.launch()
         external = self.root.parent / "external.md"

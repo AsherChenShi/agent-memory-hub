@@ -7,10 +7,11 @@ const app = import("../web/app.js");
 const graph = import("../web/graph.js");
 const studio = import("../web/studio.js");
 
-test("all ten console modules have unique navigation and route IDs", async () => {
+test("all console modules have unique navigation and route IDs", async () => {
     const {TABS} = await app;
     assert.deepEqual(new Set(TABS.map(([id]) => id)), new Set([
         "overview", "review", "health", "graph", "debugger", "conflicts", "exposure", "active", "timeline", "workboard",
+        "dreaming",
     ]));
     for (const [, , zh, en] of TABS) {
         assert.ok(zh);

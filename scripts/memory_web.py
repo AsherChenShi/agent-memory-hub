@@ -20,6 +20,7 @@ import webbrowser
 import memory_changes
 import memory_coauthor
 import memory_conflicts
+import memory_dream
 import memory_evolve
 import memory_feedback
 import memory_handoff
@@ -122,8 +123,9 @@ class Console:
         with vault_lock(self.root):
             snapshot = memory_obsidian.data(self.root, self.mcp, self.approval_target, include_graph=True)
             workboard = self.workboard({"action": "list"})
+            dreaming = memory_dream.pending_review(self.root)
         return {
-            **snapshot, "workboard": workboard,
+            **snapshot, "workboard": workboard, "dreaming": dreaming,
             "server": {
                 "version": 1, "locale": "zh", "loopback": True,
                 "sensitivities": list(self.mcp.SENSITIVITY_ORDER),

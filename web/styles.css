@@ -962,3 +962,5 @@ dialog::backdrop { background: rgba(6, 10, 18, 0.62); backdrop-filter: blur(3px)
 @media (max-width: 900px) {
   .graph-node-card { position: static; width: auto; max-height: 160px; margin: 8px; }
 }
+
+.dream-review { overflow-wrap: anywhere; }

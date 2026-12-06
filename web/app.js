@@ -4,6 +4,7 @@ import {diffView, openStudio} from "./studio.js";
 export const TABS = [
     ["overview", "◈", "总览驾驶舱", "Overview"], ["health", "◷", "健康与维护", "Health & maintenance"],
     ["review", "▤", "待审审批台", "Review inbox"], ["conflicts", "⇄", "冲突裁决台", "Conflicts"],
+    ["dreaming", "◇", "Dreaming 待审", "Dreaming review"],
     ["graph", "◎", "知识图谱与血缘", "Knowledge graph"], ["active", "▱", "正式记忆库", "Canonical memory"],
     ["timeline", "↝", "演化时间线", "Timeline"], ["debugger", "⌘", "召回调试台", "Recall debugger"],
     ["exposure", "◉", "Agent 暴露面", "Agent exposure"], ["workboard", "⊞", "临时任务工作板", "Task workboard"],
@@ -342,6 +343,7 @@ function nav() {
         node.dataset.tab = id;
         if (id === state.tab) node.setAttribute("aria-current", "page");
         const count = id === "review" ? state.data?.counts.proposals + state.data?.counts.captures :
+            id === "dreaming" ? state.data?.dreaming?.count :
             id === "conflicts" ? state.data?.conflicts.length : 0;
         if (count) node.append(el("span", count, "nav-count"));
         navigation.append(node);
@@ -1269,7 +1271,50 @@ async function studio(item, entry) {
     });
 }
 
+function dreaming(main, {dreaming: review}) {
+    if (!review) {
+        empty(main, "请刷新以读取 Dreaming 待审草案。");
+        return;
+    }
+    if (review.unavailable) {
+        main.append(el("p", `有 ${review.unavailable} 份计划无法读取或校验。`, "banner error"));
+    }
+    if (!review.count) {
+        empty(main, "当前没有待审的 Dreaming 候选。");
+        return;
+    }
+    const operations = {create: "新增", supersede: "替代", merge: "合并", retract: "撤回"};
+    main.append(el("p", `${review.runs.length} 份待审计划 · ${review.count} 条候选`, "muted"));
+    for (const run of review.runs) {
+        const panel = section(run.project, main, "dream-review");
+        panel.append(el("p", run.run_id, "metadata"));
+        const list = el("div", "", "stack");
+        for (const change of run.changes) {
+            const item = el("details", "", "card");
+            const body = el("div", "", "stack");
+            body.append(
+                el("p", operations[change.operation], "metadata"),
+                el("p", change.claim),
+                el("p", "提炼依据：" + change.reason),
+                el("p", "适用范围：" + change.applicability),
+            );
+            if (change.target_ids.length) body.append(el("p", "关联记忆：" + change.target_ids.join("、")));
+            const refs = el("ul");
+            for (const ref of change.evidence_refs) {
+                const row = el("li");
+                row.append(el("code", ref));
+                refs.append(row);
+            }
+            body.append(el("p", "证据引用", "metadata"), refs);
+            item.append(el("summary", `${change.number}. ${change.title}`), body);
+            list.append(item);
+        }
+        panel.append(list);
+    }
+}
+
 const pages = {
+    dreaming,
     overview, review, health, debugger: renderDebugger, conflicts, exposure, active, timeline, workboard,
     graph: (main, data) => { disposeGraph = mountGraph(main, data, ui, state.graph, inspect); },
 };

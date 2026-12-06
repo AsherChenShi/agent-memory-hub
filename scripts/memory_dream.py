@@ -18,7 +18,7 @@ import urllib.request
 
 from memory_changes import recover
 from memory_episodes import (HARVEST_ORIGIN, LEVELS, access, clean_content, digest, get_event, identifier,
-                             mark_recall_echoes, private_write, read_events, read_session, resolve_agent,
+                             local_path, mark_recall_echoes, private_write, read_events, read_session, resolve_agent,
                              safe_path, vault_lock)
 from memory_conflicts import normalize_topic_key, topic_metadata
 from memory_review import active_pool, rank_candidates, validate_scope
@@ -79,7 +79,7 @@ def snapshot_text(directory, status):
 
 def read_run(root,run_id):
     directory=run_dir(root,run_id)
-    status=json.loads((directory/'status.json').read_text())
+    status=json.loads(safe_path(directory, 'status.json').read_text())
     text=snapshot_text(directory,status)
     return directory,status,json.loads(text)
 
@@ -336,11 +336,41 @@ def show(root,run_id):
     directory,status,snapshot=read_run(root,run_id)
     if status['state']!='analyzed':
         return {'run_id':run_id,'state':status['state']}
-    text=(directory/'plan.json').read_text()
+    text=safe_path(directory, 'plan.json').read_text()
     if digest(text)!=status['plan_hash']:
         raise ValueError('dream plan changed since analysis')
     return {'run_id':run_id,'project':snapshot['project'],
             'changes':validate(snapshot,json.loads(text),verify_evidence=False)['changes']}
+
+
+def pending_review(root):
+    """Return validated plan changes for the local owner's review queue."""
+    runs, unavailable = [], 0
+    try:
+        folder = local_path(Path(root).resolve(), 'reports/dreams')
+    except (ValueError, RuntimeError):
+        return {'runs': [], 'count': 0, 'unavailable': 1}
+    for entry in sorted(folder.glob('dream_*'), reverse=True):
+        if not re.fullmatch(r'dream_\d{8}T\d{6}_[0-9a-f]{8}', entry.name):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            status = json.loads(safe_path(entry, 'status.json').read_text())
+            if status['state'] != 'analyzed':
+                continue
+            plan = show(root, entry.name)
+            proposed = status.get('proposed_ids', {})
+            if not isinstance(proposed, dict):
+                raise ValueError('invalid proposed IDs')
+            changes = [{'number': n, **change} for n, change in enumerate(plan['changes'], 1)
+                       if str(n) not in proposed]
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+            unavailable += 1
+            continue
+        if changes:
+            runs.append({**plan, 'changes': changes})
+    return {'runs': runs, 'count': sum(len(run['changes']) for run in runs), 'unavailable': unavailable}
 
 
 def local_changes(events):
