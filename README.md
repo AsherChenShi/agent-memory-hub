@@ -17,6 +17,14 @@ MCP                 = universal bridge  (20 tools · stdio NDJSON + Content-Leng
 SQLite FTS5         = derived index     (rebuildable anytime; never source of truth)
 ```
 
+## Install the trial
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AsherChenShi/agent-memory-hub/main/install.sh | bash
+```
+
+[Quickstart](docs/quickstart.md) · [Offline packages](https://github.com/AsherChenShi/agent-memory-hub/releases/latest)
+
 ## 30-Second Walkthrough
 
 ![Agent Memory Hub 30-second demo](docs/assets/demo.gif)
@@ -112,7 +120,7 @@ See [`docs/secret-manager-recipes.md`](docs/secret-manager-recipes.md).
 
 ![Dreaming Pipeline](docs/assets/dreaming.svg)
 
-- **Explicit evidence only:** No background transcript harvester. Sessions are explicitly imported as normalized JSONL (`episodes import`) with SHA-256 hashes and secret/URL scanning.
+- **Local evidence:** Import selected session JSONL explicitly, or opt into local multi-host harvesting with `episodes harvest`. Harvested transcripts stay local. A local Dreaming pass creates review drafts.
 - **Strict remote boundary:** Remote analysis (`memory.dream_next` / `read` / `refine` / `submit`) requires explicit `cloud_processing: true` on the agent policy and releases only `public` / `project-public` inputs (bounded ≤ 96 KB). Optional API or loopback local-model backends are configured via [`policies/inference.yaml`](policies/inference.yaml).
 - **Atomic recovery:** Approved corrections run under `vault_lock` with target file-hash verification and a rollback journal (`inbox/transactions/`).
 

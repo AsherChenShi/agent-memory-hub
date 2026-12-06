@@ -1,0 +1,34 @@
+name: Trial packages
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate tagged source and build archives
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          python3 scripts/check_public_release.py
+          bash scripts/build_release_package.sh "$VERSION"
+          python3 -m unittest discover -s tests -p test_trial_install.py -v
+      - name: Publish archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          gh release create "$VERSION" --verify-tag --generate-notes \
+            --title "Agent Memory Hub $VERSION" \
+            "dist/agent-memory-hub-$VERSION.tar.gz" "dist/agent-memory-hub-$VERSION.zip"

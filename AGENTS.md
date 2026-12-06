@@ -70,7 +70,8 @@ have yet.
 ## Experience Archiving / Durable Learning Checkpoint
 
 The core loop: **recall at the start, archive (only with my confirmation) at the
-end.** Deliberately lightweight — no session harvester, no auto-writes to `wiki/`.
+end.** Explicit episode imports and opt-in local harvesting supply evidence.
+Dreaming creates review drafts for human approval. Harvested transcripts stay local.
 
 ### Reading context (recall)
 - **Non-trivial task start:** call `memory.context_pack` (task, cwd, agent;

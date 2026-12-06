@@ -64,3 +64,6 @@ jobs:
 
       - name: WeChat OpenClaw hook tests (Node)
         run: node --test tests/test_openclaw_wechat.mjs
+
+      - name: Web console, knowledge graph and Obsidian (Node)
+        run: node --test tests/test_web_console.cjs tests/test_coala_graph.cjs tests/test_obsidian_plugin.cjs

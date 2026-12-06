@@ -71,13 +71,13 @@ class DelegationTests(unittest.TestCase):
         (self.root / "internal").symlink_to(self.root / "indexes", target_is_directory=True)
         valid = self.root / "indexes/memory.sqlite"
         for path in ("indexes/memory.sqlite", valid):
-            self.assertEqual(valid, self.mcp.local_path(self.root, path))
+            self.assertEqual(valid, self.mcp.memory_overlay.local_path(self.root, path))
         for path in (outside / "note.md", "../outside/note.md", "indexes/../note.md"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "stay inside"):
-                self.mcp.local_path(self.root, path)
+                self.mcp.memory_overlay.local_path(self.root, path)
         for path in ("external/note.md", "internal/note.md"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "symbolic links"):
-                self.mcp.local_path(self.root, path)
+                self.mcp.memory_overlay.local_path(self.root, path)
 
     def test_capture_and_index_reject_external_symlinks(self):
         outside = self.root.parent / "outside"

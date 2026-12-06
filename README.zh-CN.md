@@ -17,6 +17,14 @@ MCP 协议            = 跨端统一接口   （20 个标准工具 · stdio NDJS
 SQLite FTS5         = 派生检索索引   （随时可删可重建，绝非唯一真相）
 ```
 
+## 安装试用
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AsherChenShi/agent-memory-hub/main/install.sh | bash
+```
+
+[三步试用指南](docs/quickstart.md) · [离线安装包](https://github.com/AsherChenShi/agent-memory-hub/releases/latest)
+
 ## 30 秒终端演示
 
 ![Agent Memory Hub 30 秒演示](docs/assets/demo.gif)
@@ -112,7 +120,7 @@ bin/agent-memory-cli secrets check
 
 ![Dreaming 治理流程图](docs/assets/dreaming.zh-CN.svg)
 
-- **仅限显式会话证据：** 无后台静默聊天采集器。所有会话须经规范化 JSONL 显式导入（`episodes import`），并校验 SHA-256 哈希、密钥与含令牌 URL。
+- **本机会话证据：** 可通过 `episodes import` 导入选定会话，或按需运行 `episodes harvest` 增量采集多宿主会话。采集原文留在本机，Dreaming 生成待审草案。
 - **严格的远程出站边界：** 远程分析（`memory.dream_next` / `read` / `refine` / `submit`）要求对应 Agent 策略显式开启 `cloud_processing: true`，且仅释放 `public` / `project-public` 级材料（单次快照上限 ≤ 96 KB）。可选 API 或本机回环（loopback）模型后端通过 [`policies/inference.yaml`](policies/inference.yaml) 配置。
 - **原子更新与崩溃回滚：** 审批纠错在 `vault_lock` 文件锁下执行，更新前核验目标文件哈希，并通过事务回滚日志（`inbox/transactions/`）保障异常中断可恢复且不覆盖人工改动。
 
