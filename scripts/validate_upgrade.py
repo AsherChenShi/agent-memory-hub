@@ -26,16 +26,16 @@ def main():
     tracked=subprocess.check_output(['git','ls-files','-z'],cwd=ROOT).decode().split('\0')
     code=[p for p in tracked if p.endswith('.py')]+['bin/agent-memory-mcp','bin/agent-memory-cli']
     for path in code:
-        ast.parse((ROOT/path).read_text(),filename=path)
+        ast.parse((ROOT/path).read_text(encoding="utf-8"),filename=path)
     commands.append(('secret-scan',[sys.executable,'scripts/secret_scan.py','--quiet']+[p for p in tracked if p]))
     results=[]
     for name,command in commands:
-        p=subprocess.run(command,cwd=ROOT,env=env,capture_output=True,text=True)
-        (out/(name+'.log')).write_text(p.stdout+p.stderr)
+        p=subprocess.run(command,cwd=ROOT,env=env,capture_output=True,text=True, encoding="utf-8")
+        (out/(name+'.log')).write_text(p.stdout+p.stderr, encoding="utf-8")
         results.append({'name':name,'exit_code':p.returncode})
         print(('PASS ' if p.returncode==0 else 'FAIL ')+name,flush=True)
     report={'portable':args.portable,'checks':results,'passed':all(r['exit_code']==0 for r in results)}
-    (out/'result.json').write_text(json.dumps(report,indent=2))
+    (out/'result.json').write_text(json.dumps(report,indent=2), encoding="utf-8")
     print('Report: '+str(out))
     return 0 if report['passed'] else 1
 

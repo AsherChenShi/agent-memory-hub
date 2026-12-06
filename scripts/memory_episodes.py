@@ -149,7 +149,7 @@ def vault_lock(root):
     directory=safe_path(root,'indexes')
     directory.mkdir(parents=True,exist_ok=True)
     lock=safe_path(root,'indexes/memory-write.lock')
-    with lock.open('a') as handle:
+    with lock.open('a+b') as handle:
         fcntl.flock(handle,fcntl.LOCK_EX)
         active.add(key)
         _LOCK_STATE.active=active
@@ -451,7 +451,7 @@ def import_episode(root,file,project,sensitivity='local-private',*,input_format=
         raise ValueError('normalized episode exceeds 8 MB')
     with vault_lock(root):
         if target.exists():
-            if target.read_text()!=text:
+            if target.read_text(encoding="utf-8")!=text:
                 raise ValueError('immutable session already exists with different content')
             return {'session_id':session,'events':len(events),'duplicate':True,'path':relative}
         private_write(target,text,overwrite=False)

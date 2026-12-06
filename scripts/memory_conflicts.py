@@ -639,7 +639,7 @@ def dismissals(root):
     path = safe_path(root, DISMISSALS)
     if path != root / DISMISSALS:
         raise ValueError("conflict dismissal path cannot use symbolic links")
-    return json.loads(path.read_text()) if path.is_file() else {}
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
 
 
 def governance_groups(root, items, similarity, *, exact_groups=None, web_approval=False):

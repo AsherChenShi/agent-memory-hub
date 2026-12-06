@@ -105,3 +105,6 @@ evals/datasets/cache/
 /.amh-install
 /.agents/
 /DESIGN.md
+/Start-Agent-Memory-Hub-UI.bat
+/bin/agent-memory-cli.cmd
+/bin/agent-memory-mcp.cmd

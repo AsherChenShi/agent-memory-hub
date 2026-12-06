@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 
-from memory_episodes import clean_content, private_write, safe_path, vault_lock
+from memory_episodes import clean_content, local_path, private_write, safe_path, vault_lock
 
 MODES = ("normal", "restricted", "shutdown")
 STATE_FILE = "logs/emergency-state.json"
@@ -64,12 +64,13 @@ def set_state(root, parse_policy, mode, reason):
     with vault_lock(root):
         old = read_state(root, parse_policy)
         state = dict(mode=mode, reason=reason, updated_at=dt.datetime.now(dt.timezone.utc).isoformat())
-        path = safe_path(root, "logs") / "emergency-state.json"
+        path = local_path(Path(root), "logs") / "emergency-state.json"
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        audit = path.with_name("emergency.ndjson")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+        audit = local_path(Path(root), "logs/emergency.ndjson")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
         with os.fdopen(os.open(audit, flags, 0o600), "a", encoding="utf-8") as handle:
-            os.fchmod(handle.fileno(), 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), 0o600)
             private_write(path, json.dumps(state, ensure_ascii=False) + "\n")
             entry = {**state, "previous_mode": old["mode"], "previous_source": old["source"]}
             handle.write(json.dumps(entry, ensure_ascii=False) + "\n")

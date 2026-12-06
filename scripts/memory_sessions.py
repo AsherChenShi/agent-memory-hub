@@ -128,12 +128,12 @@ def checkpoint(root, args, detect_project):
         private_write(path, HEADER + active)
 
     result = {
-        **entry.meta, "path": str(path.relative_to(root)),
+        **entry.meta, "path": path.relative_to(root).as_posix(),
         "open_threads": len(args.thread or []), "next_steps": len(args.next or []),
         "rotated": archive is not None, "entries_bytes": size, "max_bytes": args.max_bytes,
     }
     if archive:
-        result["archive_path"] = str(archive.relative_to(root))
+        result["archive_path"] = archive.relative_to(root).as_posix()
     if (over_budget and not args.replace) or size > args.max_bytes:
         budget = f"{args.max_bytes:,}-byte"
         if args.max_bytes == DEFAULT_MAX_BYTES:
@@ -184,7 +184,7 @@ def resume(root, args, mcp):
             latest = (order, {
                 "id": entry.meta.get("id"), "created_at": entry.meta.get("created_at"),
                 "scope": entry.meta.get("scope"), "project": entry.meta.get("project") or "",
-                "agent": entry.meta.get("agent") or "", "path": str(path.relative_to(root)),
+                "agent": entry.meta.get("agent") or "", "path": path.relative_to(root).as_posix(),
                 "body": "\n\n".join(item.body for item in kept),
             })
     return latest[1] if latest else None

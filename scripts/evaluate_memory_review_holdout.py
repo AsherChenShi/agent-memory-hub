@@ -23,7 +23,7 @@ def _scenarios(fixture):
         yield case_id, case_id.rsplit("-", 1)[0], "positive", memory, query
     for case_id, condition, memory, query in fixture["scope_controls"]:
         yield case_id, "other", condition, memory, query
-    original = json.loads(ORIGINAL.read_text())
+    original = json.loads(ORIGINAL.read_text(encoding="utf-8"))
     for cases in original.values():
         for case_id, memory, query, *_ in cases:
             if case_id in REGRESSION_IDS:
@@ -36,13 +36,13 @@ def _write_memory(mcp, wiki, item_id, title, project, sensitivity="project-publi
         "type": "knowledge_node", "scope": "project" if project else "global",
         "project": project, "sensitivity": sensitivity,
     }
-    (wiki / f"{item_id}.md").write_text(mcp.markdown_with_frontmatter(meta, title))
+    (wiki / f"{item_id}.md").write_text(mcp.markdown_with_frontmatter(meta, title), encoding="utf-8")
 
 
 def evaluate():
-    fixture = json.loads(HOLDOUT.read_text())
+    fixture = json.loads(HOLDOUT.read_text(encoding="utf-8"))
     scenarios = list(_scenarios(fixture))
-    rewrites = json.loads(REWRITES.read_text())
+    rewrites = json.loads(REWRITES.read_text(encoding="utf-8"))
     assert set(rewrites) == {case_id for case_id, _, condition, _, _ in scenarios if condition == "positive"}
     mcp = load_mcp()
     with tempfile.TemporaryDirectory(prefix="memory-review-holdout-") as directory:

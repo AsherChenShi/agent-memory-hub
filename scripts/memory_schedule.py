@@ -24,7 +24,7 @@ def fingerprints(events):
 def job_lock(root,project):
     lock=safe_path(root,'indexes/dream-'+identifier(project)+'.lock')
     lock.parent.mkdir(parents=True,exist_ok=True)
-    with lock.open('a') as handle:
+    with lock.open('a+b') as handle:
         fcntl.flock(handle,fcntl.LOCK_EX)
         try:
             yield
@@ -37,7 +37,7 @@ def tick(root,mcp,project,agent='codex',endpoint=None,model=None,backend=None):
         current=fingerprints(read_events(root,project,include_harvest=False))
         seen=set()
         for path in sorted(safe_path(root,'reports/dreams').glob('dream_*/status.json')):
-            status=json.loads(path.read_text())
+            status=json.loads(path.read_text(encoding="utf-8"))
             if status.get('state')!='analyzed' or status.get('project')!=project or status.get('agent')!=agent:
                 continue
             _,_,snapshot=dream.read_run(root,path.parent.name)

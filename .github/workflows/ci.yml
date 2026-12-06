@@ -67,3 +67,40 @@ jobs:
 
       - name: Web console, knowledge graph and Obsidian (Node)
         run: node --test tests/test_web_console.cjs tests/test_coala_graph.cjs tests/test_obsidian_plugin.cjs
+
+  validate-windows:
+    name: validate (Windows PowerShell 5.1)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Windows ZIP, PowerShell parser, installation, CLI and console
+        shell: powershell
+        run: |
+          python -m unittest discover -s tests -p test_windows_install.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  publish-windows-v030:
+    name: Publish v0.3.0 Windows assets
+    if: >-
+      github.repository == 'AsherChenShi/agent-memory-hub' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      contains(github.event.head_commit.message, 'Release-Assets: windows-v0.3.0')
+    needs: [validate, validate-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, audit and update the existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/build_release_package.sh v0.3.0 "$GITHUB_SHA" dist
+          python3 scripts/build_windows_installer.py dist
+          gh release upload v0.3.0 --repo "$GITHUB_REPOSITORY" --clobber \
+            dist/agent-memory-hub-v0.3.0.tar.gz dist/agent-memory-hub-v0.3.0.zip \
+            dist/Install-Agent-Memory-Hub-Windows.zip
+          sha256sum dist/* | tee -a "$GITHUB_STEP_SUMMARY"

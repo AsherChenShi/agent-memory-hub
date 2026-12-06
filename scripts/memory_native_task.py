@@ -42,7 +42,7 @@ def next_job(root,mcp,project=None,agent='codex'):
     with job_lock(root,'native-task'):
         runs=[]
         for path in safe_path(root,'reports/dreams').glob('dream_*/status.json'):
-            status=json.loads(path.read_text())
+            status=json.loads(path.read_text(encoding="utf-8"))
             if status.get('agent')==agent and not status.get('case_keys'):
                 runs.append((path.parent.name,status))
         for name in projects:

@@ -156,8 +156,11 @@ def _signal_consumers(consumers: List[str]) -> List[Dict[str, Any]]:
         if name == "agent-memory-cli":
             results.append({"consumer": name, "action": "self_no_restart"})
             continue
+        if not hasattr(signal, "SIGHUP"):
+            results.append({"consumer": name, "action": "manual_restart"})
+            continue
         try:
-            out = subprocess.run(["pgrep", "-f", name], capture_output=True, text=True)
+            out = subprocess.run(["pgrep", "-f", name], capture_output=True, text=True, encoding="utf-8")
             pids = [p for p in out.stdout.split() if p]
             if not pids:
                 results.append({"consumer": name, "action": "not_running"})
@@ -165,7 +168,7 @@ def _signal_consumers(consumers: List[str]) -> List[Dict[str, Any]]:
             for pid in pids:
                 os.kill(int(pid), signal.SIGHUP)
             results.append({"consumer": name, "action": "sighup", "pids": pids})
-        except (ProcessLookupError, ValueError, PermissionError) as exc:
+        except (OSError, ValueError) as exc:
             results.append({"consumer": name, "action": "signal_failed", "error": str(exc)})
     return results
 
@@ -209,7 +212,7 @@ def secrets_rotate(args: argparse.Namespace) -> int:
     }
     _append_rotation_log(entry)
     _print({"rotated": args.secret_id, "consumers_signalled": signalled,
-            "log": str(ROTATION_LOG.relative_to(ROOT))})
+            "log": ROTATION_LOG.relative_to(ROOT).as_posix()})
     print("Remember to revoke the OLD value at the issuing service.", file=sys.stderr)
     return 0
 
@@ -543,7 +546,7 @@ def conflicts_command(args):
                 # Recovery can rewrite canonical files. Leave it to the existing
                 # recovery workflow when preparing a review-only resolution.
                 for journal in (ROOT / "inbox/transactions").glob("*.json"):
-                    if json.loads(journal.read_text())["state"] == "prepared":
+                    if json.loads(journal.read_text(encoding="utf-8"))["state"] == "prepared":
                         raise ValueError("recover the interrupted memory transaction before preparing a resolution")
                 mcp.require_agent_access(write=True)
                 mcp._refresh_index()
@@ -1376,4 +1379,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    if os.name == "nt":
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
     raise SystemExit(main())

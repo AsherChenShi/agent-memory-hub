@@ -73,7 +73,7 @@ def run_dir(root,run_id):
 
 def snapshot_text(directory, status):
     filename = 'input-refined.json' if 'refinement' in status else 'input.json'
-    text = safe_path(directory, filename).read_text()
+    text = safe_path(directory, filename).read_text(encoding="utf-8")
     if digest(text)!=status['input_hash']:
         raise ValueError('dream snapshot changed')
     return text
@@ -81,7 +81,7 @@ def snapshot_text(directory, status):
 
 def read_run(root,run_id):
     directory=run_dir(root,run_id)
-    status=json.loads(safe_path(directory, 'status.json').read_text())
+    status=json.loads(safe_path(directory, 'status.json').read_text(encoding="utf-8"))
     text=snapshot_text(directory,status)
     return directory,status,json.loads(text)
 
@@ -344,11 +344,11 @@ def assert_live(root,mcp,snapshot,*,allow_recalled_candidates=False):
     for ident,memory in snapshot['memories'].items():
         current = safe_path(root,memory['path'])
         if allow_recalled_candidates and ident not in live_paths and current.is_file():
-            meta, _ = mcp.split_frontmatter(current.read_text())
+            meta, _ = mcp.split_frontmatter(current.read_text(encoding="utf-8"))
             if meta.get('id') == ident and meta.get('status') == 'recalled':
                 continue
         if (live_paths.get(ident) != memory['path']
-                or digest(current.read_text()) != memory['hash']):
+                or digest(current.read_text(encoding="utf-8")) != memory['hash']):
             raise ValueError('memory changed or is no longer permitted')
 
 
@@ -385,7 +385,7 @@ def analyze(root,run_id,response=None,endpoint=None,model=None,mcp=None,backend=
 
 
 def _plan_text(directory, status):
-    text = safe_path(directory, 'plan.json').read_text()
+    text = safe_path(directory, 'plan.json').read_text(encoding="utf-8")
     if digest(text) not in {status['plan_hash'], status.get('dedup_plan_hash')}:
         raise ValueError('dream plan changed since analysis')
     return text
@@ -436,7 +436,7 @@ def pending_review(root):
         try:
             if entry.is_symlink() or not entry.is_dir():
                 continue
-            status = json.loads(safe_path(entry, 'status.json').read_text())
+            status = json.loads(safe_path(entry, 'status.json').read_text(encoding="utf-8"))
             if status['state'] != 'analyzed':
                 continue
             plan = show(root, entry.name)
@@ -496,10 +496,10 @@ def plan_local(root, mcp, project=None, *, max_projects=3):
     with job_lock(root, 'local-harvest'), vault_lock(root):
         recover(root)
         progress_file = safe_path(root, 'reports/dreams/local-harvest-progress.json')
-        progress = json.loads(progress_file.read_text()) if progress_file.exists() else {}
+        progress = json.loads(progress_file.read_text(encoding="utf-8")) if progress_file.exists() else {}
         completed = defaultdict(set)
         for file in safe_path(root, 'reports/dreams').glob('dream_*/status.json'):
-            status = json.loads(file.read_text())
+            status = json.loads(file.read_text(encoding="utf-8"))
             if status.get('case_keys') and status.get('state') == 'analyzed':
                 show(root, file.parent.name)
                 completed[status['project']].update(status['case_keys'])
@@ -597,7 +597,7 @@ def propose(root,mcp,run_id,selections,confirmed=False,*,override_tombstone=Fals
                     raise ValueError('RECALL_FEEDBACK_LOOP: non_independent_evidence')
             for target in change['target_ids']:
                 memory=snapshot['memories'][target]
-                if digest(safe_path(root,memory['path']).read_text())!=memory['hash']:
+                if digest(safe_path(root,memory['path']).read_text(encoding="utf-8"))!=memory['hash']:
                     raise ValueError('memory changed since dream snapshot')
         done=status.setdefault('proposed_ids',{})
         for n in selections:
@@ -659,7 +659,7 @@ def dispatch(args,root,mcp):
     if args.action=='prepare':
         return prepare(root,mcp,args.project,args.agent,sessions=args.session)
     if args.action=='analyze':
-        response=json.loads(Path(args.response).read_text()) if args.response else None
+        response=json.loads(Path(args.response).read_text(encoding="utf-8")) if args.response else None
         return analyze(root,args.run_id,response,args.endpoint,args.model,mcp,args.backend)
     if args.action=='show':
         return show(root,args.run_id)

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Emit WorkBuddy UserPromptSubmit context only when a pack adds new sources."""
-import fcntl
 import hashlib
 import json
 import os
@@ -12,6 +11,11 @@ import tempfile
 
 MCP_BIN = "__AGENT_MEMORY_MCP__"
 EVENT = "UserPromptSubmit"
+NO_FOLLOW = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+
+def private_mode(metadata, mode):
+    return os.name == "nt" or metadata.st_uid == os.getuid() and stat.S_IMODE(metadata.st_mode) == mode
 
 
 def sha256(value):
@@ -22,8 +26,7 @@ def state_path(session_id):
     directory = Path(tempfile.gettempdir()) / "agent-memory-workbuddy-recall"
     directory.mkdir(mode=0o700, exist_ok=True)
     metadata = directory.lstat()
-    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid()
-            or stat.S_IMODE(metadata.st_mode) != 0o700):
+    if not stat.S_ISDIR(metadata.st_mode) or not private_mode(metadata, 0o700):
         raise OSError("unsafe recall state directory")
     return directory / f"recall_{sha256(session_id)[:24]}.json"
 
@@ -31,14 +34,15 @@ def state_path(session_id):
 def load_state(path):
     if path is None:
         return {}
+    if os.name == "nt" and path.resolve() != path:
+        raise OSError("unsafe recall state file")
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | NO_FOLLOW)
     except FileNotFoundError:
         return {}
     with os.fdopen(fd, encoding="utf-8") as handle:
         metadata = os.fstat(handle.fileno())
-        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
-                or stat.S_IMODE(metadata.st_mode) != 0o600):
+        if not stat.S_ISREG(metadata.st_mode) or not private_mode(metadata, 0o600):
             raise OSError("unsafe recall state file")
         return json.load(handle)
 
@@ -59,11 +63,18 @@ def new_context(path, task_hash, content, source_ids):
     # Serialize the state update so overlapping invocations do not re-emit a
     # source or overwrite each other's additions. Never wait on a stuck hook.
     lock = path.with_suffix(".lock")
-    fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    with os.fdopen(fd, "w") as handle:
+    if os.name == "nt":
+        if lock.resolve() != lock:
+            raise OSError("unsafe recall lock")
+        sys.path.insert(0, str(Path(MCP_BIN).resolve().parents[1] / "scripts"))
+        import memory_runtime_lock as file_lock
+    else:
+        import fcntl as file_lock
+    fd = os.open(lock, os.O_WRONLY | os.O_CREAT | NO_FOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             raise OSError("unsafe recall lock")
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        file_lock.flock(handle, file_lock.LOCK_EX | file_lock.LOCK_NB)
         previous = load_state(path)
         if previous.get("last_task_sha256") == task_hash:
             return ""
@@ -85,7 +96,7 @@ def recall(payload):
     if load_state(path).get("last_task_sha256") == task_hash:
         return ""
 
-    command = [MCP_BIN, "context-pack", f"--task={task}", "--agent", "workbuddy",
+    command = [sys.executable, "-X", "utf8", MCP_BIN, "context-pack", f"--task={task}", "--agent", "workbuddy",
                "--budget-tokens", "2500", "--no-record-log"]
     cwd = payload.get("cwd")
     if isinstance(cwd, str) and cwd:
@@ -102,7 +113,7 @@ def recall(payload):
 
 def main():
     try:
-        content = recall(json.load(sys.stdin))
+        content = recall(json.load(sys.stdin.buffer))
         if content:
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": EVENT,

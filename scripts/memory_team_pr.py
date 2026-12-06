@@ -62,7 +62,7 @@ def git(vault, *args, check=True):
     # A caller can run from a hook or another worktree with Git routing variables set.
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     result = subprocess.run(["git", "-C", str(vault), *args], env=env,
-                            capture_output=True, text=True, check=False)
+                            capture_output=True, text=True, encoding="utf-8", check=False)
     if check and result.returncode:
         raise TeamError("GIT_FAILED", "Git operation failed: " + result.stderr.strip())
     return result
@@ -377,8 +377,8 @@ def commit_lock(vault):
     if Path(top).resolve() != vault or (vault / common).resolve() != git_dir:
         raise TeamError("INVALID_TARGET", "Git metadata must belong to the destination repository")
     lock = local_path(vault, ".git/team-memory-export.lock")
-    fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as handle:
+    fd = os.open(lock, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
 

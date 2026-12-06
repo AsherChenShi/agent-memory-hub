@@ -196,7 +196,7 @@ class MacOSKeychainBackend(SecretBackend):
         proc = subprocess.run(
             [cli, "find-generic-password", "-s", service, "-a", account, "-w"],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8",
         )
         if proc.returncode != 0:
             code = _classify_security_error(proc.stderr)
@@ -219,7 +219,7 @@ class MacOSKeychainBackend(SecretBackend):
         proc = subprocess.run(
             [cli, "delete-generic-password", "-s", service, "-a", account],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8",
         )
         if proc.returncode != 0:
             code = _classify_security_error(proc.stderr)
@@ -261,7 +261,7 @@ class LinuxLibsecretBackend(SecretBackend):
         proc = subprocess.run(
             [cli, "lookup", "service", service, "account", account],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8",
         )
         if proc.returncode != 0:
             code = self._classify_error(proc.stderr, proc.returncode)
@@ -280,7 +280,7 @@ class LinuxLibsecretBackend(SecretBackend):
             [cli, "store", f"--label={service} ({account})", "service", service, "account", account],
             input=secret_value,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8",
         )
         if proc.returncode != 0:
             code = self._classify_error(proc.stderr, proc.returncode)
@@ -291,7 +291,7 @@ class LinuxLibsecretBackend(SecretBackend):
         proc = subprocess.run(
             [cli, "clear", "service", service, "account", account],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8",
         )
         if proc.returncode != 0:
             code = self._classify_error(proc.stderr, proc.returncode)
@@ -341,7 +341,7 @@ class OnePasswordBackend(SecretBackend):
         proc = subprocess.run(
             [cli, "read", "--no-newline", op_ref],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8",
         )
         if proc.returncode != 0:
             code = self._classify_error(proc.stderr)

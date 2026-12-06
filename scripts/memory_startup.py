@@ -6,6 +6,7 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 import unicodedata
 from pathlib import Path
 from memory_episodes import digest, harvest_content, identifier, local_path, private_write, vault_lock
@@ -408,7 +409,8 @@ def antigravity_plugin_files(root):
             'PreInvocation': [
                 {
                     'type': 'command',
-                    'command': 'python3 ./hooks/auto_recall.py',
+                    'command': (subprocess.list2cmdline([sys.executable, '-X', 'utf8', './hooks/auto_recall.py'])
+                                if os.name == 'nt' else 'python3 ./hooks/auto_recall.py'),
                     'timeout': 10,
                 }
             ]
@@ -424,7 +426,7 @@ def antigravity_plugin_files(root):
         'import sys\n'
         'import tempfile\n'
         'from pathlib import Path\n\n'
-        f'MCP_BIN = {json.dumps(mcp_entry["command"])}\n'
+        f'MCP_BIN = {json.dumps(str(root / "bin/agent-memory-mcp"))}\n'
         'BUDGET_TOKENS = 2500\n\n\n'
         'def _state_path(conversation_id: str) -> Path:\n'
         '    base = os.environ.get("PLUGIN_DATA") or os.path.join(\n'
@@ -449,7 +451,7 @@ def antigravity_plugin_files(root):
         '        pass\n\n\n'
         'def main() -> None:\n'
         '    try:\n'
-        '        payload = json.loads(sys.stdin.read() or "{}")\n'
+        '        payload = json.loads(sys.stdin.buffer.read() or b"{}")\n'
         '    except Exception:\n'
         '        print("{}")\n'
         '        return\n\n'
@@ -470,7 +472,7 @@ def antigravity_plugin_files(root):
         '    workspace_paths = payload.get("workspacePaths") or []\n'
         '    cwd = payload.get("cwd") or (workspace_paths[0] if workspace_paths else "")\n\n'
         '    cmd = [\n'
-        '        MCP_BIN,\n'
+        '        sys.executable, "-X", "utf8", MCP_BIN,\n'
         '        "context-pack",\n'
         '        "--task", task,\n'
         '        "--agent", "antigravity",\n'
@@ -482,7 +484,7 @@ def antigravity_plugin_files(root):
         '        proc = subprocess.run(\n'
         '            cmd,\n'
         '            capture_output=True,\n'
-        '            text=True,\n'
+        '            text=True, encoding="utf-8",\n'
         '            timeout=8,\n'
         '            check=False,\n'
         '        )\n'
@@ -526,7 +528,7 @@ def antigravity_plugin_files(root):
         '        "injectSteps": [\n'
         '            {"systemMessage": {"systemMessage": msg}}\n'
         '        ]\n'
-        '    }, ensure_ascii=False))\n\n\n'
+        '    }))\n\n\n'
         'if __name__ == "__main__":\n'
         '    main()\n'
     )
@@ -604,10 +606,11 @@ def plugin_sync(root, plugin_dir=None, *, home=None, backup=False):
 
 
 def _default_agent_mcp_entry(root, agent):
-    return {
-        'command': str(Path(root).resolve() / 'bin/agent-memory-mcp'),
-        'args': ['serve', '--default-agent', agent],
-    }
+    script = str(Path(root).resolve() / 'bin/agent-memory-mcp')
+    args = ['serve', '--default-agent', agent]
+    if os.name == 'nt':
+        return {'command': sys.executable, 'args': ['-X', 'utf8', script, *args]}
+    return {'command': script, 'args': args}
 
 
 def gemini_mcp_entry(root):
@@ -616,6 +619,8 @@ def gemini_mcp_entry(root):
 
 def python_mcp_entry(root, agent='codex'):
     entry = _default_agent_mcp_entry(root, agent)
+    if os.name == 'nt':
+        return entry
     return {'command': 'python3', 'args': [entry['command'], *entry['args']]}
 
 
@@ -788,7 +793,8 @@ def _codex_mcp_update(root, before):
     start, end = CODEX_MCP_MARKERS
     # ASCII escapes for non-BMP characters are not valid TOML surrogate pairs.
     args = json.dumps(expected['args'], ensure_ascii=False).replace('\x7f', r'\u007f')
-    block = f'{start}\n[mcp_servers.agent_memory]\ncommand = "python3"\nargs = {args}\n{end}\n'
+    command = json.dumps(expected['command'], ensure_ascii=False).replace('\x7f', r'\u007f')
+    block = f'{start}\n[mcp_servers.agent_memory]\ncommand = {command}\nargs = {args}\n{end}\n'
     if parts:
         prefix, _, suffix = parts
         after = prefix + block + suffix
@@ -876,7 +882,9 @@ def workbuddy_frontmatter(text):
 
 
 def workbuddy_mcp_entry(root):
-    return {'type': 'stdio', 'command': str(Path(root).resolve() / 'bin/agent-memory-mcp'), 'args': ['serve'],
+    script = str(Path(root).resolve() / 'bin/agent-memory-mcp')
+    command, args = (sys.executable, ['-X', 'utf8', script]) if os.name == 'nt' else (script, [])
+    return {'type': 'stdio', 'command': command, 'args': [*args, 'serve'],
             'env': {'AGENT_MEMORY_DEFAULT_AGENT': 'workbuddy', 'AGENT_MEMORY_BOUND_AGENT': 'workbuddy'}}
 
 
@@ -891,6 +899,9 @@ def workbuddy_bundle_paths(config):
 
 def _workbuddy_hook_entry(path):
     value = str(path)
+    if os.name == 'nt':
+        command = subprocess.list2cmdline([sys.executable, '-X', 'utf8', value])
+        return {'type': 'command', 'command': command, 'timeout': 10}
     quoted = shlex.quote(value) if any(char in value for char in '\\`"$') else f'"{value}"'
     return {'type': 'command', 'command': f'python3 {quoted}', 'timeout': 10}
 
@@ -900,10 +911,12 @@ def _is_workbuddy_hook(entry, config):
     if not isinstance(command, str):
         return False
     try:
-        arguments = shlex.split(command)
+        arguments = shlex.split(command, posix=os.name != 'nt')
     except ValueError:
         return False
     for argument in arguments[1:]:
+        if os.name == 'nt':
+            argument = argument.strip('"')
         path = Path(argument).expanduser()
         if (config / path == config / WORKBUDDY_HOOK
                 or path.parts[-3:] == ('agent-memory', 'hooks', 'auto_recall.py')):
@@ -962,7 +975,7 @@ def _workbuddy_bundle_plan(root, config, body, *, backup=False):
     reject_symlinks(config, paths + ([backup_path(path) for path in paths] if backup else []))
     skill = (root / 'docs/startup/workbuddy-skill.md').read_text(encoding='utf-8')
     hook = (root / WORKBUDDY_HOOK_SOURCE).read_text(encoding='utf-8')
-    command = json.dumps(workbuddy_mcp_entry(root)['command'], ensure_ascii=False)
+    command = json.dumps(str(Path(root).resolve() / 'bin/agent-memory-mcp'), ensure_ascii=False)
     hook = hook.replace('"__AGENT_MEMORY_MCP__"', command)
     files = {WORKBUDDY_SKILL: skill, WORKBUDDY_HOOK: hook}
     plan = []

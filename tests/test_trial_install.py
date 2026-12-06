@@ -126,11 +126,13 @@ class TrialInstallTests(unittest.TestCase):
             else:
                 occupied.listen(1)
             result = subprocess.run(["bash", str(ROOT / "scripts/Install-Agent-Memory-Hub.command")],
-                                    cwd=self.root, env=env, capture_output=True, text=True, timeout=60)
-            match = re.search(r"控制台进程\s+(\d+)", result.stdout)
+                                    cwd=self.root, env=env, capture_output=True, timeout=60)
+            output = result.stdout.decode("utf-8")
+            match = re.search(r"控制台进程\s+(\d+)", output)
             if match:
                 self.addCleanup(os.kill, int(match[1]), signal.SIGTERM)
-            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            # Native macOS tools can emit localized diagnostics in another encoding.
+            self.assertEqual(0, result.returncode, output + result.stderr.decode("utf-8", errors="backslashreplace"))
             launch = opened.read_text().strip()
             self.assertNotIn(":8765/", launch)
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),

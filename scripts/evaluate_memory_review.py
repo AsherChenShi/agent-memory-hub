@@ -24,7 +24,7 @@ def load_mcp():
 
 
 def scenario_rows():
-    groups = json.loads(FIXTURE.read_text())
+    groups = json.loads(FIXTURE.read_text(encoding="utf-8"))
     for group, pairs in groups.items():
         for number, (ident, old, query, *subject) in enumerate(pairs):
             # Each project has several neighboring test cases. Shared background
@@ -65,7 +65,7 @@ def evaluate():
                     "sensitivity": "project-public"}
             if scope:
                 meta["review_scope"] = scope
-            (wiki / (ident + ".md")).write_text(mcp.markdown_with_frontmatter(meta, title))
+            (wiki / (ident + ".md")).write_text(mcp.markdown_with_frontmatter(meta, title), encoding="utf-8")
         for _, ident, old, _, _, project, scope in cases:
             fixture(ident, old, project, scope)
         for number, title in enumerate((

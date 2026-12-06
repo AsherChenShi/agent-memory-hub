@@ -23,7 +23,7 @@ def recover(root):
     """
     directory=safe_path(root,'inbox/transactions')
     for path in sorted(directory.glob('*.json')):
-        entry=json.loads(path.read_text())
+        entry=json.loads(path.read_text(encoding="utf-8"))
         if entry["state"] == "committed" and entry.get("feedback_events"):
             _flush_feedback(root, path, entry)
         if entry['state']!='prepared':
@@ -33,7 +33,7 @@ def recover(root):
             current = None
             if file.exists():
                 current = (file.read_bytes().decode("utf-8") if entry.get("operation") in {"renew", "web-edit"} or "resolution" in entry
-                           else file.read_text())
+                           else file.read_text(encoding="utf-8"))
             if current not in (change['before'],change['after']):
                 raise ValueError('recovery conflict; review transaction '+path.stem)
         for rel,change in entry['files'].items():
@@ -223,7 +223,7 @@ def adjudicate(root, mcp, group, action, keep, reason):
     if action == "dismiss" and keep is None:
         path = safe_path(root, DISMISSALS)
         existing = dismissals(root)
-        before = path.read_text() if path.exists() else None
+        before = path.read_text(encoding="utf-8") if path.exists() else None
         after = json.dumps({**existing, **dict.fromkeys(group["fingerprints"], audit)}, ensure_ascii=False, indent=2)
         changes = {DISMISSALS: {"before": before, "after": after}}
     elif action == "retain" and kind in {"policy_conflict", "active_overlap"} and keep in notes:
@@ -337,7 +337,7 @@ def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=Fal
             before, old, old_body = _read_conflict_target(root, mcp, ident, target, meta, topic)
         else:
             path=safe_path(root,relative)
-            before=path.read_text()
+            before=path.read_text(encoding="utf-8")
             if digest(before)!=target['hash']:
                 raise ValueError('target changed since review; re-run dreaming')
             old,old_body=mcp.split_frontmatter(before)
@@ -378,7 +378,7 @@ def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=Fal
             approved.pop(field, None)
         approved.update(semantics)
         changes[destination]={'before':None,'after':mcp.markdown_with_frontmatter(approved,body)}
-    before = proposal.read_bytes().decode("utf-8") if conflict_resolution else proposal.read_text()
+    before = proposal.read_bytes().decode("utf-8") if conflict_resolution else proposal.read_text(encoding="utf-8")
     changes[source]={'before':before,'after':None}
     resolution = dict(approved_by=by, approved_at=today, successor=successor_id) if conflict_resolution else None
     if operation == "retract":

@@ -37,7 +37,7 @@ def load_config(root,mcp):
     path=Path(root)/'policies/inference.yaml'
     if not path.exists():
         raise ValueError('missing policies/inference.yaml')
-    config=mcp.yaml_like_load(path.read_text())
+    config=mcp.yaml_like_load(path.read_text(encoding="utf-8"))
     if config.get('version')!=1 or config.get('default_backend') not in BACKENDS:
         raise ValueError('invalid inference policy')
     levels=config.get('remote_allowed_sensitivities')

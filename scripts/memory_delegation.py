@@ -10,7 +10,7 @@ import os
 import re
 import secrets
 import stat
-import tempfile
+import sys
 import time
 
 from memory_episodes import private_write, vault_lock
@@ -48,7 +48,7 @@ def key(root, *, create):
         absent = exc.code in {"SECRET_REF_UNKNOWN", "SECRET_BACKEND_MISSING"}
         unavailable_default = (exc.code == "SECRET_BACKEND_UNAVAILABLE"
                                and not os.environ.get("AGENT_MEMORY_SECRET_BACKEND")
-                               and os.uname().sysname != "Darwin")
+                               and sys.platform != "darwin")
         if not absent and not unavailable_default:
             raise ValueError("delegation secret backend could not be read") from None
     else:
@@ -60,6 +60,8 @@ def key(root, *, create):
 
 
 def local_key(root, *, create):
+    if os.name == "nt":
+        raise ValueError("local delegation keys require POSIX permissions; configure a secret backend on Windows")
     path = local_path(root, "indexes/delegation-hmac.key")
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -68,11 +70,7 @@ def local_key(root, *, create):
             raise
         with vault_lock(root):
             if not path.exists():
-                with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".pending-", suffix=".key") as handle:
-                    handle.write(secrets.token_bytes(32))
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                    os.link(handle.name, path)
+                private_write(path, secrets.token_bytes(32), overwrite=False)
         return local_key(root, create=False)
     with os.fdopen(fd, "rb") as handle:
         info = os.fstat(handle.fileno())

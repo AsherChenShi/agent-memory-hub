@@ -733,6 +733,8 @@ def token_matches(supplied, expected):
 def browser_state(root, authority):
     directory = Path.home() / ".local/state/agent-memory-hub/web"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "nt" and directory.resolve() != directory:
+        raise ValueError("console browser state cannot use symbolic links")
     info = directory.lstat()
     if (not stat.S_ISDIR(info.st_mode) or os.name == "posix" and
             (info.st_uid != os.getuid() or info.st_mode & 0o077)):
@@ -741,6 +743,8 @@ def browser_state(root, authority):
 
 
 def read_owner_file(path, size):
+    if os.name == "nt" and path.resolve() != path:
+        raise ValueError("invalid console browser state file")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags), "rb") as handle:
         info = os.fstat(handle.fileno())
@@ -765,6 +769,13 @@ def session_key(path):
 
 
 class ConsoleServer(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
     def __init__(self, host, port, console, *, assets=WEB_ROOT):
         if host not in HOSTS:
             raise ValueError("host must be 127.0.0.1, localhost or ::1")
@@ -982,12 +993,16 @@ def add_parser(groups):
 def bind(host, port, console):
     if port is not None and not 0 <= port <= 65535:
         raise ValueError("port must be from 0 to 65535")
-    try:
-        return ConsoleServer(host, DEFAULT_PORT if port is None else port, console)
-    except OSError as exc:
-        if port is not None or exc.errno not in (errno.EADDRINUSE, 10048):
-            raise
-        return ConsoleServer(host, 0, console)
+    if port is not None:
+        return ConsoleServer(host, port, console)
+    candidates = range(DEFAULT_PORT, DEFAULT_PORT + 100) if os.name == "nt" else (DEFAULT_PORT,)
+    for candidate in candidates:
+        try:
+            return ConsoleServer(host, candidate, console)
+        except OSError as exc:
+            if exc.errno not in (errno.EADDRINUSE, 10048) and getattr(exc, "winerror", None) not in (10048, 10013):
+                raise
+    return ConsoleServer(host, 0, console)
 
 
 def reopen(root, host, port, no_open):

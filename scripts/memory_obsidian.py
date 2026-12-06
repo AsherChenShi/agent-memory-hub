@@ -1170,7 +1170,7 @@ def gitignore_protected(root):
     try:
         result = subprocess.run(
             ["git", "check-ignore", "-z", "--stdin"], cwd=root,
-            input="\0".join(paths) + "\0", capture_output=True, text=True, check=False,
+            input="\0".join(paths) + "\0", capture_output=True, text=True, encoding="utf-8", check=False,
         )
     except OSError:
         return False

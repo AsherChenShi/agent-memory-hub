@@ -1,5 +1,18 @@
 # Quickstart / 试用指南
 
+## Windows 10 / 11
+
+解压 [Windows 安装包](https://github.com/AsherChenShi/agent-memory-hub/releases/download/v0.3.0/Install-Agent-Memory-Hub-Windows.zip)，双击 `Install-Agent-Memory-Hub.bat`。
+安装需要能访问 GitHub。首次运行可按提示通过 winget 安装带 SQLite FTS5 的 Python 3.10+。
+完成后浏览器会打开本地治理中心。之后双击
+`%USERPROFILE%\.agent-memory-hub\Start-Agent-Memory-Hub-UI.bat` 即可再次进入。
+同目录的 `bin` 提供 `agent-memory-cli.cmd` 和 `agent-memory-mcp.cmd`。
+
+有 Git 时安装器从 `main` 克隆，重跑时以 fast-forward 更新该 Git 安装。无 Git 时首次安装使用
+Release 源码 ZIP，重跑时刷新本地索引。Windows 的委托令牌需要配置支持的秘密后端。
+
+## macOS、Linux 和 WSL
+
 在 macOS、Linux 或 Windows WSL 中使用 Bash。需要 Python 3.9+（含 SQLite
 FTS5）。在线安装还需要 Git。基础安装只使用 Python 标准库。
 

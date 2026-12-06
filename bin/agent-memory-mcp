@@ -695,11 +695,11 @@ def resolve_wechat_output_dir(command: List[str]) -> Optional[Path]:
         result = subprocess.run(
             [
                 interpreter,
-                "-c",
+                "-X", "utf8", "-c",
                 "import os, wechat_article_to_markdown as m; print(os.path.dirname(os.path.abspath(m.__file__)))",
             ],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8",
             timeout=10,
             check=False,
         )
@@ -729,7 +729,7 @@ def fetch_wechat_article_content(url: str, timeout: int = 90) -> Optional[Dict[s
             cmd,
             cwd=str(ROOT),
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=max(timeout, 30),
             check=False,
         )
@@ -845,7 +845,7 @@ def normalize_tags(tags: Any) -> List[str]:
 
 
 def ensure_relative(path: Path) -> str:
-    return str(path.relative_to(ROOT))
+    return path.relative_to(ROOT).as_posix()
 
 
 def obsidian_wikilink(path: str, label: str) -> str:
@@ -2484,16 +2484,17 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
     if not identifier:
         raise ValueError("id_or_path is required")
     denied = {"id_or_path": identifier, "agent": agent, "access": "deny"}
-    if is_local_ui_path(Path(identifier)) or is_pack_source_path(Path(identifier)):
+    path_key = identifier.replace("\\", "/")
+    if is_local_ui_path(Path(path_key)) or is_pack_source_path(Path(path_key)):
         return denied
-    if memory_workboard.is_workboard_path(ROOT, Path(identifier)):
+    if memory_workboard.is_workboard_path(ROOT, Path(path_key)):
         return denied
 
     refresh_index()
     with memory_overlay.index(ROOT, yaml_like_load, init_db, index_file) as (team, _):
         if team is not None:
             shared = team.execute("SELECT * FROM memories WHERE id = ? OR path = ?",
-                                  (identifier, identifier)).fetchone()
+                                  (identifier, path_key)).fetchone()
             if shared is not None:
                 item = row_to_item(shared, agent, include_body=True)
                 if item is not None:
@@ -2503,7 +2504,7 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
             f"SELECT m.*, fb.helpful, fb.misleading, {feedback_projection()} FROM memories m "
             "LEFT JOIN memory_feedback fb ON fb.memory_id = m.id "
             "LEFT JOIN memory_feedback_buckets b ON b.memory_id = m.id WHERE m.id = ? OR m.path = ?",
-            (identifier, identifier),
+            (identifier, path_key),
         ).fetchone()
     if not row:
         if memory_delegation.active.get():
@@ -3357,7 +3358,7 @@ def current_git_version() -> str:
         result = subprocess.run(
             ["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8",
             check=True,
         )
         return f"git:{result.stdout.strip()}"
@@ -4142,4 +4143,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if os.name == "nt":
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
     raise SystemExit(main())

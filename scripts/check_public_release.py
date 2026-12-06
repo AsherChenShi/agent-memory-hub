@@ -83,7 +83,7 @@ def main():
     parser.add_argument('--snapshot', action='store_true', help='Audit an extracted Git archive')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
-    deny = json.loads(args.deny_file.read_text()) if args.deny_file else []
+    deny = json.loads(args.deny_file.read_text(encoding="utf-8")) if args.deny_file else []
     if not isinstance(deny, list) or not all(isinstance(value, str) for value in deny):
         raise SystemExit('Invalid local deny list')
     if args.snapshot:
@@ -93,7 +93,7 @@ def main():
         raw = subprocess.check_output(
             ['git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'], cwd=root)
         paths = sorted(set(p for p in raw.decode().split('\0') if p))
-    manifest = json.loads((root / 'public-templates.json').read_text())
+    manifest = json.loads((root / 'public-templates.json').read_text(encoding="utf-8"))
     findings = check_paths(root, paths, deny) + check_templates(root, manifest, paths)
     for path, rule in findings:
         print('BLOCK ' + rule + ': ' + path)

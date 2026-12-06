@@ -13,7 +13,7 @@ def build(root,mcp,project,agent='codex',budget=1500,write=False):
     if resolved not in agents:
         raise PermissionError('unknown navigation identity')
     budget=max(1,min(int(budget),12000))
-    exports=mcp.yaml_like_load((Path(root)/'policies/export-rules.yaml').read_text())
+    exports=mcp.yaml_like_load((Path(root)/'policies/export-rules.yaml').read_text(encoding="utf-8"))
     allowed=set(exports['targets']['repo_agents_md']['allow'])
     with vault_lock(root):
         mcp.refresh_index()
@@ -39,7 +39,7 @@ def build(root,mcp,project,agent='codex',budget=1500,write=False):
                 clean_content(line)
                 content+=line
                 included.append(item)
-        manifest={item['id']:{'path':item['path'],'hash':digest(safe_path(root,item['path']).read_text())} for item in included}
+        manifest={item['id']:{'path':item['path'],'hash':digest(safe_path(root,item['path']).read_text(encoding="utf-8"))} for item in included}
         result={'project':project,'agent':agent,'content':content,'source_ids':list(manifest),
                 'source_hashes':manifest,'omitted':len(entries)-len(included),
                 'estimated_tokens':len(content.encode()),'budget_estimator':'conservative_utf8_bytes'}
@@ -47,7 +47,7 @@ def build(root,mcp,project,agent='codex',budget=1500,write=False):
             output=safe_path(root,f'exports/{agent}/{project}/MEMORY.md')
             private_write(output,content)
             private_write(output.with_suffix('.json'),json.dumps(result,ensure_ascii=False,indent=2))
-            result['path']=str(output.relative_to(Path(root).resolve()))
+            result['path']=output.relative_to(Path(root).resolve()).as_posix()
         return result
 
 
