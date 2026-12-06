@@ -7,7 +7,7 @@ import re
 import unicodedata
 from uuid import uuid4
 
-from memory_episodes import identifier, local_path, private_write, read_events, vault_lock
+from memory_episodes import digest, identifier, local_path, private_write, read_events, vault_lock
 from memory_trace import append_pack, pack_records, references
 from memory_views import CANONICAL
 from secret_scan import scan_text
@@ -497,3 +497,25 @@ def episode_candidates(root, mcp, conn, project=None):
                     evidence=f"Episode {session}/{result['event_id']}: tool exited {code}", project=name,
                 )
     return list(pending_events(root, candidates.values()))
+
+
+def review_episodes(root, mcp, *, project=None, apply=False, if_preview=None):
+    """Preview episode attribution or record the reviewed candidate revision."""
+    import memory_changes
+
+    mcp.require_agent_access(write=apply)
+    with vault_lock(root):
+        if apply:
+            memory_changes.recover(root)
+        mcp._refresh_index()
+        with closing(mcp.connect_db()) as conn, conn:
+            candidates = episode_candidates(root, mcp, conn, project)
+            revision = digest(json.dumps([
+                {key: value for key, value in entry.items() if key not in {"created_at", "updated_at"}}
+                for entry in candidates
+            ], sort_keys=True))
+            if if_preview is not None and (not apply or if_preview != revision):
+                raise ValueError("Episode feedback candidates changed. Preview again before applying.")
+            if apply and record(root, candidates):
+                mcp.replay_memory_feedback(conn)
+    return {"applied": apply, "project": project, "candidates": candidates, "preview_revision": revision}

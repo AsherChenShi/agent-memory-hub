@@ -508,7 +508,7 @@ def _infer(root, mcp, draft, instruction, history, backend, endpoint, model, res
 
 
 def refine_draft(root, mcp, item_id_or_path, payload, *, backend=None, endpoint=None,
-                 model=None, response_file=None):
+                 model=None, response_file=None, if_revision=None):
     root = Path(root).resolve()
     mcp.require_agent_access(write=True)
     selected = backend or "auto"
@@ -521,6 +521,8 @@ def refine_draft(root, mcp, item_id_or_path, payload, *, backend=None, endpoint=
         raise ValueError("instruction must be non-empty and at most 4000 characters")
     with vault_lock(root):
         kind, path, meta, body, raw = _require_item(root, mcp, item_id_or_path)
+        if if_revision is not None:
+            check_revision(raw, if_revision)
         baseline = _require_editable(kind, meta, body)
         history = _turns(payload["history"] if "history" in payload else chat_history(root, meta["id"]), 12)
 

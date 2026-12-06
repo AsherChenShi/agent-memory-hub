@@ -2,7 +2,7 @@
 from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
-import fcntl
+import memory_filelock as fcntl
 from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json
@@ -21,18 +21,24 @@ def open_pack_log(root, *, append=False, filename="packs.ndjson"):
     directory = root / "logs"
     if append:
         directory.mkdir(mode=0o700, exist_ok=True)
-    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     flags = os.O_RDWR | os.O_CREAT | os.O_APPEND if append else os.O_RDONLY
-    try:
-        fd = os.open(filename, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dir_fd)
-    finally:
-        os.close(dir_fd)
+    if os.name == "nt":
+        path = directory / filename
+        if path.resolve() != root.resolve() / "logs" / filename:
+            raise ValueError("pack audit log cannot use symbolic links")
+        fd = os.open(path, flags | os.O_BINARY, 0o600)
+    else:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(filename, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
     with os.fdopen(fd, "a+b" if append else "rb") as log:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("pack audit log must be a regular file with one link")
         fcntl.flock(fd, fcntl.LOCK_EX if append else fcntl.LOCK_SH)
-        if append:
+        if append and hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
         yield log
 

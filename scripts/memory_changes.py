@@ -30,7 +30,7 @@ def recover(root):
             file=safe_path(root,rel)
             current = None
             if file.exists():
-                current = (file.read_bytes().decode("utf-8") if entry.get("operation") == "renew" or "resolution" in entry
+                current = (file.read_bytes().decode("utf-8") if entry.get("operation") in {"renew", "web-edit"} or "resolution" in entry
                            else file.read_text())
             if current not in (change['before'],change['after']):
                 raise ValueError('recovery conflict; review transaction '+path.stem)
@@ -207,10 +207,10 @@ def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=Fal
             raise ValueError('evidence unavailable or changed')
         if event.get("is_recall_echo"):
             raise ValueError("RECALL_FEEDBACK_LOOP: non_independent_evidence")
-    target=safe_path(root,str(target_dir.relative_to(Path(root).resolve()))+'/'+proposal.name)
+    target=safe_path(root,(target_dir.relative_to(Path(root).resolve()) / proposal.name).as_posix())
     if target.exists():
         raise ValueError('approved target already exists')
-    destination=str(target.relative_to(Path(root).resolve()))
+    destination=target.relative_to(Path(root).resolve()).as_posix()
     successor_id = meta["id"]
     successor_path = destination
     if retained:
@@ -269,7 +269,7 @@ def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=Fal
     if operation in ("merge", "supersede"):
         approved["derived_from"] = list(dict.fromkeys([*references(meta.get("derived_from")), *targets]))
         approved["evidence_refs"] = sorted(set(references(meta.get("evidence_refs"))) | inherited_refs)
-    source=str(proposal.relative_to(Path(root).resolve()))
+    source=proposal.relative_to(Path(root).resolve()).as_posix()
     if not retained:
         changes[destination]={'before':None,'after':mcp.markdown_with_frontmatter(approved,body)}
     before = proposal.read_bytes().decode("utf-8") if conflict_resolution else proposal.read_text()

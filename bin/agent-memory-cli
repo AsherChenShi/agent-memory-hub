@@ -882,31 +882,17 @@ def hygiene_feedback(args: argparse.Namespace) -> int:
 
 
 def hygiene_auto_feedback(args: argparse.Namespace) -> int:
-    from memory_episodes import digest, vault_lock
-
     mcp = _mcp()
     try:
-        mcp.require_agent_access(write=args.apply)
-        with vault_lock(ROOT):
-            if args.apply:
-                memory_changes.recover(ROOT)
-            mcp._refresh_index()
-            with closing(mcp.connect_db()) as conn, conn:
-                candidates = memory_feedback.episode_candidates(ROOT, mcp, conn, args.project)
-                revision = digest(json.dumps([
-                    {key: value for key, value in entry.items() if key not in {"created_at", "updated_at"}}
-                    for entry in candidates
-                ], sort_keys=True))
-                if args.if_preview is not None and (not args.apply or args.if_preview != revision):
-                    raise ValueError("Episode feedback candidates changed. Preview again before applying.")
-                if args.apply and memory_feedback.record(ROOT, candidates):
-                    mcp.replay_memory_feedback(conn)
+        result = memory_feedback.review_episodes(ROOT, mcp, project=args.project, apply=args.apply,
+                                                 if_preview=args.if_preview)
     except (OSError, PermissionError, ValueError) as exc:
         return hygiene_error(args, str(exc))
+    candidates = result["candidates"]
     if args.apply and candidates:
         refresh_feedback_views(mcp)
     if args.json:
-        _print({"applied": args.apply, "project": args.project, "candidates": candidates, "preview_revision": revision})
+        _print(result)
     else:
         print(f"{'Applied' if args.apply else 'Found'} {len(candidates)} episode feedback candidates.")
         for entry in candidates:
@@ -1219,6 +1205,9 @@ def build_parser() -> argparse.ArgumentParser:
     memory_startup.add_parser(groups)
     import memory_obsidian
     memory_obsidian.add_parser(groups)
+
+    import memory_web
+    memory_web.add_parser(groups)
     import memory_init
     memory_init.add_parser(groups)
     import memory_packs
@@ -1230,6 +1219,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.group == "ui":
+        import memory_web
+        try:
+            return memory_web.run(args, _mcp(), ROOT)
+        except (ValueError, OSError) as exc:
+            print(f"Cannot start governance console: {exc}", file=sys.stderr)
+            return 1
     if args.group in {"overlay", "delegation"}:
         return overlay_delegation_command(args)
     if args.group == "team":

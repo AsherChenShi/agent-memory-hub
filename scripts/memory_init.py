@@ -85,7 +85,8 @@ def install_hook(root):
         fd, name = tempfile.mkstemp(prefix='.pre-commit-', dir=target.parent)
         try:
             with os.fdopen(fd, 'wb') as handle:
-                os.fchmod(handle.fileno(), 0o755)
+                if hasattr(os, "fchmod"):
+                    os.fchmod(handle.fileno(), 0o755)
                 handle.write(expected)
             if before is not None and b'# agent-memory managed hook' not in before:
                 startup.backup_once(target, before)

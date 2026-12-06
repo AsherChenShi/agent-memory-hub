@@ -154,7 +154,8 @@ def startup_file_size(path):
     path = Path(path).absolute()
     try:
         reject_symlinks(Path(path.anchor), [path])
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_BINARY", 0))
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return None
@@ -232,7 +233,8 @@ def backup_once(path, before):
         return
     try:
         with os.fdopen(fd, 'wb') as handle:
-            os.fchmod(handle.fileno(), 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), 0o600)
             handle.write(before)
             handle.flush()
             os.fsync(handle.fileno())

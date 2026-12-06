@@ -65,6 +65,18 @@ def configure(root, parse, value=None):
 
 
 def snapshots(team):
+    if os.name == "nt":
+        for section in ("wiki", "projects"):
+            for path in sorted((team / section).rglob("*.md")):
+                relative = path.relative_to(team)
+                if any(part.startswith(".") or part in {"inbox", "sources"} for part in relative.parts):
+                    continue
+                try:
+                    if path.resolve() == path and path.is_file():
+                        yield relative.as_posix(), path.stat().st_mtime, path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError):
+                    continue
+        return
     for section in ("wiki", "projects"):
         base = team / section
         if base.is_symlink() or not base.is_dir():

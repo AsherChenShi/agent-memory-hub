@@ -18,11 +18,13 @@ from urllib.parse import unquote
 import memory_delegation
 import memory_feedback
 import memory_overlay
+import memory_episodes
+from memory_captures import redact_urls_in_text
 from memory_coauthor import review_item
 from memory_conflicts import active_canonical, conflict_groups, governing_rule
 from memory_episodes import private_write, vault_lock
 from memory_metrics import analyze
-from memory_provenance import normalize_ref
+from memory_provenance import EVENT_REF, RootProvenance, normalize_ref
 from memory_review import active_pool, rank_candidates
 from memory_tiers import governance_pool, proposal_tier
 from memory_trace import pack_records, references
@@ -237,7 +239,7 @@ FRESHNESS_POLICY = ("规则与偏好的搜索排序不受时间衰减影响，�
                     "事实与推断逾期且缺少近期验证或有效反馈时，系统会在关键词搜索中温和降权。")
 
 
-def governance_diagnostics(root, mcp, conn, proposals, captures, conflicts, hygiene):
+def governance_diagnostics(root, mcp, conn, proposals, captures, conflicts, hygiene, *, include_rates=False):
     pending = max(proposals, key=lambda item: item["tier"], default=None)
     inbox = "提案与采集收件箱有待分拣" if proposals and captures else (
         "提案等待审批" if proposals else "采集收件箱等待分拣" if captures else "收件箱清爽无积压")
@@ -320,6 +322,8 @@ def governance_diagnostics(root, mcp, conn, proposals, captures, conflicts, hygi
                             "verified": metrics["agent_verified_helpful"] + metrics["agent_verified_misleading"]},
         "followup_reads_observed": bool(metrics["followup_gets"]),
         "recent_lifecycle_changes": bool(metrics["churn_count_30d"]),
+        **({key: metrics[key] for key in ("misleading_recall_rate", "churn_rate_30d", "churn_count_30d")}
+           if include_rates else {}),
         "freshness_policy": FRESHNESS_POLICY,
         "auto_suppressed_from_pack": suppressed,
         "evidence_stories": evidence,
@@ -709,6 +713,176 @@ def lineage_data(mcp, notes):
     ], "supersessions": supersessions, "evidence": evidence}
 
 
+GRAPH_COLORS = dict(zip(
+    ("hub", "history", "inbox", "restricted", "project", "core"),
+    (f"#{color:06X}" for _, color in COLORS),
+))
+GRAPH_FOLDERS = CANONICAL_DIRS | {"sources", "captures"}
+CAPTURE_RECORD = re.compile(r"cap_[A-Za-z0-9_.-]{1,124}\.json")
+INTERNAL_REF = re.compile(
+    r'(?<![\w/.:])(?:wiki|projects|profile|agents|sources|captures|inbox)/[^\s<>()\[\]"`]+?\.md\b'
+)
+
+
+def graph_note_path(root, relative):
+    """Resolve a Web-visible Markdown path, with the same rules for graph and Inspector."""
+    if not isinstance(relative, str) or any(char in relative for char in ("\\", ":", "\x00")):
+        raise ValueError("invalid note path")
+    parts = relative.split("/")
+    if len(parts) < 2 or any(not part or part.startswith(".") for part in parts):
+        raise ValueError("invalid note path")
+    if (parts[0] not in GRAPH_FOLDERS
+            and (parts[0] != "inbox" or parts[1] not in LINEAGE_ROLES or len(parts) != 3)):
+        raise ValueError("note path is outside the console's Markdown directories")
+    path = root / relative
+    capture_record = parts[0] == "captures" and CAPTURE_RECORD.fullmatch(path.name)
+    if (not capture_record and path.suffix.lower() != ".md") or path.resolve() != path:
+        raise ValueError("unsupported note file or symbolic link")
+    return path
+
+
+def read_graph_note(root, mcp, relative):
+    path = graph_note_path(root, relative)
+    if not path.is_file():
+        raise FileNotFoundError(relative)
+    if path.suffix.lower() == ".md":
+        return path.read_bytes()
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(record, dict):
+        raise ValueError("invalid capture record")
+    payload = record.get("payload")
+    content = payload.get("text") if isinstance(payload, dict) else ""
+
+    def safe_text(value):
+        value = redact_urls_in_text(value if isinstance(value, str) else "")
+        if any(hit["rule"] != "high_entropy" for hit in mcp.secret_scan_text(value)):
+            return "[Sensitive capture text omitted]"
+        return value
+
+    fields = {key: record[key] for key in ("project", "status", "source_path", "source_id", "sensitivity")
+              if isinstance(record.get(key), str)}
+    fields.update(id=path.stem, type="capture", title=safe_text(record.get("title")) or path.stem)
+    fields.setdefault("sensitivity", "local-private")
+    fields.setdefault("status", "queued")
+    return mcp.markdown_with_frontmatter(fields, safe_text(content or record.get("summary"))).encode("utf-8")
+
+
+def build_knowledge_graph(root, mcp, notes, lineage, conflicts):
+    root = Path(root).resolve()
+    nodes, edges, known = {}, set(), {}
+    aliases = defaultdict(set)
+
+    def add_node(key, ident, path, title, kind, project, sensitivity, status, group):
+        if status in {"superseded", "recalled", "rejected"}:
+            group = "history"
+        elif sensitivity in {"local-private", "confidential"}:
+            group = "restricted"
+        nodes[key] = dict(key=key, id=ident, path=path, title=title, type=kind, project=project,
+                          sensitivity=sensitivity, status=status, color_group=group,
+                          color_hex=GRAPH_COLORS[group], degree=0)
+
+    captures = root / "captures"
+    capture_paths = (*captures.rglob("*.md"), *captures.rglob("cap_*.json"))
+    for note in [*notes, *(Note(path.relative_to(root), {}, "") for path in capture_paths)]:
+        relative = note.path.as_posix()
+        if relative in known:
+            continue
+        try:
+            graph_note_path(root, relative)
+        except (ValueError, RuntimeError):
+            continue
+        if note.path.parts[0] == "captures":
+            try:
+                raw = read_graph_note(root, mcp, relative)
+                meta, body = mcp.split_frontmatter(raw.decode("utf-8").replace("\r\n", "\n"))
+            except (OSError, ValueError):
+                continue
+            note = Note(note.path, meta, body)
+        meta = note.meta
+        sensitivity = meta.get("sensitivity")
+        if sensitivity == "secret":
+            continue
+        folder = note.path.parts[0]
+        canonical = folder in CANONICAL_DIRS
+        kind = meta.get("type") or lineage_role(note.path) or "capture"
+        group = ("hub" if kind in {"topic", "hub"} else
+                 "inbox" if not canonical else
+                 "project" if folder == "projects" or kind == "decision" or relative.startswith("wiki/decisions/") else "core")
+        status = meta.get("status") or ("active" if canonical else
+                                       "rejected" if relative.startswith("inbox/rejected/") else
+                                       "proposed" if folder == "inbox" else "captured")
+        add_node(relative, note.id, relative, note.title, kind, meta.get("project"), sensitivity, status, group)
+        known[relative] = note
+        for alias in (note.id, note.title, note.path.stem, relative.removesuffix(".md")):
+            aliases[alias].add(relative)
+
+    for key, item in lineage["nodes"].items():
+        if key not in nodes and not item["path"] and item.get("archive_path") in nodes:
+            add_node(key, item["id"], None, item["title"], item["type"],
+                     nodes[item["archive_path"]]["project"], None, item["status"], "inbox")
+
+    def connect(origin, target, kind):
+        if origin in nodes and target in nodes and origin != target:
+            if kind == "conflict":
+                origin, target = sorted((origin, target))
+            edges.add((origin, target, kind))
+
+    for edge in lineage["edges"]:
+        origin, target, kind = edge["from"], edge["to"], edge["kind"]
+        if kind in {"evidence", "slice", "supersede"}:
+            connect(target, origin, "supersedes" if kind == "supersede" else "evidence")
+        elif kind in {"cite", "target"}:
+            connect(origin, target, "wikilink")
+    for group in conflicts:
+        for left, right in combinations(group["items"], 2):
+            connect(left["path"], right["path"], "conflict")
+
+    def resolve(ref, origin):
+        ref = unquote(ref.split("|", 1)[0].split("#", 1)[0].strip())
+        if not ref or ":" in ref or ref.startswith("/") or "\\" in ref:
+            return None
+        sibling = posixpath.normpath(posixpath.join(posixpath.dirname(origin), ref))
+        for value in (sibling, ref):
+            for target in (value, value + ".md"):
+                if target in known:
+                    return target
+        matches = aliases.get(ref, ())
+        return next(iter(matches)) if len(matches) == 1 else None
+
+    provenance = RootProvenance(root, mcp.split_frontmatter)
+    for key, note in known.items():
+        body = CODE.sub("", note.body)
+        for ref in (*WIKILINK.findall(body), *MD_LINK.findall(body), *INTERNAL_REF.findall(body)):
+            connect(key, resolve(ref, key), "wikilink")
+        if note.path.suffix == ".json":
+            for field in ("source_path", "source_id"):
+                for ref in references(note.meta.get(field)):
+                    connect(resolve(ref, key), key, "evidence")
+        project = note.meta.get("project")
+        for ref in references(note.meta.get("evidence_refs")):
+            ref = ref.strip()
+            if target := resolve(ref.removeprefix("memory:"), key):
+                connect(key, target, "evidence")
+            elif isinstance(project, str) and EVENT_REF.fullmatch(ref):
+                try:
+                    memory_episodes.identifier(project)
+                    event = provenance.project_events(project).get(ref)
+                except (OSError, ValueError, IndexError):
+                    continue
+                if event and event["sensitivity"] != "secret":
+                    target = f"episode:{project}:{ref}"
+                    add_node(target, target, f"sources/conversations/{project}/{event['session_id']}.jsonl",
+                             f"{event['kind']} · {ref}", "episode", project, event["sensitivity"], "captured", "inbox")
+                    connect(key, target, "evidence")
+
+    for origin, target, _ in edges:
+        nodes[origin]["degree"] += 1
+        nodes[target]["degree"] += 1
+    return {"nodes": list(nodes.values()), "edges": [
+        {"from": origin, "to": target, "type": kind} for origin, target, kind in sorted(edges)
+    ], "color_legend": GRAPH_COLORS.copy()}
+
+
 def conflicts_data(conn):
     groups = conflict_groups(active_canonical(conn))
     for group in groups:
@@ -1024,15 +1198,18 @@ def timeline_data(mcp, rows_by_path, lineage):
     return [item for _, item in nlargest(100, dated, key=lambda entry: entry[0])]
 
 
-def data(root, mcp, resolve_approval_target, *, repo=None):
+def data(root, mcp, resolve_approval_target, *, repo=None, include_graph=False):
     """Local human snapshot. The per-agent list describes policy decisions."""
     root = Path(root).resolve()
     with vault_lock(root):
-        mcp.refresh_index()
+        if include_graph:
+            mcp._refresh_index()
+        else:
+            mcp.refresh_index()
         notes = vault_notes(root, mcp)
         with closing(mcp.connect_db()) as conn:
             repo_root = mcp.resolve_anchor_repo(repo, git_root=False) if repo is not None else root
-            return data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root)
+            return data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root, include_graph=include_graph)
 
 
 def overlay_snapshot(root, mcp):
@@ -1072,12 +1249,24 @@ def health_facets(meta):
             "verification": verification}
 
 
-def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root):
+def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root, *, include_graph=False):
     rows_by_path = {row["path"]: row for row in conn.execute(
         """SELECT id, path, title, type, project, sensitivity, status, scope, agent_visibility,
                   authority_level, updated_at, last_validated_at, summary, evidence_meta FROM memories
            ORDER BY path"""
     )}
+    if include_graph:
+        visible = []
+        for note in notes:
+            try:
+                graph_note_path(root, note.path.as_posix())
+            except (ValueError, RuntimeError):
+                continue
+            if note.meta.get("sensitivity") != "secret":
+                visible.append(note)
+        notes = visible
+        paths = {note.path.as_posix() for note in notes}
+        rows_by_path = {path: row for path, row in rows_by_path.items() if path in paths}
     active_by_path = {note.path.as_posix(): note for note in active_notes(notes)}
     active_paths = set(active_by_path)
     active_rows = [rows_by_path[path] for path in sorted(active_paths & rows_by_path.keys())
@@ -1088,6 +1277,7 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root):
         {**{field: row[field] for field in NOTE_FIELDS},
          **{field: row[field] for field in ("authority_level", "updated_at", "last_validated_at", "summary")},
          "layer": "personal", "pack_id": active_by_path[row["path"]].meta.get("pack_id"),
+         **({"pack_pin": active_by_path[row["path"]].meta.get("pack_pin") is True} if include_graph else {}),
          "stale_group": stale_group(active_by_path[row["path"]].meta),
          "topic_key": json.loads(row["evidence_meta"] or "{}").get("topic_key"),
          "recall_count": recalled[row["id"]], "last_recalled_at": last_recalled.get(row["id"]),
@@ -1143,6 +1333,13 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root):
 
     conflicts = conflicts_data(conn)
     tiers = Counter(item["tier"] for item in proposals)
+    if include_graph:
+        revisions = dict(conn.execute("SELECT path, file_hash FROM files"))
+        for proposal in proposals:
+            proposal["revision"] = revisions.get(proposal["path"])
+        conflicts = [{**group, "items": [dict(item, revision=revisions.get(item["path"]))
+                                       for item in group["items"]]}
+                     for group in conflicts if all(item["path"] in rows_by_path for item in group["items"])]
     emergency = mcp.emergency_state()
     flagged = sum(item["flagged"] for item in active)
     vault_status = status(root, mcp, notes)
@@ -1153,7 +1350,7 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root):
             dashboard_updated_at = datetime.fromtimestamp(modified, timezone.utc).isoformat(timespec="seconds")
         except FileNotFoundError:
             pass
-    return {
+    snapshot = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "emergency": emergency,
         "action_summary": {
@@ -1175,8 +1372,12 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root):
         "agents": agents, "exposure_by_agent": exposure,
         "proposals": proposals, "captures": captures, "active_memories": active, "lineage": lineage,
         "conflicts": conflicts, "timeline": timeline_data(mcp, rows_by_path, lineage),
-        "diagnostics": governance_diagnostics(root, mcp, conn, proposals, captures, conflicts, hygiene),
+        "diagnostics": governance_diagnostics(root, mcp, conn, proposals, captures, conflicts, hygiene,
+                                               include_rates=include_graph),
     }
+    if include_graph:
+        snapshot["graph"] = build_knowledge_graph(root, mcp, notes, lineage, conflicts)
+    return snapshot
 
 
 def simulate_pack(mcp, args):

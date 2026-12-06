@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>上下闻 · Agent Memory Hub 治理台</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-icon" aria-hidden="true">上下</span><div><strong>上下闻</strong><small>Agent Memory Hub</small></div></div>
+      <nav id="navigation" aria-label="治理台导航"></nav>
+      <div id="connection" class="connection"><span class="status-dot"></span><span id="connection-label">本地工作区</span></div>
+    </aside>
+    <div class="workspace">
+      <header class="topbar">
+        <div class="top-title"><button type="button" id="menu-toggle" aria-controls="navigation" aria-expanded="false">☰</button><span id="workspace-title">治理台</span></div>
+        <div class="top-actions">
+          <span id="emergency-state"></span>
+          <button type="button" id="search-notes">查找</button>
+          <button type="button" id="refresh">刷新</button>
+          <button type="button" id="theme">深色</button>
+          <button type="button" id="locale" aria-label="Switch language">EN</button>
+        </div>
+      </header>
+      <div id="notice" role="status" hidden></div>
+      <main id="view" tabindex="-1">正在连接本地治理台…</main>
+    </div>
+  </div>
+  <aside id="inspector" aria-labelledby="inspector-title" hidden></aside>
+  <dialog id="confirm-dialog"></dialog>
+  <dialog id="studio-dialog"></dialog>
+</body>
+</html>

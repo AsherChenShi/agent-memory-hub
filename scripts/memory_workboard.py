@@ -165,8 +165,33 @@ def read(root, mcp, agent, task_id, *, now=None, prune=True):
     return {"task_id": task_id, "agent": agent, "entries": visible, "denied_count": denied_count}
 
 
-def scan(root, *, now=None):
-    """Prune all task files and return counts without exposing note content."""
+def update(root, mcp, agent, task_id, entry_id, note, *, expected_updated_at):
+    """Edit an active entry as its author without extending its TTL."""
+    if not isinstance(entry_id, str) or not re.fullmatch(ENTRY_ID_PATTERN, entry_id):
+        raise ValueError("invalid workboard entry_id")
+    if not isinstance(note, str) or not note.strip() or len(note.encode("utf-8")) > MAX_NOTE_BYTES:
+        raise ValueError(f"note must be non-empty and at most {MAX_NOTE_BYTES} UTF-8 bytes")
+    _check_content(note)
+    path = _task_path(root, task_id)
+    with vault_lock(root):
+        now = _now()
+        entries, _ = _active_entries(path, now, prune=False)
+        for entry in entries:
+            if entry["entry_id"] != entry_id:
+                continue
+            if entry["author_agent"] != agent:
+                raise PermissionError("only the entry's author can edit it")
+            _check_write(mcp, agent, entry["sensitivity"])
+            if entry.get("updated_at", entry["created_at"]) != expected_updated_at:
+                raise ValueError("workboard entry changed since it was opened")
+            entry.update(note=note, updated_at=now.isoformat())
+            _save(path, entries)
+            return entry
+    raise LookupError("active workboard entry not found")
+
+
+def scan(root, *, now=None, prune=True):
+    """List task counts, optionally pruning expired entries."""
     tasks = []
     expired_count = 0
     with vault_lock(root):
@@ -174,7 +199,7 @@ def scan(root, *, now=None):
         for path in sorted(_storage_path(root).glob("*.json")):
             if not re.fullmatch(TASK_ID_PATTERN, path.stem):
                 continue
-            entries, expired = _active_entries(_task_path(root, path.stem), now)
+            entries, expired = _active_entries(_task_path(root, path.stem), now, prune=prune)
             expired_count += expired
             if entries:
                 tasks.append({"task_id": path.stem, "active_count": len(entries)})

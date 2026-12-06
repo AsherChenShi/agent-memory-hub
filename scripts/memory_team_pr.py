@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-import fcntl
+import memory_filelock as fcntl
 import html
 import json
 import os

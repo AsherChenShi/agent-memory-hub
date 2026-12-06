@@ -1,7 +1,7 @@
 """File operations shared by the phone gateway and the capture processor."""
 
 from contextlib import contextmanager
-import fcntl
+import memory_filelock as fcntl
 import json
 import os
 from pathlib import Path

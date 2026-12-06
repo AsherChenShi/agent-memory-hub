@@ -297,7 +297,7 @@ def now_stamp() -> str:
 
 
 def rel_path(path: Path) -> str:
-    return str(path.relative_to(ROOT))
+    return path.relative_to(ROOT).as_posix()
 
 
 def is_local_ui_artifact(relative: Path) -> bool:
@@ -1168,6 +1168,12 @@ def resolve_anchor_repo(cwd: str = "", project: str = "", *, git_root: bool = Tr
 
 def anchor_exists(repo_root: Path, value: str) -> bool:
     parts = deque(validate_anchor(value).parts)
+    if os.name == "nt":
+        try:
+            (repo_root.joinpath(*parts)).resolve(strict=True).relative_to(repo_root.resolve())
+            return True
+        except (FileNotFoundError, NotADirectoryError):
+            return False
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     directories = [os.open(repo_root, directory_flags)]
     links = 0
@@ -3010,7 +3016,7 @@ def propose_write(args: Dict[str, Any], *, workboard_entry_id: Optional[str] = N
     ])
     result = {
         "proposal_id": proposal_id,
-        "path": str(proposal_path.relative_to(ROOT)),
+        "path": rel_path(proposal_path),
         "type": mem_type,
         "status": "proposed",
         "project": project,
