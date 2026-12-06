@@ -19,7 +19,7 @@ import memory_delegation
 import memory_feedback
 import memory_overlay
 import memory_episodes
-from memory_captures import redact_urls_in_text
+from memory_captures import backfill_titles, bare_title, capture_title, readable_title, redact_urls_in_text
 from memory_coauthor import review_item
 from memory_conflicts import active_canonical, conflict_groups, governing_rule
 from memory_episodes import private_write, vault_lock
@@ -761,10 +761,21 @@ def read_graph_note(root, mcp, relative):
 
     fields = {key: record[key] for key in ("project", "status", "source_path", "source_id", "sensitivity")
               if isinstance(record.get(key), str)}
-    fields.update(id=path.stem, type="capture", title=safe_text(record.get("title")) or path.stem)
+    title = capture_title(record, body=content, fallback="")
+    if title and safe_text(title) == title:
+        fields["title"] = title
+    fields.update(id=path.stem, type="capture")
     fields.setdefault("sensitivity", "local-private")
     fields.setdefault("status", "queued")
     return mcp.markdown_with_frontmatter(fields, safe_text(content or record.get("summary"))).encode("utf-8")
+
+
+def graph_title(note):
+    value = note.meta.get("title")
+    if not bare_title(value, note.id, note.path.stem):
+        return value
+    heading = next(iter(re.findall(r"^#\s+(.+)$", note.body, re.M)), "")
+    return readable_title(note.meta.get("summary"), heading, note.body, fallback="未命名")
 
 
 def build_knowledge_graph(root, mcp, notes, lineage, conflicts):
@@ -772,14 +783,14 @@ def build_knowledge_graph(root, mcp, notes, lineage, conflicts):
     nodes, edges, known = {}, set(), {}
     aliases = defaultdict(set)
 
-    def add_node(key, ident, path, title, kind, project, sensitivity, status, group):
+    def add_node(key, ident, path, title, kind, project, sensitivity, status, group, layer="evidence"):
         if status in {"superseded", "recalled", "rejected"}:
             group = "history"
         elif sensitivity in {"local-private", "confidential"}:
             group = "restricted"
-        nodes[key] = dict(key=key, id=ident, path=path, title=title, type=kind, project=project,
+        nodes[key] = dict(key=key, id=ident, raw_id=ident, path=path, title=title, type=kind, project=project,
                           sensitivity=sensitivity, status=status, color_group=group,
-                          color_hex=GRAPH_COLORS[group], degree=0)
+                          color_hex=GRAPH_COLORS[group], degree=0, layer=layer)
 
     captures = root / "captures"
     capture_paths = (*captures.rglob("*.md"), *captures.rglob("cap_*.json"))
@@ -811,7 +822,8 @@ def build_knowledge_graph(root, mcp, notes, lineage, conflicts):
         status = meta.get("status") or ("active" if canonical else
                                        "rejected" if relative.startswith("inbox/rejected/") else
                                        "proposed" if folder == "inbox" else "captured")
-        add_node(relative, note.id, relative, note.title, kind, meta.get("project"), sensitivity, status, group)
+        add_node(relative, note.id, relative, graph_title(note), kind, meta.get("project"), sensitivity, status,
+                 group, "memory" if canonical else "capture" if folder == "captures" else "evidence")
         known[relative] = note
         for alias in (note.id, note.title, note.path.stem, relative.removesuffix(".md")):
             aliases[alias].add(relative)
@@ -872,7 +884,8 @@ def build_knowledge_graph(root, mcp, notes, lineage, conflicts):
                 if event and event["sensitivity"] != "secret":
                     target = f"episode:{project}:{ref}"
                     add_node(target, target, f"sources/conversations/{project}/{event['session_id']}.jsonl",
-                             f"{event['kind']} · {ref}", "episode", project, event["sensitivity"], "captured", "inbox")
+                             readable_title(event["content"], fallback=f"会话事件 · {event['kind']}"),
+                             "episode", project, event["sensitivity"], "captured", "inbox", "episode")
                     connect(key, target, "evidence")
 
     for origin, target, _ in edges:
@@ -1520,6 +1533,7 @@ def add_parser(groups):
     sync.add_argument("--configure-vault", action="store_true", help="Install the desktop plugin and add graph colors and Hub bookmarks")
     sync.add_argument("--force-colors", action="store_true", help="Replace graph colors when configuring the vault")
     sub.add_parser("status", help="Report view, vault configuration, and inbox status as JSON")
+    sub.add_parser("backfill-titles", help="Populate missing titles in local capture records")
     data_parser = sub.add_parser("data", help="Emit the local desktop governance console data as JSON")
     simulate = sub.add_parser("simulate-pack", help="Explain a context pack without recording a recall")
     simulate.add_argument("--agent", required=True)

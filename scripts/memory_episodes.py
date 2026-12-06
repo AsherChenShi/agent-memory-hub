@@ -5,7 +5,7 @@ evidence and cannot silently become canonical memory.
 """
 from contextlib import contextmanager
 import datetime as dt
-import memory_filelock as fcntl
+import memory_runtime_lock as fcntl
 import hashlib
 import json
 import os

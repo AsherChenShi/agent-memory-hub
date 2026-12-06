@@ -1257,6 +1257,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             _print(memory_obsidian.sync_views(ROOT, _mcp(), args.configure_vault, args.force_colors, repo=args.repo))
         elif args.action == "data":
             _print(memory_obsidian.data(ROOT, _mcp(), _resolve_approval_target, repo=args.repo))
+        elif args.action == "backfill-titles":
+            from memory_captures import backfill_titles
+            _print(backfill_titles(ROOT / "captures" / "inbox"))
         elif args.action == "simulate-pack":
             _print(memory_obsidian.simulate_pack(_mcp(), args))
         elif args.action == "inspect":

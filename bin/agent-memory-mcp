@@ -47,7 +47,7 @@ SOURCE_INDEX_PATH = ROOT / "indexes" / "source-index.json"
 # detection implementation. Falls back to a no-op if the script is missing,
 # but logs loudly so the operator notices.
 sys.path.insert(0, str(ROOT / "scripts"))
-from memory_captures import capture_lock, redact_url_secrets, redact_urls_in_text, write_record
+from memory_captures import capture_lock, readable_title, redact_url_secrets, redact_urls_in_text, write_record
 from memory_capture_summary import summarize_capture, text_capture_heading
 import memory_emergency
 import memory_conflicts
@@ -978,9 +978,7 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
         if fetched_markdown:
             content_parts.extend(["", fetched_markdown])
         content = "\n".join(content_parts).strip()
-        title = clean_title(redact_urls_in_text(str(args.get("title") or stored_note or stored_url)), fallback="Captured Link")
-        if fetched_title and not args.get("title"):
-            title = fetched_title
+        title = readable_title(args.get("title"), fetched_title, stored_note, stored_url, fallback="Captured Link")
         if fetched_markdown:
             summary, key_points = summarize_capture(redact_urls_in_text(fetched_markdown), title)
         source_dir = ROOT / "sources" / "web"
@@ -996,11 +994,11 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
             text = text.strip()
         url = extract_url(text) or ""
         content = redact_urls_in_text(text)
-        title = clean_title(redact_urls_in_text(str(args.get("title") or content)), fallback="Captured Text")
+        title = readable_title(args.get("title"), args.get("summary"), content, fallback="Captured Text")
         if knowledge_text:
             heading = text_capture_heading(content)
             summary, key_points = summarize_capture(content, heading)
-            title = heading or "转发文本"
+            title = readable_title(args.get("title"), heading, summary, content, fallback="转发文本")
         source_dir = ROOT / "sources" / "conversations"
         source_kind = "captured_text"
         parser = "phase2_5_text_capture"
@@ -3131,7 +3129,7 @@ def process_locked_capture_record(
                 {
                     "agent": agent,
                     "text": text,
-                    "title": text.strip()[:90],
+                    "title": payload.get("title") if knowledge_text else record.get("title"),
                     "knowledge_text": knowledge_text,
                     "project": target_project,
                     "sensitivity": sensitivity,

@@ -1,13 +1,81 @@
 """File operations shared by the phone gateway and the capture processor."""
 
 from contextlib import contextmanager
-import memory_filelock as fcntl
+import memory_runtime_lock as fcntl
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
 import urllib.parse
+
+
+MACHINE_TITLE = re.compile(r"(?:cap|prop|ep|src|node_src)_[\w.-]+", re.I)
+TITLE_URL = re.compile(r"https?://[^\s<>()\[\]]+", re.I)
+
+
+def bare_title(value, ident="", stem=""):
+    title = value.strip() if isinstance(value, str) else ""
+    return not title or title in {ident, stem} or bool(MACHINE_TITLE.fullmatch(title))
+
+
+def readable_title(*sources, fallback="采集内容", limit=80):
+    """Prefer readable text to a hostname; never put URL paths or queries in a title."""
+    hostname = ""
+    for source in sources:
+        if not isinstance(source, str):
+            continue
+        fenced = False
+        for line in source.splitlines():
+            if re.match(r"^\s*(?:\x60{3,}|~{3,})", line):
+                fenced = not fenced
+                continue
+            if fenced:
+                continue
+            line = re.sub(r"!?\[([^\]]*)\]\(https?://[^)]*\)", r"\1", line)
+            for url in TITLE_URL.findall(line):
+                try:
+                    hostname = hostname or (urllib.parse.urlsplit(url).hostname or "")
+                except ValueError:
+                    pass
+            line = TITLE_URL.sub("", line)
+            line = re.sub(r"<[^>]+>", "", line)
+            line = re.sub(r"^(?:\s*(?:#{1,6}|>|[-+*]|\d+[.)])\s+)+", "", line)
+            line = re.sub(r"(?:\*\*|__|~~|\x60)", "", line)
+            line = re.sub(r"(?<!\w)[*_]([^\n*_]+)[*_](?!\w)", r"\1", line)
+            line = " ".join(line.split()).strip(" #>*_|-:[]()")
+            if line and not bare_title(line):
+                return line if len(line) <= limit else line[:limit - 1].rstrip() + "…"
+    return (hostname or fallback)[:limit]
+
+
+def capture_title(record, *, body=None, fallback="采集内容"):
+    payload = record.get("payload")
+    return readable_title(record.get("title"), record.get("summary"),
+                          body if body is not None else payload.get("text") if isinstance(payload, dict) else None,
+                          record.get("url"), fallback=fallback)
+
+
+def backfill_titles(inbox: Path):
+    inbox = inbox.resolve()
+    updated = skipped = 0
+    for path, _ in capture_records(inbox):
+        if path.is_symlink() or path.resolve() != path.absolute():
+            continue
+        with capture_lock(path):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(record, dict) or not bare_title(record.get("title"), record.get("capture_id"), path.stem):
+                continue
+            record["title"] = title = capture_title({**record, "title": None}, fallback="")
+            if not title:
+                skipped += 1
+                continue
+            write_record(path, record)
+            updated += 1
+    return {"updated": updated, "empty": skipped}
 
 
 @contextmanager

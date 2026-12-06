@@ -2,7 +2,7 @@
 from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
-import memory_filelock as fcntl
+import memory_runtime_lock as fcntl
 from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json

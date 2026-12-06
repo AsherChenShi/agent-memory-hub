@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import memory_filelock as fcntl
+import memory_runtime_lock as fcntl
 import hashlib
 import json
 from pathlib import Path

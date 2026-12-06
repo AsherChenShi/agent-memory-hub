@@ -1,6 +1,6 @@
 """Incremental local Dreaming jobs and an opt-in launchd plist generator."""
 from contextlib import contextmanager
-import memory_filelock as fcntl
+import memory_runtime_lock as fcntl
 import json
 from pathlib import Path
 import plistlib

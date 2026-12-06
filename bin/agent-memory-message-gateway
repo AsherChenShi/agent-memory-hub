@@ -43,8 +43,8 @@ TRUSTED_USERS = ROOT / "gateway" / "trusted-users.yaml"
 
 sys.path.insert(0, str(ROOT / "scripts"))
 import secret_backend as _sb  # noqa: E402
-from memory_captures import canonical_url, capture_lock, capture_records, redact_url_secrets, redact_urls_in_text, write_record
-from memory_capture_summary import is_knowledge_text
+from memory_captures import canonical_url, capture_lock, capture_records, readable_title, redact_url_secrets, redact_urls_in_text, write_record
+from memory_capture_summary import is_knowledge_text, text_capture_heading
 from secret_scan import scan_text
 
 
@@ -497,6 +497,7 @@ def queue_capture(command: Dict[str, Any], user: Dict[str, Any]) -> Dict[str, An
 def save_capture_record(command, user, text, capture_type, project, url_key, event_key, text_key):
     capture_id = f"cap_{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:16]}"
     path = CAPTURE_INBOX / f"{capture_id}.json"
+    explicit_title = (command.get("payload") or {}).get("title")
     record = {
         "capture_id": capture_id,
         "status": "queued",
@@ -508,10 +509,13 @@ def save_capture_record(command, user, text, capture_type, project, url_key, eve
         "project": project,
         "sensitivity": "local-private",
         "source_trust": "user-provided",
+        "title": readable_title(explicit_title, text_capture_heading(text) if text_key else "", text),
         "payload": {"text": text},
         "url_key": url_key,
         "event_key": event_key,
     }
+    if isinstance(explicit_title, str) and explicit_title.strip():
+        record["payload"]["title"] = record["title"]
     if text_key:
         record["text_key"] = text_key
     if command.get("feishu_background"):

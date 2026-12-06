@@ -19,6 +19,76 @@ const COLOR_NAMES = {
     hub: ["主题枢纽", "Topics"],
 };
 
+const NODE_APPEARANCE = {
+    capture: {fill: "#b47d35", outline: "#775017"},
+    episode: {fill: "#8b607d", outline: "#6d3f60"},
+    entity: {fill: "#65847e", outline: "#245953"},
+};
+
+export function graphLabels(candidates, width, height) {
+    const occupied = new Map();
+    const cellSize = 64;
+    function cells(rect) {
+        const keys = [];
+        for (let x = Math.floor(rect.x / cellSize); x <= Math.floor((rect.x + rect.w) / cellSize); x++) {
+            for (let y = Math.floor(rect.y / cellSize); y <= Math.floor((rect.y + rect.h) / cellSize); y++) {
+                keys.push(x + ":" + y);
+            }
+        }
+        return keys;
+    }
+    function overlaps(a, b) {
+        return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+    }
+    const placed = [];
+    for (const item of [...candidates].sort((a, b) => b.priority - a.priority)) {
+        const {x, y, r, w, h, forced} = item;
+        if (!forced && (x < 0 || y < 0 || x > width || y > height || w > width)) continue;
+        const clamp = (value, max) => Math.max(0, Math.min(value, max));
+        const options = [
+            [x + r + 4, y - h / 2], [x - r - 4 - w, y - h / 2],
+            [x - w / 2, y - r - h - 4], [x - w / 2, y + r + 4],
+        ];
+        let chosen;
+        for (const [left, top] of options) {
+            const rect = {x: clamp(left, width - w), y: clamp(top, height - h), w, h};
+            const keys = cells(rect);
+            if (keys.some(key => occupied.get(key)?.some(other => overlaps(rect, other)))) continue;
+            chosen = rect;
+            break;
+        }
+        if (!chosen && forced) chosen = {x: clamp(options[0][0], width - w),
+                                        y: clamp(options[0][1], height - h), w, h};
+        if (!chosen) continue;
+        for (const key of cells(chosen)) {
+            if (!occupied.has(key)) occupied.set(key, []);
+            occupied.get(key).push(chosen);
+        }
+        placed.push({...item, ...chosen});
+    }
+    return placed.reverse();
+}
+
+function wrapTitle(title, maxWidth, measure) {
+    const lines = [];
+    let line = "";
+    for (const word of title.match(/[\x00-˿]+|\S|\s/gu) ?? []) {
+        if (line && measure(line + word) > maxWidth) {
+            lines.push(line.trimEnd());
+            line = "";
+        }
+        for (const character of word) {
+            if (line && measure(line + character) > maxWidth) {
+                lines.push(line.trimEnd());
+                line = "";
+            }
+            line += character;
+        }
+    }
+    if (line.trim()) lines.push(line.trimEnd());
+    return lines;
+}
+
 export function filterGraph(graph, {colors, types, project, sensitivity} = {}) {
     const nodes = graph.nodes.filter(node => (!colors || colors.has(node.color_group))
         && (!project || node.project === project) && (!sensitivity || node.sensitivity === sensitivity));
@@ -132,17 +202,6 @@ function applyRepulsion(node, cell, charge, alpha) {
 
 function baseRadius(node, sizeScale = 1) {
     return Math.min(15, (4.3 + Math.sqrt(node.degree || 0) * 1.55) * sizeScale);
-}
-
-function hexToRgba(hex, alpha) {
-    const clean = String(hex || "#6366f1").replace("#", "");
-    const num = parseInt(clean.length === 3
-        ? clean.split("").map(c => c + c).join("")
-        : clean, 16);
-    const r = (num >> 16) & 255;
-    const g = (num >> 8) & 255;
-    const b = num & 255;
-    return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
 }
 
 class ObsidianPhysicsGraph {
@@ -314,6 +373,7 @@ class ObsidianPhysicsGraph {
         } else {
             this.statusEl.textContent = this.options.counts(this.nodes.length, this.edges.length);
         }
+        this.options.describe?.(focus, focus ? this.edges.filter(edge => edge.a === focus || edge.b === focus) : []);
         this.startLoop();
     }
 
@@ -582,71 +642,61 @@ class ObsidianPhysicsGraph {
             const r = baseRadius(node, sizeScale) * (node.renderScale ?? 1);
             const isHero = node === this.hover || node === this.selected;
 
-            // Soft radial glow halo for hovered, selected, or high-degree hub nodes
-            if ((isHero || (node.degree >= 3 && alpha > 0.5)) && alpha > 0.25) {
-                const glowRadius = r * (isHero ? 2.9 : 2.1);
-                const grad = ctx.createRadialGradient(node.x, node.y, r * 0.3, node.x, node.y, glowRadius);
-                grad.addColorStop(0, hexToRgba(node.color_hex, isHero ? 0.48 : 0.22));
-                grad.addColorStop(1, hexToRgba(node.color_hex, 0));
-                ctx.globalAlpha = alpha;
-                ctx.fillStyle = grad;
-                ctx.beginPath();
-                ctx.arc(node.x, node.y, glowRadius, 0, Math.PI * 2);
-                ctx.fill();
-            }
-
-            // Solid crisp node core
+            const appearance = NODE_APPEARANCE[node.layer];
             ctx.globalAlpha = alpha;
             ctx.beginPath();
-            ctx.arc(node.x, node.y, r, 0, Math.PI * 2);
-            ctx.fillStyle = node.color_hex;
-            ctx.fill();
-
-            // Precision border ring
-            if (isHero || node.pinned) {
-                ctx.strokeStyle = isDark ? "#ffffff" : "#0f172a";
-                ctx.lineWidth = (isHero ? 2.2 : 1.6) / scale;
-                ctx.stroke();
+            if (node.layer === "episode") {
+                ctx.moveTo(node.x, node.y - r);
+                ctx.lineTo(node.x + r, node.y);
+                ctx.lineTo(node.x, node.y + r);
+                ctx.lineTo(node.x - r, node.y);
+                ctx.closePath();
+            } else if (node.layer === "capture") {
+                ctx.roundRect(node.x - r, node.y - r, 2 * r, 2 * r, r / 3);
             } else {
-                ctx.strokeStyle = isDark ? "rgba(255,255,255,0.18)" : "rgba(15,23,42,0.12)";
-                ctx.lineWidth = 0.8 / scale;
-                ctx.stroke();
+                ctx.arc(node.x, node.y, r, 0, Math.PI * 2);
             }
+            ctx.fillStyle = appearance?.fill ?? node.color_hex;
+            ctx.fill();
+            ctx.strokeStyle = isHero || node.pinned ? ink : appearance?.outline
+                ?? (isDark ? "rgba(255,255,255,0.36)" : "rgba(29,38,38,0.32)");
+            ctx.lineWidth = (isHero ? 2.2 : appearance ? 1.3 : 1) / scale;
+            ctx.stroke();
         }
 
-        // 3. Draw Crisp Labels with Subtle Pill Backdrop on Focus/Zoom
-        const fontSize = Math.max(9.5, Math.min(13.5, 11.5)) / scale;
-        ctx.font = `550 ${fontSize}px "Inter", "PingFang SC", system-ui, sans-serif`;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const surface = style.getPropertyValue("--surface").trim() || "#ffffff";
+        ctx.font = "550 13px " + (style.getPropertyValue("--sans").trim() || "system-ui");
         ctx.textBaseline = "middle";
-
+        const selectedNear = this.selected && this.selected !== focus
+            ? neighborhood(this.edges, this.selected.key, 1) : null;
+        const measure = value => ctx.measureText(value).width;
+        const labelCandidates = [];
         for (const node of this.nodes) {
             const isHero = node === this.hover || node === this.selected;
-            const isNear = this.near && this.near.get(node.key) === 1;
-            const showByZoom = !this.near && (scale > 1.15 || (scale > 0.72 && node.degree >= 2));
-            if (!isHero && !isNear && !showByZoom) continue;
-
-            const r = baseRadius(node, sizeScale) * (node.renderScale ?? 1);
-            const rawTitle = String(node.title || node.id || "");
-            const label = rawTitle.length > 36 ? rawTitle.slice(0, 35) + "…" : rawTitle;
-            const lx = node.x + r + 5 / scale;
-            const ly = node.y;
-
-            ctx.globalAlpha = isHero ? 1 : (node.renderAlpha ?? 0.9) * 0.92;
-            if (isHero) {
-                const metrics = ctx.measureText(label);
-                const padX = 5 / scale;
-                const padY = 3 / scale;
-                const boxH = fontSize + padY * 2;
-                ctx.fillStyle = isDark ? "rgba(15, 23, 42, 0.88)" : "rgba(255, 255, 255, 0.92)";
-                ctx.beginPath();
-                ctx.roundRect(lx - padX, ly - boxH / 2, metrics.width + padX * 2, boxH, 4 / scale);
-                ctx.fill();
-                ctx.strokeStyle = hexToRgba(node.color_hex, 0.65);
-                ctx.lineWidth = 1 / scale;
-                ctx.stroke();
-            }
+            const isNear = this.near?.get(node.key) === 1 || selectedNear?.get(node.key) === 1;
+            const forced = isHero || isNear;
+            if (!forced && scale < 0.68) continue;
+            const title = String(node.title || node.id || "");
+            const chars = Array.from(title);
+            const label = forced || chars.length <= 45 ? title : chars.slice(0, 44).join("") + "…";
+            const lines = wrapTitle(label, Math.max(40, Math.min(width - 12, forced ? 320 : 230)), measure);
+            if (!lines.length) continue;
+            labelCandidates.push({
+                node, lines, forced, x: width / 2 + x + node.x * scale,
+                y: height / 2 + y + node.y * scale,
+                r: baseRadius(node, sizeScale) * (node.renderScale ?? 1) * scale,
+                w: Math.max(...lines.map(measure)) + 10, h: lines.length * 16 + 6,
+                priority: (isHero ? 3000 : isNear ? 2000 : node.layer === "memory" ? 1000 : 0) + (node.degree || 0),
+            });
+        }
+        for (const label of graphLabels(labelCandidates, width, height)) {
+            ctx.globalAlpha = label.forced ? 1 : 0.94;
+            ctx.fillStyle = surface;
+            ctx.fillRect(label.x, label.y, label.w, label.h);
             ctx.fillStyle = ink;
-            ctx.fillText(label, lx, ly);
+            label.lines.forEach((line, index) =>
+                ctx.fillText(line, label.x + 5, label.y + 11 + index * 16));
         }
         ctx.globalAlpha = 1;
     }
@@ -1119,7 +1169,28 @@ export function mountGraph(parent, data, ui, state, inspect) {
         );
         hudBottom.append(status, zoomBar);
 
-        stage.append(canvas, dock, hudBottom);
+        const card = el("aside", "", "graph-node-card");
+        card.setAttribute("aria-label", "当前节点");
+        card.hidden = true;
+        function describe(node, connections) {
+            card.hidden = !node;
+            card.replaceChildren();
+            if (!node) return;
+            const category = {capture: "采集项", episode: "情景事件", entity: "语义实体", memory: "正式记忆"};
+            card.append(el("strong", node.title), el("div", [
+                category[node.layer], ui.labelFor?.("type", node.type) ?? node.type, node.raw_id ?? node.id,
+            ].filter(Boolean).join(" · "), "muted"));
+            if (!connections.length) return;
+            const list = el("ul");
+            for (const edge of connections) {
+                const outgoing = edge.a === node;
+                const peer = outgoing ? edge.b : edge.a;
+                const predicate = edge.relation_type ?? EDGE_NAMES[edge.type] ?? edge.type;
+                list.append(el("li", [outgoing ? "→" : "←", predicate, peer.title].join(" ")));
+            }
+            card.append(list);
+        }
+        stage.append(canvas, hudBottom, dock, card);
         body.append(stage);
 
         canvasGraph = new ObsidianPhysicsGraph(canvas, graph, status, {
@@ -1136,6 +1207,7 @@ export function mountGraph(parent, data, ui, state, inspect) {
                 focus = state.focus = node.key;
                 inspect(node);
             },
+            describe,
             onViewChange: v => { state.savedView = {...v}; },
         });
         state.positions = canvasGraph.positions;
