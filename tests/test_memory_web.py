@@ -1,13 +1,17 @@
 """HTTP and governance integration tests against isolated vaults."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 import http.client
+from io import StringIO
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 from threading import Thread
+import time
 import unittest
 from unittest import mock
 
@@ -175,6 +179,63 @@ class WebConsoleTests(unittest.TestCase):
         file.unlink()
         file.write_text(plan + " ")
         self.assertEqual({"runs": [], "count": 0, "unavailable": 1}, self.ok("/api/bootstrap")["dreaming"])
+
+    def test_session_survives_restart_and_cli_can_reauthorize_once(self):
+        status, denied, _ = self.request("/api/bootstrap")
+        self.assertEqual(403, status)
+        self.assertEqual("session_required", denied["code"])
+        self.launch()
+        original_csrf = self.token
+        port = self.server.server_port
+        self.stop_server()
+        self.server = memory_web.bind("127.0.0.1", port, self.console)
+        self.thread = Thread(target=self.server.serve_forever, kwargs={"poll_interval": .01})
+        self.thread.start()
+        self.assertEqual(403, self.request("/api/workboard", {"action": "list"})[0])
+        self.token = self.ok("/api/bootstrap")["csrf_token"]
+        self.assertNotEqual(original_csrf, self.token)
+        self.ok("/api/workboard", {"action": "list"})
+
+        current = time.time()
+        with mock.patch.object(memory_web.time, "time", return_value=current + memory_web.SESSION_AGE + 1):
+            self.assertEqual(403, self.request("/api/bootstrap")[0])
+        self.cookie = None
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(0, memory_web.reopen(self.root, "127.0.0.1", port, True))
+        link = output.getvalue().strip().split(self.server.origin)[1]
+        status, _, headers = self.request(link)
+        self.assertEqual(302, status)
+        self.assertIn(f"Max-Age={memory_web.SESSION_AGE}", headers["Set-Cookie"])
+        self.cookie = headers["Set-Cookie"].split(";", 1)[0]
+        self.ok("/api/bootstrap")
+        self.assertEqual(403, self.request(link)[0])
+
+    def test_snapshot_reuses_derived_data_and_detects_file_changes(self):
+        with mock.patch.object(memory_obsidian, "data", wraps=memory_obsidian.data) as data, \
+                mock.patch.object(memory_obsidian, "web_conflicts", wraps=memory_obsidian.web_conflicts) as conflicts, \
+                mock.patch.object(memory_obsidian, "build_knowledge_graph", wraps=memory_obsidian.build_knowledge_graph) as graph:
+            self.launch()
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(self.ok, ["/api/bootstrap"] * 4))
+            self.assertEqual((1, 1, 1), (data.call_count, conflicts.call_count, graph.call_count))
+            self.write("logs/packs.ndjson", "")
+            self.ok("/api/bootstrap")
+            self.assertEqual((2, 1, 1), (data.call_count, conflicts.call_count, graph.call_count))
+            note = self.note("fresh-card")
+            snapshot = self.ok("/api/bootstrap")
+            self.assertIn("fresh-card", {item["id"] for item in snapshot["graph"]["nodes"]})
+            self.assertEqual((3, 2, 2), (data.call_count, conflicts.call_count, graph.call_count))
+            note.unlink()
+            self.assertNotIn("fresh-card", {item["id"] for item in self.ok("/api/bootstrap")["graph"]["nodes"]})
+
+    def test_optional_web_section_failure_leaves_core_and_can_retry(self):
+        self.note("test-card")
+        with mock.patch.object(memory_obsidian, "build_knowledge_graph", side_effect=KeyError("bad record")), \
+                mock.patch.object(memory_web.memory_dream, "pending_review", side_effect=OSError("unavailable")):
+            snapshot = self.launch()
+        self.assertEqual({"graph": True, "dreaming": True}, snapshot["section_errors"])
+        self.assertIn("test-card", {item["id"] for item in snapshot["active_memories"]})
+        self.assertEqual({}, self.ok("/api/bootstrap")["section_errors"])
 
     def test_note_path_allowlist_and_outbound_symlink(self):
         self.launch()

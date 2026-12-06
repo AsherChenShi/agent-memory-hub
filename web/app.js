@@ -41,6 +41,7 @@ let inspectorRequest = 0;
 let inspectorItem;
 let dirtyEditor;
 let loading = false;
+const pendingNotes = new Map();
 
 export function filterRows(rows, filters) {
     const {search, ...properties} = filters;
@@ -240,10 +241,18 @@ async function api(path, payload) {
 function fetchNote(item) {
     const query = new URLSearchParams({id: noteKey(item)});
     if (item.layer === "team") query.set("layer", "team");
-    return api("/api/note?" + query);
+    const path = "/api/note?" + query;
+    if (!pendingNotes.has(path)) {
+        const request = api(path).finally(() => {
+            if (pendingNotes.get(path) === request) pendingNotes.delete(path);
+        });
+        pendingNotes.set(path, request);
+    }
+    return pendingNotes.get(path);
 }
 
 function notify(message, error = false) {
+    if (message?.name === "AbortError") return;
     const panel = $("notice");
     panel.hidden = !message;
     panel.className = "banner" + (error ? " error" : "");
@@ -297,6 +306,7 @@ function required(control) {
 const ui = {el, t, input, select, textarea, field, badge, button, empty, ask, api};
 
 function openPage(tab, options = {}) {
+    if (tab === "studio") tab = "review";
     if (!TABS.some(([id]) => id === tab)) return;
     state.tab = tab;
     if (options.queue) state.queue = options.queue;
@@ -315,20 +325,32 @@ async function refresh(message) {
     if (loading) return;
     loading = true;
     $("refresh").disabled = true;
+    $("view").setAttribute("aria-busy", "true");
     try {
         const data = await api("/api/bootstrap");
         state.token = data.csrf_token;
         delete data.csrf_token;
         state.data = data;
-        render();
+        pendingNotes.clear();
         notify(message);
+        render();
     } catch (error) {
-        notify(error.status === 403 ? t("请使用终端显示的一次性启动链接打开治理台。",
-            "Open the console using the one-time launch link printed in the terminal.") : error.message, true);
-        if (!state.data) $("view").replaceChildren();
+        if (error.name === "AbortError") return;
+        if (error.data?.code === "session_required") {
+            const host = location.hostname.replace(/^\[|\]$/g, "");
+            const command = `./bin/agent-memory-cli ui --reopen --host ${host} --port ${location.port}`;
+            const panel = state.data ? $("notice") : $("view");
+            panel.hidden = false;
+            panel.replaceChildren(el(state.data ? "strong" : "h1", t("请先打开本机控制台会话", "Open a local console session")),
+                el("p", t("在终端进入安装目录并运行以下命令，然后即可刷新所选页面。",
+                    "Run this from the installation directory in Terminal, then refresh the page.")), el("pre", command));
+            return;
+        }
+        notify(error.message, true);
     } finally {
         loading = false;
         $("refresh").disabled = false;
+        $("view").setAttribute("aria-busy", "false");
     }
 }
 
@@ -376,7 +398,17 @@ function render() {
     const heading = el("div", "", "page-heading");
     heading.append(el("h1", t(zh, en)));
     main.replaceChildren(heading);
-    pages[state.tab](main, state.data, heading);
+    if (state.data.section_errors?.[state.tab] && state.tab !== "workboard") {
+        main.append(el("p", t("此页面暂时无法读取。请点击「刷新」重试。", "This page is unavailable. Select Refresh to retry."), "banner error"));
+        return;
+    }
+    try {
+        pages[state.tab](main, state.data, heading);
+    } catch (error) {
+        main.replaceChildren(heading, el("p", t("此页面暂时无法显示。请点击「刷新」重试。",
+            "This page could not be displayed. Select Refresh to retry."), "banner error"));
+        console.error("Console page rendering failed", state.tab, error.name);
+    }
 }
 
 function chart(parent, values, clicked) {
@@ -593,7 +625,7 @@ function review(main, data) {
                 actions.append(button(t("版本已变化，刷新队列", "Revision changed, refresh queue"), () => refresh()));
             }
         } catch (error) {
-            if (request === detailRequest) content.textContent = error.message;
+            if (error.name !== "AbortError" && request === detailRequest && detail.isConnected) content.textContent = error.message;
         }
     }
 }
@@ -1153,12 +1185,18 @@ function workboard(main, data, heading) {
     async function change() {
         settings.agent = agent.value;
         const current = ++request;
-        const result = await api("/api/workboard", {action: "list", agent: agent.value});
-        if (request === current && board.isConnected) draw(result);
+        try {
+            const result = await api("/api/workboard", {action: "list", agent: agent.value});
+            if (request === current && board.isConnected) draw(result);
+        } catch (error) {
+            if (error.name !== "AbortError" && request === current && board.isConnected) {
+                board.replaceChildren(el("p", error.message, "banner error"));
+            }
+        }
     }
-    agent.addEventListener("change", () => change().catch(error => notify(error.message, true)));
-    if (agent.value === "codex") draw(data.workboard);
-    else change().catch(error => notify(error.message, true));
+    agent.addEventListener("change", change);
+    if (agent.value === "codex" && data.workboard) draw(data.workboard);
+    else change();
 }
 
 async function editTask(agent, entry) {
@@ -1490,7 +1528,7 @@ function start() {
     state.locale = preference("locale", "zh") === "en" ? "en" : "zh";
     document.documentElement.lang = state.locale === "en" ? "en" : "zh-CN";
     document.documentElement.dataset.theme = preference("theme", "dark") === "light" ? "light" : "dark";
-    const tab = location.hash.slice(1);
+    const tab = location.hash === "#studio" ? "review" : location.hash.slice(1);
     if (TABS.some(([id]) => id === tab)) state.tab = tab;
     $("menu-toggle").addEventListener("click", () => {
         const opened = $("navigation").dataset.open !== "true";

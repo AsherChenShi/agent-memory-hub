@@ -2,18 +2,25 @@
 
 from argparse import Namespace
 from contextlib import closing
+from datetime import date
 import errno
+import hmac
 from http import HTTPStatus
+from http.client import HTTPConnection
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import logging
+import os
 from pathlib import Path
 import re
 import secrets
 import socket
 import sqlite3
+import stat
 from threading import Lock
+import time
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
@@ -21,6 +28,7 @@ import memory_changes
 import memory_coauthor
 import memory_conflicts
 import memory_dream
+import memory_embeddings
 import memory_evolve
 import memory_feedback
 import memory_handoff
@@ -28,12 +36,17 @@ import memory_obsidian
 import memory_overlay
 import memory_tiers
 import memory_workboard
-from memory_episodes import clean_content, digest, identifier, local_path, read_events, vault_lock
+from memory_episodes import clean_content, digest, identifier, local_path, private_write, read_events, vault_lock
 from memory_tombstones import TombstoneBlocked
 
 HOSTS = ("127.0.0.1", "localhost", "::1")
 DEFAULT_PORT = 8765
 MAX_REQUEST = 2_100_000
+SESSION_AGE = 7 * 24 * 60 * 60
+REOPEN_AGE = 60
+SNAPSHOT_AGE = 30
+SESSION_REQUIRED = "launch the console from its local CLI session"
+LOG = logging.getLogger(__name__)
 ASSETS = {
     "/": ("index.html", "text/html"),
     "/styles.css": ("styles.css", "text/css"),
@@ -107,10 +120,78 @@ def note_result(mcp, relative, raw, **info):
     return result
 
 
+def file_version(path):
+    try:
+        entry = path.lstat()
+        target = path.stat() if stat.S_ISLNK(entry.st_mode) else entry
+    except FileNotFoundError:
+        return None
+    return (entry.st_ino, entry.st_ctime_ns, target.st_ino, target.st_ctime_ns,
+            target.st_mtime_ns, target.st_size)
+
+
+def file_versions(paths):
+    return tuple(sorted((str(path), file_version(path)) for path in set(paths)))
+
+
+class WebSnapshot:
+    """Derived, process-local data. The caller holds the vault lock."""
+    def __init__(self, root, mcp):
+        self.root = root
+        self.mcp = mcp
+        self.parts = {}
+        self.snapshot = None
+
+    def derived(self, name, key, build):
+        model = memory_embeddings.runtime(self.root)
+        if name == "conflicts":
+            key = (key, model.available(), memory_conflicts._node_executable(),
+                   file_version(self.root / memory_conflicts.DISMISSALS))
+        else:
+            key = (key, file_versions((*self.root.glob("captures/**/*.md"),
+                                       *self.root.glob("captures/**/cap_*.json"),
+                                       *self.root.glob("sources/conversations/**/*.jsonl"))))
+        previous = self.parts.get(name)
+        if previous is not None and previous[0] == key:
+            return previous[1]
+        value = build()
+        if name != "conflicts" or key[1] == model.available():
+            self.parts[name] = (key, value)
+        return value
+
+    def read(self, build):
+        root = self.root
+        input_paths = (
+            *self.mcp.iter_indexable_files(), *root.glob("captures/**/*.md"),
+            *root.glob("captures/**/cap_*.json"), *root.glob("sources/conversations/**/*.jsonl"),
+            *root.glob("inbox/transactions/*.json"), *root.glob("logs/*.json"),
+            *(root / name for name in ("logs/packs.ndjson", memory_feedback.LEGACY_LOG,
+                                       memory_feedback.FEEDBACK_LOG, memory_feedback.RECALL_LOG,
+                                       "indexes/source-index.json", memory_conflicts.DISMISSALS, ".gitignore",
+                                       *memory_obsidian.CONFIG_PROBES)),
+            *(root / "obsidian" / name for name in memory_obsidian.VIEWS),
+        )
+        # An attached team vault can change independently and enforces its firewall on each read.
+        if memory_overlay.status(root, self.mcp.yaml_like_load)["enabled"]:
+            self.snapshot = None
+            return build()
+        model = memory_embeddings.runtime(root)
+        key = (date.today(), model.available(), memory_conflicts._node_executable(), file_versions(input_paths))
+        if self.snapshot is not None:
+            previous, expires, value = self.snapshot
+            if previous == key and time.monotonic() < expires:
+                return value
+        value = build()
+        if model.available() == key[1] and not value.get("section_errors"):
+            self.snapshot = (key, time.monotonic() + SNAPSHOT_AGE, value)
+        return value
+
+
 class Console:
     def __init__(self, root, mcp):
         self.root = Path(root).resolve()
         self.mcp = mcp
+        self.snapshot = WebSnapshot(self.root, mcp)
 
     def approval_target(self, target, kind):
         directory = memory_tiers.resolve_approval_target(self.root, target, kind)
@@ -122,12 +203,19 @@ class Console:
 
     def bootstrap(self):
         with vault_lock(self.root):
-            snapshot = memory_obsidian.data(self.root, self.mcp, self.approval_target, include_graph=True,
-                                            web_approval=self.has_web_approval())
-            workboard = self.workboard({"action": "list"})
-            dreaming = memory_dream.pending_review(self.root)
+            snapshot = self.snapshot.read(lambda: memory_obsidian.data(
+                self.root, self.mcp, self.approval_target, include_graph=True,
+                web_approval=self.has_web_approval(), derived=self.snapshot.derived,
+            ))
+            errors = dict(snapshot.get("section_errors", {}))
+            workboard = memory_obsidian.optional_web_section(
+                errors, "workboard", None, lambda: self.workboard({"action": "list"}),
+            )
+            dreaming = memory_obsidian.optional_web_section(
+                errors, "dreaming", None, lambda: memory_dream.pending_review(self.root),
+            )
         return {
-            **snapshot, "workboard": workboard, "dreaming": dreaming,
+            **snapshot, "workboard": workboard, "dreaming": dreaming, "section_errors": errors,
             "server": {
                 "version": 1, "locale": "zh", "loopback": True,
                 "sensitivities": list(self.mcp.SENSITIVITY_ORDER),
@@ -642,6 +730,40 @@ def token_matches(supplied, expected):
     return bool(isinstance(supplied, str) and supplied.isascii() and secrets.compare_digest(supplied, expected))
 
 
+def browser_state(root, authority):
+    directory = Path.home() / ".local/state/agent-memory-hub/web"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or os.name == "posix" and
+            (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+        raise ValueError("console browser state must be in an owner-only directory")
+    return directory / digest(json.dumps([str(root), authority]))
+
+
+def read_owner_file(path, size):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or os.name == "posix" and
+                (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+            raise ValueError("invalid console browser state file")
+        return handle.read(size + 1)
+
+
+def session_key(path):
+    try:
+        key = read_owner_file(path, 32)
+    except FileNotFoundError:
+        try:
+            private_write(path, secrets.token_bytes(32), overwrite=False)
+        except FileExistsError:
+            pass
+        key = read_owner_file(path, 32)
+    if len(key) != 32:
+        raise ValueError("invalid console session key")
+    return key
+
+
 class ConsoleServer(ThreadingHTTPServer):
     def __init__(self, host, port, console, *, assets=WEB_ROOT):
         if host not in HOSTS:
@@ -651,7 +773,6 @@ class ConsoleServer(ThreadingHTTPServer):
         self.console = console
         self.assets = assets
         self.launch_token = secrets.token_urlsafe(32)
-        self.session_token = secrets.token_urlsafe(32)
         self.csrf_token = secrets.token_urlsafe(32)
         self.launch_used = False
         self.launch_lock = Lock()
@@ -659,10 +780,43 @@ class ConsoleServer(ThreadingHTTPServer):
         self.authority = f"{'[::1]' if host == '::1' else host}:{self.server_port}"
         self.cookie_name = f"amh_session_{self.server_port}"
         self.origin = f"http://{self.authority}"
+        try:
+            state = browser_state(console.root, self.authority)
+            self.session_key = session_key(state.with_suffix(".key"))
+            self.reopen_file = state.with_suffix(".launch")
+        except (OSError, ValueError):
+            self.server_close()
+            raise
 
     @property
     def launch_url(self):
         return f"{self.origin}/launch?token={self.launch_token}"
+
+    def sign_session(self, payload):
+        return hmac.digest(self.session_key, payload.encode("ascii"), "sha256").hex()
+
+    def new_session(self):
+        payload = f"{int(time.time()) + SESSION_AGE}.{secrets.token_urlsafe(24)}"
+        return f"{payload}.{self.sign_session(payload)}"
+
+    def valid_session(self, value):
+        if not isinstance(value, str) or not re.fullmatch(r"\d{1,12}\.[\w-]{32}\.[a-f0-9]{64}", value, re.ASCII):
+            return False
+        payload, signature = value.rsplit(".", 1)
+        return int(payload.split(".", 1)[0]) > time.time() and token_matches(signature, self.sign_session(payload))
+
+    def consume_reopen(self, token):
+        if not isinstance(token, str) or not re.fullmatch(r"[\w-]{43}", token, re.ASCII):
+            return False
+        with vault_lock(self.console.root):
+            try:
+                value = json.loads(read_owner_file(self.reopen_file, 256))
+            except FileNotFoundError:
+                return False
+            if value["expires"] <= time.time() or not token_matches(token, value["token"]):
+                return False
+            self.reopen_file.unlink()
+            return True
 
 
 class ConsoleHandler(BaseHTTPRequestHandler):
@@ -715,16 +869,19 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             pass
         name = self.server.cookie_name
         supplied = cookie[name].value if name in cookie else None
-        if not token_matches(supplied, self.server.session_token):
-            raise RequestError(403, "launch the console from its local CLI session")
+        if not self.server.valid_session(supplied):
+            raise RequestError(403, SESSION_REQUIRED, code="session_required")
 
     def _launch(self, query):
+        token = query.get("token", [None])[0]
         with self.server.launch_lock:
-            if self.server.launch_used or not token_matches(query.get("token", [None])[0], self.server.launch_token):
+            if not self.server.launch_used and token_matches(token, self.server.launch_token):
+                self.server.launch_used = True
+            elif not self.server.consume_reopen(token):
                 raise RequestError(403, "invalid or expired launch link")
-            self.server.launch_used = True
+        session = self.server.new_session()
         self._headers(302, "text/plain; charset=utf-8", 0, Location="/",
-                      Set_Cookie=f"{self.server.cookie_name}={self.server.session_token}; HttpOnly; SameSite=Strict; Path=/")
+                      Set_Cookie=f"{self.server.cookie_name}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_AGE}")
 
     def do_GET(self):
         self._handle("GET")
@@ -733,6 +890,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self._handle("POST")
 
     def _handle(self, method):
+        url = None
         try:
             url = self._route()
             if method == "GET":
@@ -752,7 +910,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._json(status, {"error": str(exc)})
         except (ConnectionError, TimeoutError):
             return
-        except (OSError, sqlite3.Error):
+        except (OSError, sqlite3.Error, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+            route = url.path if url and url.path in (*WRITES, "/api/bootstrap", "/api/note", "/api/search") else "other"
+            LOG.error("Console %s %s failed (%s)", method, route, type(exc).__name__)
             self._json(500, {"error": "local vault operation failed"})
 
     def _get(self, url):
@@ -815,6 +975,7 @@ def add_parser(groups):
     ui.add_argument("--host", choices=HOSTS, default=HOSTS[0])
     ui.add_argument("--port", type=int, help=f"Port number (default {DEFAULT_PORT}; retries with a free port)")
     ui.add_argument("--no-open", action="store_true", help="Print the one-time launch link without opening a browser")
+    ui.add_argument("--reopen", action="store_true", help="Open a fresh browser session on a running console")
     ui.add_argument("--repo", type=Path, help="Use a separate vault directory")
 
 
@@ -829,10 +990,34 @@ def bind(host, port, console):
         return ConsoleServer(host, 0, console)
 
 
+def reopen(root, host, port, no_open):
+    if not 1 <= port <= 65535:
+        raise ValueError("reopening requires a port from 1 to 65535")
+    authority = f"{'[::1]' if host == '::1' else host}:{port}"
+    with closing(HTTPConnection(host, port, timeout=3)) as conn:
+        conn.request("GET", "/", headers={"Host": authority})
+        with conn.getresponse() as response:
+            if response.status != 200 or response.getheader("Server", "").strip() != ConsoleHandler.server_version:
+                raise ValueError("no Agent Memory Hub console is running at that address")
+    state = browser_state(root, authority)
+    if not state.with_suffix(".key").is_file():
+        raise ValueError("the running console belongs to another vault or needs a restart")
+    token = secrets.token_urlsafe(32)
+    with vault_lock(root):
+        private_write(state.with_suffix(".launch"), json.dumps({"token": token, "expires": time.time() + REOPEN_AGE}))
+    launch_url = f"http://{authority}/launch?token={token}"
+    print(f"Open the local governance console: {launch_url}", flush=True)
+    if not no_open:
+        webbrowser.open(launch_url)
+    return 0
+
+
 def run(args, mcp, default_root):
     root = (args.repo or default_root).expanduser().resolve()
     if not root.is_dir():
         raise ValueError("vault directory does not exist")
+    if args.reopen:
+        return reopen(root, args.host, DEFAULT_PORT if args.port is None else args.port, args.no_open)
     mcp.ROOT = root
     mcp.DB_PATH = local_path(root, "indexes/memory.sqlite")
     mcp.SOURCE_INDEX_PATH = local_path(root, "indexes/source-index.json")

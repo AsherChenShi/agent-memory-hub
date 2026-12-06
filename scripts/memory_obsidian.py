@@ -8,9 +8,11 @@ from heapq import nlargest
 import html
 from itertools import combinations
 import json
+import logging
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import sqlite3
 import subprocess
 import time
 from urllib.parse import unquote
@@ -1315,7 +1317,7 @@ def timeline_data(mcp, rows_by_path, lineage):
     return [item for _, item in nlargest(100, dated, key=lambda entry: entry[0])]
 
 
-def data(root, mcp, resolve_approval_target, *, repo=None, include_graph=False, web_approval=False):
+def data(root, mcp, resolve_approval_target, *, repo=None, include_graph=False, web_approval=False, derived=None):
     """Local human snapshot. The per-agent list describes policy decisions."""
     root = Path(root).resolve()
     with vault_lock(root):
@@ -1327,7 +1329,7 @@ def data(root, mcp, resolve_approval_target, *, repo=None, include_graph=False, 
         with closing(mcp.connect_db()) as conn:
             repo_root = mcp.resolve_anchor_repo(repo, git_root=False) if repo is not None else root
             return data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root,
-                                 include_graph=include_graph, web_approval=web_approval)
+                                 include_graph=include_graph, web_approval=web_approval, derived=derived)
 
 
 def overlay_snapshot(root, mcp):
@@ -1367,8 +1369,17 @@ def health_facets(meta):
             "verification": verification}
 
 
+def optional_web_section(errors, name, fallback, build):
+    try:
+        return build()
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+        logging.getLogger(__name__).warning("Console section %s failed (%s)", name, type(exc).__name__)
+        errors[name] = True
+        return fallback
+
+
 def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root, *,
-                  include_graph=False, web_approval=False):
+                  include_graph=False, web_approval=False, derived=None):
     rows_by_path = {row["path"]: row for row in conn.execute(
         """SELECT id, path, title, type, project, sensitivity, status, scope, agent_visibility,
                   authority_level, updated_at, last_validated_at, summary, evidence_meta FROM memories
@@ -1450,13 +1461,23 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root, *,
             "evidence": review_evidence(note, notes_by_path, notes_by_id, source),
         })
 
-    conflicts = (web_conflicts(mcp, conn, rows_by_path, web_approval=web_approval)
-                 if include_graph else conflicts_data(conn))
-    tiers = Counter(item["tier"] for item in proposals)
+    errors = {}
     if include_graph:
-        revisions = dict(conn.execute("SELECT path, file_hash FROM files"))
+        revisions = dict(conn.execute("SELECT path, file_hash FROM files ORDER BY path"))
         for proposal in proposals:
             proposal["revision"] = revisions.get(proposal["path"])
+        conflict_inputs = tuple((path, revisions.get(path)) for path in sorted(rows_by_path)
+                                if rows_by_path[path]["status"] in {"active", "proposed"})
+
+        def build_conflicts():
+            return web_conflicts(mcp, conn, rows_by_path, web_approval=web_approval)
+
+        conflicts = optional_web_section(errors, "conflicts", [], lambda: derived(
+            "conflicts", (web_approval, conflict_inputs), build_conflicts,
+        ) if derived else build_conflicts())
+    else:
+        conflicts = conflicts_data(conn)
+    tiers = Counter(item["tier"] for item in proposals)
     emergency = mcp.emergency_state()
     flagged = sum(item["flagged"] for item in active)
     vault_status = status(root, mcp, notes)
@@ -1495,9 +1516,20 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root, *,
     }
     if include_graph:
         snapshot["retrieval"] = memory_embeddings.status(conn, memory_embeddings.runtime(root))
-        semantics = {row["path"]: json.loads(row["evidence_meta"] or "{}") for row in conn.execute(
-            "SELECT path, evidence_meta FROM memories WHERE sensitivity <> 'secret'")}
-        snapshot["graph"] = build_knowledge_graph(root, mcp, notes, lineage, conflicts, indexed_semantics=semantics)
+
+        def build_graph():
+            semantics = {row["path"]: json.loads(row["evidence_meta"] or "{}") for row in conn.execute(
+                "SELECT path, evidence_meta FROM memories WHERE sensitivity <> 'secret'")}
+            return build_knowledge_graph(root, mcp, notes, lineage, conflicts, indexed_semantics=semantics)
+
+        graph_inputs = (tuple((note.path.as_posix(), revisions.get(note.path.as_posix()) or
+                              memory_episodes.digest(json.dumps([note.meta, note.body], default=str))) for note in notes),
+                        lineage, conflicts)
+        snapshot["graph"] = optional_web_section(
+            errors, "graph", {"nodes": [], "edges": [], "color_legend": {}},
+            lambda: derived("graph", graph_inputs, build_graph) if derived else build_graph(),
+        )
+        snapshot["section_errors"] = errors
     return snapshot
 
 
