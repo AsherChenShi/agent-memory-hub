@@ -20,6 +20,7 @@ import memory_feedback
 import memory_overlay
 import memory_episodes
 import memory_semantics
+import memory_embeddings
 from memory_captures import backfill_titles, bare_title, capture_title, readable_title, redact_urls_in_text
 from memory_coauthor import review_item
 from memory_conflicts import active_canonical, conflict_groups, governing_rule
@@ -780,7 +781,7 @@ def graph_title(note):
     return readable_title(note.meta.get("summary"), heading, note.body, fallback="未命名")
 
 
-def build_knowledge_graph(root, mcp, notes, lineage, conflicts):
+def build_knowledge_graph(root, mcp, notes, lineage, conflicts, *, indexed_semantics=None):
     root = Path(root).resolve()
     nodes, edges, known = {}, {}, {}
     aliases = defaultdict(set)
@@ -835,7 +836,7 @@ def build_knowledge_graph(root, mcp, notes, lineage, conflicts):
             add_node(key, item["id"], None, item["title"], item["type"],
                      nodes[item["archive_path"]]["project"], None, item["status"], "inbox")
 
-    def connect(origin, target, kind, relation=None, evidence=()):
+    def connect(origin, target, kind, relation=None, evidence=(), *, card=None, inferred=False):
         if origin in nodes and target in nodes and origin != target:
             if kind == "conflict":
                 origin, target = sorted((origin, target))
@@ -844,6 +845,13 @@ def build_knowledge_graph(root, mcp, notes, lineage, conflicts):
             if relation:
                 edge["relation_type"] = relation
                 edge["evidence_refs"] = sorted(set(edge.get("evidence_refs", ())) | set(evidence))
+            if card is not None:
+                edge["evidence_ids"] = sorted(set(edge.get("evidence_ids", ())) | {nodes[card]["id"]})
+                edge["evidence_keys"] = sorted(set(edge.get("evidence_keys", ())) | {card})
+                edge["inferred"] = edge.get("inferred", True) and inferred
+                endpoint_layers = {nodes[origin]["layer"], nodes[target]["layer"]}
+                if "entity" in endpoint_layers:
+                    edge["edge_layer"] = "concept" if len(endpoint_layers) == 1 else "evidence"
 
     for edge in lineage["edges"]:
         origin, target, kind = edge["from"], edge["to"], edge["kind"]
@@ -874,22 +882,20 @@ def build_knowledge_graph(root, mcp, notes, lineage, conflicts):
     entity_aliases, per_note, declarations = defaultdict(set), defaultdict(dict), {}
     for key, note in known.items():
         node = nodes[key]
-        if node["layer"] != "memory" or node["status"] != "active":
+        if not (node["layer"] == "memory" and node["status"] == "active"
+                or note.path.parts[0] == "sources" and node["status"] in {"active", "captured"}):
             continue
-        declared = memory_semantics.semantic_metadata(note.meta)
+        if indexed_semantics is None:
+            declared = memory_semantics.extract(note.meta, node["title"], note.body, note.path, note.id)
+        else:
+            declared = indexed_semantics.get(key, {})
         declarations[key] = declared.get("relations", [])
-        explicit = declared.get("entities", [])
-        inferred = memory_semantics.inferred_entities(note.meta, node["title"], note.path)
-        seen = set()
-        for entity in (*explicit, *inferred):
+        for entity in declared.get("entities", []):
             entity_id = memory_semantics.entity_key(entity)
-            if entity_id in seen:
-                continue
-            seen.add(entity_id)
             if entity_id not in nodes:
                 add_node(entity_id, entity["id"], None, entity["name"], "entity", node["project"],
                          node["sensitivity"], "active", "entity", "entity")
-                nodes[entity_id].update(entity_type=entity["type"], projects=[])
+                nodes[entity_id].update(entity_type=entity["type"], projects=[], evidence_count=0)
             entry = nodes[entity_id]
             if node["project"] and node["project"] not in entry["projects"]:
                 entry["projects"].append(node["project"])
@@ -904,8 +910,6 @@ def build_knowledge_graph(root, mcp, notes, lineage, conflicts):
                 alias = memory_semantics.identity(alias)
                 entity_aliases[alias].add(entity_id)
                 per_note[key].setdefault(alias, set()).add(entity_id)
-            predicate = "belongs_to" if entity["type"] == "project" else "mentions"
-            connect(key, entity_id, "semantic", predicate, (key,))
 
     def resolve_endpoint(ref, key):
         if ref in nodes and nodes[ref]["layer"] == "entity":
@@ -914,7 +918,8 @@ def build_knowledge_graph(root, mcp, notes, lineage, conflicts):
         if target := resolve(ref, key):
             return target
         alias = memory_semantics.identity(ref.removeprefix("entity:"))
-        matches = per_note[key].get(alias) or entity_aliases.get(alias, ())
+        canonical = memory_semantics.identity(memory_semantics.ALIASES.get(alias, alias))
+        matches = per_note[key].get(alias) or entity_aliases.get(alias) or entity_aliases.get(canonical, ())
         return next(iter(matches)) if len(matches) == 1 else None
 
     def episode_node(project, ref):
@@ -953,16 +958,28 @@ def build_knowledge_graph(root, mcp, notes, lineage, conflicts):
         for relation in declarations.get(key, ()):
             predicate = relation["relation_type"]
             origin = resolve_endpoint(relation["from"], key) if "from" in relation else key
-            target = resolve_endpoint(relation["to"], key)
+            target = key if predicate == "evidenced_by" and relation["to"] in {note.id, key} else resolve_endpoint(relation["to"], key)
             if predicate == "evidenced_by" and origin and not target:
                 target = episode_node(project, relation["to"])
             kind = {"supersedes": "supersedes", "contradicts": "conflict",
                     "evidenced_by": "evidence"}.get(predicate, "semantic")
-            connect(origin, target, kind, predicate, (key, *relation.get("evidence_refs", ())))
+            if origin and target and (nodes[origin]["layer"] == "entity" or nodes[target]["layer"] == "entity"):
+                kind = "semantic"
+            refs = (key, *relation.get("evidence_refs", ()))
+            inference = relation.get("inferred", False) or nodes[key]["layer"] != "memory"
+            connect(origin, target, kind, predicate, refs, card=key, inferred=inference)
+            for reference in relation.get("evidence_ids", ()):
+                if (card := resolve(reference, key)) in declarations and card != key:
+                    connect(origin, target, kind, predicate, refs, card=card, inferred=inference)
 
-    for origin, target, _, _ in edges:
-        nodes[origin]["degree"] += 1
-        nodes[target]["degree"] += 1
+    entity_evidence = defaultdict(set)
+    for (origin, target, _, _), edge in edges.items():
+        for key in (origin, target):
+            nodes[key]["degree"] += 1
+            if nodes[key]["layer"] == "entity":
+                entity_evidence[key].update(edge.get("evidence_keys", ()))
+    for key, cards in entity_evidence.items():
+        nodes[key]["evidence_count"] = len(cards)
     return {"nodes": list(nodes.values()), "edges": [
         edges[key] for key in sorted(edges)
     ], "color_legend": GRAPH_COLORS.copy()}
@@ -1461,7 +1478,10 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root, *,
                                                include_rates=include_graph),
     }
     if include_graph:
-        snapshot["graph"] = build_knowledge_graph(root, mcp, notes, lineage, conflicts)
+        snapshot["retrieval"] = memory_embeddings.status(conn, memory_embeddings.runtime(root))
+        semantics = {row["path"]: json.loads(row["evidence_meta"] or "{}") for row in conn.execute(
+            "SELECT path, evidence_meta FROM memories WHERE sensitivity <> 'secret'")}
+        snapshot["graph"] = build_knowledge_graph(root, mcp, notes, lineage, conflicts, indexed_semantics=semantics)
     return snapshot
 
 

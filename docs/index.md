@@ -11,16 +11,20 @@ developer/reference docs and is the in-repo home for the directory layout.
 | `implementation-map.md` | as-built: plan→file map, divergences, change log | verified |
 | `local-memory-upgrade.md` | local Dreaming implementation, CLI and acceptance | implemented |
 | [`live-benchmark-report.md`](live-benchmark-report.md) | reproducible A/B benchmark for recall and memory governance | verified |
-| [`public-dataset-benchmark.md`](public-dataset-benchmark.md) | BM25 and governed recall on LongMemEval-Cleaned Oracle and LoCoMo | verified |
-| [`usage.md`](usage.md) | command reference, WorkBuddy setup, episode import and handoff receipts | verified |
-| [`phone-gateway.md`](phone-gateway.md) | Telegram, Feishu and WeChat ClawBot setup | verified |
-| [`im-gateway-implementation.md`](im-gateway-implementation.md) | transport adapters, capture lifecycle and local state | implemented |
+| [`public-dataset-benchmark.md`](public-dataset-benchmark.md) | v2 BM25 and governed recall benchmark on LongMemEval-Cleaned Oracle and LoCoMo | verified |
+| [`memory-review-followup-acceptance.md`](memory-review-followup-acceptance.md) | holdout recall and bounded Dreaming follow-up search | verified |
+| `usage.md` | full command reference (index/query, WorkBuddy setup and episode import, gateway, capture) | verified |
+| [`phone-gateway.md`](phone-gateway.md) | Telegram, Feishu and personal WeChat ClawBot setup, commands and troubleshooting | verified |
+| [`im-gateway-implementation.md`](im-gateway-implementation.md) | Transport adapters, capture lifecycle, local state and verification | implemented |
+| [`github-update-2026-11.md`](github-update-2026-11.md) | November changes and IM upgrade notes | published with code |
 | `security-hardening.md` | secret scanning, fail-closed, staleness, rate limits | verified |
-| `secret-manager-recipes.md` | macOS Keychain SecretRef patterns | verified |
+| `secret-manager-recipes.md` | SecretRef backends and setup | verified |
+
+Set up a shared vault and PR review with the [one-hour team onboarding](team-onboarding-1h.md).
 
 ## The three zones
 
-The vault keeps curated memory, capture staging, and expiring task handoffs
+The vault keeps curated memory, capture staging, and expiring workboard notes
 in separate zones. Candidates enter Zone A through the review gate.
 
 ```text
@@ -45,16 +49,16 @@ in separate zones. Candidates enter Zone A through the review gate.
 
   inbox/                     proposals/ needs-review/ rejected/ (review gate into Zone A)
 
-  ── Zone W · Workboard (expiring, outside the memory index) ────────
-  reports/workboard/         task notes and recipient-bound handoff receipts
+  ── Zone W · Workboard (expiring, outside the durable index) ────────
+  reports/workboard/         task notes and recipient-bound handoffs
 
   ── Machinery (code-coupled — DO NOT move; binaries hard-code paths) ─
   bin/                       agent-memory-mcp / -cli / -message-gateway
   scripts/                   phase*_check.rb (test boundaries), secret_scan.py, hooks/
   policies/                  agent-permissions.yaml (the only enforced permission source),
                              sensitivity-policy, export-rules, threat-model, staleness, context-pack-templates
-  indexes/                   memory.sqlite (FTS5), vectors/ (empty — not enabled)
-  exports/                   codex|claude|antigravity|gemini|workbuddy|hermes|openclaw/  generated
+  indexes/                   memory.sqlite (FTS5, semantics, vectors), vectors/ (offline model assets)
+  exports/                   codex|claude|antigravity|gemini|workbuddy|hermes|openclaw/  generated, read-only
   secrets/                   refs.yaml / devices.yaml  (references only — no secret values)
   gateway/                   command-routes / trusted-users / rate-limits
   evals/                     recall-tests.yaml / security-tests.yaml
@@ -67,7 +71,7 @@ in separate zones. Candidates enter Zone A through the review gate.
 | Path | Zone | Meaning |
 |---|---|---|
 | `captures/inbox/` | B | raw saved links/text waiting to be processed into sources |
-| `inbox/` (`proposals/`, `needs-review/`, `rejected/`) | gate | candidate memories awaiting human approval into `wiki/` |
+| `inbox/` (`proposals/`, `needs-review/`, `rejected/`) | B review gate | pending proposals, extracted candidates, and rejected items |
 
 ## "AGENTS.md" — three distinct things
 
@@ -83,9 +87,6 @@ Default to the lightest tool. Add weight only when a real bottleneck appears.
 
 | Currently | Trigger to upgrade | Then add |
 |---|---|---|
-| files + ripgrep / SQLite FTS5 | recurring semantic recall misses | vector index |
-| `agents/registry.md` + `agent-permissions.yaml` | a 3rd/4th agent enters daily use | split registry |
-| `inbox/` + `git mv` review | proposals pile up (10+/day) | approve/reject CLI |
-| manual monthly hygiene | active memories silently contradict | staleness/conflict engine |
-| single-Mac Keychain | adding a 2nd device | age migration bundle |
+| SQLite FTS5 + local vectors | recall misses confirmed on project tasks | tune hybrid retrieval against those cases |
+| external secret backend | encrypted offline device migration is needed | age migration bundle |
 | one vault + Git | a real near-miss data loss | Restic disaster drill |

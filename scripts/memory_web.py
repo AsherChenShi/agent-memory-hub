@@ -133,6 +133,14 @@ class Console:
             },
         }
 
+    def search(self, query, mode):
+        if not query.strip() or len(query) > 1000:
+            raise ValueError("query must contain 1 to 1000 characters")
+        return self.mcp.search_memories({
+            "query": query, "retrieval": mode, "agent": "codex", "status": "active",
+            "record_log": False, "explain": True, "limit": 20,
+        })
+
     def _relative(self, key, *, canonical_only=False):
         if not isinstance(key, str):
             raise ValueError("note id or path must be a string")
@@ -719,6 +727,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._session()
             if url.path == "/api/bootstrap":
                 self._json(200, {**self.server.console.bootstrap(), "csrf_token": self.server.csrf_token})
+                return
+            if url.path == "/api/search":
+                self._json(200, self.server.console.search(
+                    query.get("q", [""])[0], query.get("retrieval", [None])[0],
+                ))
                 return
             if url.path == "/api/note":
                 if "id" not in query:

@@ -1332,25 +1332,54 @@ function remember(key, value) {
 function searchNotes() {
     if (!state.data) return;
     const search = input("search");
+    search.placeholder = "输入问题、关键词或记忆标识符";
     const results = el("div", "", "stack dialog-list");
+    results.setAttribute("aria-live", "polite");
     const content = el("div", "", "stack");
-    content.append(field(t("标题、路径或 ID", "Title, path or ID"), search), results);
+    content.append(field("搜索记忆", search), results);
     const items = [...state.data.graph.nodes, ...state.data.active_memories.filter(item => item.layer === "team")];
-    function draw() {
+    let generation = 0, debounce;
+
+    async function draw() {
+        const request = ++generation;
+        const query = search.value.trim();
         results.replaceChildren();
-        const matches = search.value.trim() ? filterRows(items, {search: search.value}).slice(0, 20) : [];
-        if (!matches.length && search.value.trim()) empty(results);
-        for (const item of matches) {
+        if (!query) return;
+        const direct = filterRows(items, {search: query}).slice(0, 20);
+        let found;
+        try {
+            found = await api("/api/search?" + new URLSearchParams({q: query}));
+        } catch (error) {
+            if (generation !== request || search.value.trim() !== query || !search.isConnected) return;
+            results.append(el("p", error.message, "muted"));
+        }
+        if (generation !== request || search.value.trim() !== query || !search.isConnected) return;
+        if (found) {
+            results.append(el("p", found.retrieval?.mode === "hybrid" ? "本地语义 + BM25" : "BM25 关键词检索", "muted"));
+        }
+        const matches = new Map();
+        for (const item of [...direct, ...(found?.items ?? [])]) {
+            const key = (item.layer === "team" ? "team:" : "") + (item.path ?? item.key);
+            if (!matches.has(key)) matches.set(key, item);
+        }
+        if (!matches.size && found) empty(results);
+        for (const item of [...matches.values()].slice(0, 20)) {
             const row = el("p");
             row.append(button(item.title, async () => {
                 $("confirm-dialog").close();
-                await inspect(item, $("search-notes"));
-            }, "note-link"), " ", badge(item.type));
+                if (item.layer === "entity") {
+                    state.graph.layer = "semantic";
+                    openPage("graph", {focus: item.key});
+                } else await inspect(item, $("search-notes"));
+            }, "note-link"), " ", el("span", labelFor("type", item.type), "metadata"));
             results.append(row);
         }
     }
-    search.addEventListener("input", draw);
-    ask(t("全局查找记忆", "Find memory"), {content, action: t("关闭", "Close")});
+    search.addEventListener("input", () => {
+        clearTimeout(debounce);
+        debounce = setTimeout(draw, 220);
+    });
+    ask("全局查找记忆", {content, action: "关闭"});
     search.focus();
 }
 

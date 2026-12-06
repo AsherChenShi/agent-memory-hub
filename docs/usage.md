@@ -72,13 +72,20 @@ The native model receives only separately authorized evidence.
 
 ### Semantic graph and procedural exports
 
-Add `entities` and `relations` to a formal memory card as frontmatter lists.
-An entity has `name`, optional `id`, and a type such as `module` or `protocol`.
-A relation has `to`, `relation_type`, optional `from` (defaults to the current
-card), and optional `evidence_refs`. Endpoints can refer to memory IDs, vault
-paths, or declared entity IDs. The graph recognizes `depends_on`, `mitigates`,
-`implements`, `supersedes`, `contradicts`, and `evidenced_by`. The graph layer
-selector can focus on formal cards and their semantic entities.
+Proposals and approved cards receive `entities` and `relations` in frontmatter.
+The extractor combines reviewed declarations with normalized concepts from project
+metadata, tags, headings and text. Derived records carry `inferred: true`.
+Revisions recompute these records from the reviewed Markdown. The derived SQLite
+index holds the same metadata for legacy cards and source evidence. The backfill
+leaves the Markdown files intact.
+
+A relation has `to`, `relation_type`, optional `from` (the current card by default),
+and evidence card IDs and references. A `#body-Ln` reference counts lines from the
+start of the Markdown body, below frontmatter. Entity endpoints use canonical
+names or declared IDs. Predicates include `belongs_to`, `part_of`, `depends_on`,
+`mitigates`, `implements` and `replaces`. In the Web console, select **语义层 · 实体关系**
+for the concept graph. Select a concept to open its evidence layer and choose a
+card to inspect. Source-derived relations are inferences with source anchors.
 
 Procedure cards can include `trigger`, ordered `steps`, `script_entry`, and
 `verify_cmd`. `bin/agent-memory-cli hygiene skill-candidates` combines deduplicated
@@ -91,6 +98,41 @@ revision review.
 `exports/skills/<name>/SKILL.md`. Use `--out <directory>` for an explicit destination
 or `--name <slug>` to choose the skill name. Exports are reviewable local files.
 The exporter renders procedures and verification commands as text.
+
+### Offline hybrid retrieval
+
+Search and task-specific context sections use BM25 plus multilingual E5 cosine
+neighbors, merged by reciprocal ranks with bounded, existing feedback and
+staleness signals. Search and context packs accept `retrieval: "lexical"`
+(`--retrieval lexical` on MCP CLI) to reproduce BM25. Lexical mode also covers
+historical and delegated reads and serves as a fallback when the runtime is absent.
+Vectors cover active, non-secret canonical Markdown. Normal access rules still
+apply before vector ranking. Context simulations reuse existing vectors read-only.
+
+Install the optional runtime from the vault root. Setup downloads only the Python
+dependencies, tokenizer and published ONNX model. Inference runs locally over a
+private subprocess channel.
+
+```bash
+uv venv --python 3.12 indexes/vectors/.venv
+uv pip install --python indexes/vectors/.venv/bin/python 'onnxruntime==1.23.2' 'tokenizers==0.22.2' 'numpy==2.4.3'
+assets=indexes/vectors/multilingual-e5-small
+model_revision=761b726dd34fb83930e26aab4e9ac3899aa1fa78
+model_url="https://huggingface.co/Xenova/multilingual-e5-small/resolve/$model_revision"
+mkdir -p "$assets"
+curl -fLSs "$model_url/onnx/model_quantized.onnx" -o "$assets/model.onnx"
+curl -fLSs "$model_url/tokenizer.json" -o "$assets/tokenizer.json"
+printf '%s  %s\n' f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193 "$assets/model.onnx" \
+  0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39 "$assets/tokenizer.json" | shasum -a 256 -c
+bin/agent-memory-cli index embeddings
+bin/agent-memory-cli index status
+bin/agent-memory-mcp search "大模型安全防护" --explain --no-record-log
+```
+
+`index embeddings` reports how many passages were computed. Subsequent runs reuse
+vectors for unchanged passages. `index status` and the Web bootstrap report
+local availability and current coverage. SQLite and the optional runtime assets
+stay under ignored paths in `indexes/`. [Model card](https://huggingface.co/intfloat/multilingual-e5-small)
 
 ### Import a selected WorkBuddy session
 

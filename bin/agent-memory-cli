@@ -1090,6 +1090,11 @@ def build_parser() -> argparse.ArgumentParser:
     for command in (emergency_status, emergency_set):
         command.add_argument("--json", action="store_true")
 
+    index = groups.add_parser("index", help="Inspect or rebuild local retrieval indexes")
+    index_sub = index.add_subparsers(dest="action", required=True)
+    index_sub.add_parser("embeddings", help="Build or incrementally refresh offline vectors")
+    index_sub.add_parser("status", help="Show local vector coverage and availability")
+
     memory = groups.add_parser("memory", help="Manage canonical memory locally")
     memory_sub = memory.add_subparsers(dest="action", required=True)
     recall = memory_sub.add_parser("recall", help="Recall one active wiki memory")
@@ -1238,6 +1243,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return memory_team_pr.command(ROOT, _mcp(), args)
     if args.group == "emergency":
         return emergency_command(args)
+    if args.group == "index":
+        result = _mcp().embedding_index(build=args.action == "embeddings")
+        _print(result)
+        return int(args.action == "embeddings" and (
+            not result["available"] or result["eligible"] != result["indexed"]))
     if args.group == "memory":
         if args.action == "recall":
             return memory_recall(args)

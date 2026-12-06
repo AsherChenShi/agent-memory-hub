@@ -58,6 +58,7 @@ import memory_overlay
 import memory_delegation
 import memory_feedback
 import memory_semantics
+import memory_embeddings
 from memory_trace import references
 
 try:
@@ -105,7 +106,7 @@ EXCLUDED_DIRS = OBSIDIAN_DIRS | {
 NESTED_EXCLUDED_DIRS = EXCLUDED_DIRS - {"packs"}
 
 INDEX_EXTENSIONS = {".md", ".yaml", ".yml"}
-EVIDENCE_INDEX_VERSION = 7
+EVIDENCE_INDEX_VERSION = 11
 STEM_INDEX_VERSION = 5
 MISLEADING_THRESHOLD = 2
 
@@ -1320,6 +1321,7 @@ def init_db(conn: sqlite3.Connection) -> None:
         """
     )
     memory_feedback.init_db(conn)
+    memory_embeddings.init_db(conn)
     # Idempotent migration: add last_validated_at for staleness detection.
     # If the column is new, clear the files table so the next refresh_index
     # re-indexes everything and populates the new column (index is derived).
@@ -1392,11 +1394,21 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
         evidence.update(memory_semantics.semantic_metadata(metadata))
         evidence.update(memory_semantics.procedure_metadata(metadata))
     evidence.update(episodic)
+    if is_markdown and Path(relative_path).parts[0] in {"wiki", "profile", "agents", "projects", "sources"}:
+        if metadata.get("status", "active") not in {"proposed", "superseded", "recalled", "rejected"}:
+            extracted = memory_semantics.extract(
+                metadata, str(metadata.get("title") or first_heading(body) or path.stem), body,
+                Path(relative_path), str(metadata.get("id") or relative_path),
+            )
+            evidence.update({key: values for key, values in extracted.items() if values})
     supplied_summary = metadata.get("summary")
     if unchanged:
         row = conn.execute("SELECT evidence_meta FROM memories WHERE path = ?", (relative_path,)).fetchone()
         if row and not isinstance(supplied_summary, str):
-            evidence = json.loads(row["evidence_meta"] or "{}") | evidence
+            prior = json.loads(row["evidence_meta"] or "{}")
+            for field in memory_semantics.SEMANTIC_FIELDS:
+                prior.pop(field, None)
+            evidence = prior | evidence
             conn.execute("UPDATE memories SET evidence_meta = ? WHERE path = ?",
                          (json.dumps(evidence, ensure_ascii=False), relative_path))
             return False
@@ -1564,6 +1576,7 @@ def _populate_index(conn):
         remove_memory_for_path(conn, missing)
         removed += 1
 
+    memory_embeddings.prune(conn)
     if backfill_metadata or backfill_stems:
         conn.execute(f"PRAGMA user_version = {max(EVIDENCE_INDEX_VERSION, STEM_INDEX_VERSION)}")
     conn.commit()
@@ -2098,6 +2111,32 @@ def retrieval_explanation(row, item, terms, reasons):
     }
 
 
+def embedding_index(*, build=False):
+    if build:
+        refresh_index()
+    with closing(connect_db()) as conn:
+        init_db(conn)
+        model = memory_embeddings.runtime(ROOT)
+        built = memory_embeddings.sync(conn, model) if build else {}
+        return memory_embeddings.status(conn, model) | built
+
+
+def semantic_query(conn, query, mode, *, update=False):
+    if mode not in (None, "hybrid", "lexical"):
+        raise ValueError("retrieval must be hybrid or lexical")
+    if not query or mode == "lexical" or memory_delegation.active.get() or emergency_state()["mode"] != "normal":
+        return None
+    model = memory_embeddings.runtime(ROOT)
+    if not model.available():
+        return None
+    if update:
+        memory_embeddings.sync(conn, model)
+    if not memory_embeddings.status(conn, model)["indexed"]:
+        return None
+    vectors = model.embed([query[:3500]], "query")
+    return vectors[0] if vectors else None
+
+
 @memory_delegation.guarded(lambda: ROOT, read=True)
 def search_memories(args: Dict[str, Any], *, record_hashes: bool = False, as_of: Optional[str] = None) -> Dict[str, Any]:
     require_agent_access()
@@ -2105,9 +2144,11 @@ def search_memories(args: Dict[str, Any], *, record_hashes: bool = False, as_of:
         as_of = memory_conflicts.parse_date(as_of, "as-of").isoformat()
     refresh_index()
     with closing(connect_db()) as conn, memory_overlay.index(ROOT, yaml_like_load, init_db, index_file) as team:
+        vector = semantic_query(conn, str(args.get("query") or "").strip(), args.get("retrieval"),
+                                update=True) if as_of is None else None
         conn.execute("BEGIN")
         result = merged_candidates(conn, team, args, record_hashes=record_hashes, as_of=as_of,
-                                   decay_stale=as_of is None)
+                                   decay_stale=as_of is None, query_vector=vector)
     items = (item for item in result["items"] if item["status"] == "active" or as_of is not None)
     overrides, conflicts = adjudicate_layers(items, result.get("team_rules", ()))
     result.pop("team_rules", None)
@@ -2143,9 +2184,10 @@ def layer_rules(team_conn, args):
 
 
 def merged_candidates(conn, team, args, *, record_hashes=False, as_of=None, rules=None,
-                      hard_rules=False, expand_stems=True, decay_stale=False):
+                      hard_rules=False, expand_stems=True, decay_stale=False, query_vector=None, semantic_types=()):
     result = search_candidates(conn, args, record_hashes=record_hashes, as_of=as_of,
-                               expand_stems=expand_stems, decay_stale=decay_stale)
+                               expand_stems=expand_stems, decay_stale=decay_stale, query_vector=query_vector,
+                               semantic_types=semantic_types)
     team_conn, blocked = team
     if team_conn is None or as_of is not None:
         return result
@@ -2180,7 +2222,8 @@ def adjudicate_layers(items, team_rules):
 
 
 def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="personal",
-                      include_superseded=False, expand_stems=True, decay_stale=False):
+                      include_superseded=False, expand_stems=True, decay_stale=False, query_vector=None,
+                      semantic_types=()):
     agent = str(args.get("agent") or "codex")
     query = str(args.get("query") or "").strip()
     explain = truthy(args.get("explain"))
@@ -2210,6 +2253,7 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
         where.append("m.status IN ('active', 'superseded', 'recalled')")
     elif include_superseded:
         where.append("m.status IN ('active', 'superseded')")
+    vector_where, vector_params = where.copy(), params.copy()
     terms = fts_terms(query, expand_stems=expand_stems)
     fts_query = " OR ".join(f'"{term}"' for term in terms)
     stem_query = " OR ".join(f'"{term}"' for term in dict.fromkeys(
@@ -2245,7 +2289,7 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
     else:
         source, order = "memories m", "m.updated_at DESC, m.path"
         score = "NULL"
-        if as_of is not None and query:
+        if query and (as_of is not None or query_vector is not None):
             where.append("0")  # a nonempty query with no searchable terms
     hashes = ", files.file_hash" if record_hashes else ""
     sql = (f"{prefix}SELECT m.*, fb.helpful, fb.misleading, {feedback_projection()}, "
@@ -2258,11 +2302,41 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY " + order
     ranked, denied = [], 0
-    decay_stale = decay_stale and bool(fts_query) and not memory_delegation.active.get()
+    decay_stale = decay_stale and bool(fts_query or query_vector is not None) and not memory_delegation.active.get()
     today = dt.date.fromisoformat(day)
     filtered, source_hashes = [], {}
     terms = list(dict.fromkeys(term.casefold() for term in terms))
-    for row in conn.execute(sql, params):
+    lexical_rows = list(conn.execute(sql, params))
+    lexical_ranks = {}
+    vector_matches = {}
+    semantic_rows = []
+    if query_vector is not None:
+        joins = ("LEFT JOIN memory_feedback fb ON fb.memory_id = m.id "
+                 "LEFT JOIN memory_feedback_buckets b ON b.memory_id = m.id")
+        vector_rows = conn.execute(
+            f"SELECT m.*, fb.helpful, fb.misleading, {feedback_projection()}, NULL AS bm25_score,"
+            f" vf.file_hash, v.embedding FROM memories m {memory_embeddings.VECTOR_JOIN} {joins}"
+            f" WHERE {' AND '.join([memory_embeddings.ELIGIBLE, 'v.model_name = ?', *vector_where])}",
+            [memory_embeddings.MODEL_VERSION, *vector_params],
+        )
+        scored = []
+        for row in vector_rows:
+            if authorize(row, agent) != "allow":
+                continue
+            evidence = json.loads(row["evidence_meta"] or "{}")
+            if not memory_conflicts.valid_on(evidence, day):
+                continue
+            similarity = memory_embeddings.cosine(query_vector, row["embedding"])
+            if similarity >= memory_embeddings.MIN_SIMILARITY:
+                boost = 0.025 if row["type"] in semantic_types else 0.0
+                scored.append((similarity + boost, similarity, row))
+        scored.sort(key=lambda entry: (-entry[0], entry[2]["path"]))
+        vector_matches = {row["id"]: (rank, similarity)
+                          for rank, (_, similarity, row) in enumerate(scored[:30], 1)}
+        lexical_ids = {row["id"] for row in lexical_rows}
+        semantic_rows = [row for _, _, row in scored[:30] if row["id"] not in lexical_ids]
+
+    for row in (*lexical_rows, *semantic_rows):
         item = row_to_item(row, agent, include_body=as_of is not None, repo_root=repo_root,
                            allow_historical=as_of is not None or include_superseded)
         if item is None:
@@ -2284,9 +2358,18 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
         counts = memory_feedback.buckets(row) if item["access"] == "allow" else {}
         # Use the capped net signal as a modest adjustment to lexical relevance.
         signal = memory_feedback.effective_score(counts) if counts and decay_stale else 0.0
-        rank_score = (row["bm25_score"] or 0.0) * (1.0 - penalty) * (1.0 + 0.05 * max(-5.0, signal))
+        lexical_score = (row["bm25_score"] or 0.0) * (1.0 - penalty) * (1.0 + 0.05 * max(-5.0, signal))
+        rank_score = lexical_score
+        semantic_rank, similarity = vector_matches.get(row["id"], (None, None))
+        if vector_matches and row["bm25_score"] is not None and item["access"] == "allow":
+            lexical_ranks[row["id"]] = len(lexical_ranks) + 1
+        lexical_rank = lexical_ranks.get(row["id"])
+        if vector_matches and item["access"] == "allow":
+            rank_score = -memory_embeddings.fusion(lexical_rank, semantic_rank, signal, penalty)
+        elif vector_matches:
+            rank_score = 0.0  # Reference-only hits never use hidden body scores for fusion.
         if item.get("session_id") and not memory_delegation.active.get():
-            item["_bm25_score"] = rank_score
+            item["_bm25_score"] = lexical_score
             item["_body_text"] = row["body"] or ""
         anchor_demoted = bool(item.get("anchor_missing") or item.get("anchor_invalid"))
         feedback_demoted = bool(counts and memory_feedback.demoted(counts))
@@ -2303,6 +2386,9 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
             if penalty:
                 reasons.append("staleness_demoted")
             item["explanation"] = dict(retrieval_explanation(row, item, terms, reasons), layer=layer)
+            if item["access"] == "allow" and vector_matches:
+                item["explanation"].update(lexical_rank=lexical_rank, semantic_rank=semantic_rank,
+                                           cosine_similarity=similarity)
         ranked.append((anchor_demoted or feedback_demoted, rank_score, item))
         if record_hashes:
             source_hashes[item["id"]] = {"path": item["path"], "hash": row["file_hash"]}
@@ -2313,9 +2399,11 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
         "agent": agent,
         "denied_count": 0 if memory_delegation.active.get() else denied,
         "items": [item for _, _, item in sorted(ranked, key=lambda entry: (
-            entry[0], entry[1] if decay_stale else 0,
+            entry[0], entry[1] if decay_stale or vector_matches else 0,
         ))],
         "index": str(DB_PATH),
+        "retrieval": {"mode": "hybrid" if query_vector is not None else "lexical",
+                      **({"model": memory_embeddings.MODEL} if query_vector is not None else {})},
     }
     if explain:
         result["filtered_items"] = filtered
@@ -2617,11 +2705,20 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         if not record_log:
             conn.row_factory = sqlite3.Row
             _populate_index(conn)
+            if not claims and args.get("retrieval") != "lexical":
+                memory_embeddings.copy_cache(ROOT, DB_PATH, conn)
+        vector = semantic_query(conn, task.strip(), args.get("retrieval"), update=record_log)
         conn.execute("BEGIN")
         rules = layer_rules(team[0], {"agent": agent, "_context_project": project or ""})
-        # Keep the pack's fixed section prompts on surface BM25 for stable context budgets.
+        semantic_sections = {
+            "Relevant Decisions": ("decision", "knowledge_node"),
+            "Known Pitfalls": ("pitfall", "runbook", "procedural"),
+        }
         matches = [merged_candidates(conn, team, payload, record_hashes=record_log, rules=rules,
-                                     hard_rules=(title == "Hard Rules"), expand_stems=False)
+                                     hard_rules=(title == "Hard Rules"), expand_stems=False,
+                                     query_vector=vector if title in semantic_sections else None,
+                                     semantic_types=semantic_sections.get(title, ()), decay_stale=bool(
+                                         vector is not None and title in semantic_sections))
                    for title, payload in requests]
     shared_ids = {item["id"] for result in matches for item in result["items"] if item["layer"] == "team"}
     for result in matches:
@@ -2744,6 +2841,8 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         "budget_tokens": budget_tokens,
         "content": content,
         "source_ids": sorted(set(included_ids)),
+        "retrieval": {"mode": "hybrid", "model": memory_embeddings.MODEL} if vector is not None
+                     else {"mode": "lexical"},
         "budget_estimator": "conservative_utf8_bytes",
         "estimated_tokens": len(content.encode("utf-8")),
         "denied_count": denied_total,
@@ -3024,6 +3123,7 @@ def propose_write(args: Dict[str, Any], *, workboard_entry_id: Optional[str] = N
         f"- Approve: `agent-memory-cli proposals approve {proposal_id}`",
         f"- Reject:  `agent-memory-cli proposals reject {proposal_id} --reason ...`",
     ])
+    metadata.update(memory_semantics.extract(metadata, title, body_md, Path(rel_path(proposal_path)), proposal_id))
     result = {
         "proposal_id": proposal_id,
         "path": rel_path(proposal_path),
@@ -3359,6 +3459,7 @@ def tool_schemas() -> List[Dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "retrieval": {"type": "string", "enum": ["hybrid", "lexical"]},
                     "session_key": {"type": "string"},
                     "query": {"type": "string"},
                     "cwd": {"type": "string", "description": "Repository working directory for optional code anchor checks."},
@@ -3409,6 +3510,7 @@ def tool_schemas() -> List[Dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "retrieval": {"type": "string", "enum": ["hybrid", "lexical"]},
                     "session_key": {"type": "string"},
                     "task": {"type": "string"},
                     "cwd": {"type": "string"},
@@ -3559,15 +3661,16 @@ def tool_schemas() -> List[Dict[str, Any]]:
                     "body": {"type": "string", "description": "The durable learning in Markdown. Reference Keychain for any secret; never inline a secret value."},
                     "project": {"type": "string"},
                     "evidence_refs": {"type": "array", "items": {"type": "string"}},
-                    "entities": {"type": "array", "maxItems": 16, "items": {"anyOf": [
+                    "entities": {"type": "array", "maxItems": 64, "items": {"anyOf": [
                         {"type": "string"}, {"type": "object", "properties": {
                             "id": {"type": "string"}, "name": {"type": "string"},
                             "type": {"type": "string", "enum": list(memory_semantics.ENTITY_TYPES)},
                         }, "required": ["name"]},
                     ]}},
-                    "relations": {"type": "array", "maxItems": 24, "items": {"type": "object", "properties": {
+                    "relations": {"type": "array", "maxItems": 128, "items": {"type": "object", "properties": {
                         "from": {"type": "string"}, "to": {"type": "string"},
                         "relation_type": {"type": "string", "enum": list(memory_semantics.RELATION_TYPES)},
+                        "evidence_ids": {"type": "array", "items": {"type": "string"}},
                         "evidence_refs": {"type": "array", "items": {"type": "string"}},
                     }, "required": ["to", "relation_type"]}},
                     **{key: {"type": "string", "maxLength": 800} for key in ("trigger", "script_entry", "verify_cmd")},
@@ -3869,6 +3972,7 @@ def main() -> int:
     search_parser.add_argument("--sensitivity")
     search_parser.add_argument("--limit", type=int, default=10)
     search_parser.add_argument("--explain", action="store_true")
+    search_parser.add_argument("--retrieval", choices=("hybrid", "lexical"))
 
     get_parser = subparsers.add_parser("get", help="Get one memory by id or path")
     get_parser.add_argument("id_or_path")
@@ -3896,6 +4000,7 @@ def main() -> int:
     pack_parser.add_argument("--task-type")
     pack_parser.add_argument("--budget-tokens", type=int, default=6000)
     pack_parser.add_argument("--explain", action="store_true")
+    pack_parser.add_argument("--retrieval", choices=("hybrid", "lexical"))
     pack_parser.add_argument("--include-demoted", action="store_true")
     pack_parser.add_argument("--no-record-log", dest="record_log", action="store_false")
 

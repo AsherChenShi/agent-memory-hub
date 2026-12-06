@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import sys
 import memory_feedback
+import memory_semantics
 from memory_conflicts import governing_rule, topic_metadata
 from memory_episodes import clean_content, digest, get_event, private_write, safe_path
 from memory_provenance import RootProvenance
@@ -271,6 +272,10 @@ def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=Fal
         approved["evidence_refs"] = sorted(set(references(meta.get("evidence_refs"))) | inherited_refs)
     source=proposal.relative_to(Path(root).resolve()).as_posix()
     if not retained:
+        semantics = memory_semantics.extract(approved, approved.get("title", ""), body, Path(destination), meta["id"])
+        for field in memory_semantics.SEMANTIC_FIELDS:
+            approved.pop(field, None)
+        approved.update(semantics)
         changes[destination]={'before':None,'after':mcp.markdown_with_frontmatter(approved,body)}
     before = proposal.read_bytes().decode("utf-8") if conflict_resolution else proposal.read_text()
     changes[source]={'before':before,'after':None}
