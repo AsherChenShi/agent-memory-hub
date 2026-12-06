@@ -3,9 +3,13 @@
 from calendar import monthrange
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
+from itertools import combinations
 import json
 from math import exp, log
+import os
+from pathlib import Path
 import re
+import shutil
 import unicodedata
 
 from memory_episodes import LEVELS, clean_content, digest, identifier, safe_path
@@ -19,8 +23,8 @@ BOUNDARY_DESCRIPTIONS = {
     "invalidated_when": "Conditions or counterexamples under which this memory expires or must be re-verified.",
 }
 BOUNDARY_LIMIT = 500
-HISTORY_FIELDS = ("approved_at", "recalled_at", "superseded_by", "superseded_at")
-HISTORICAL_STATUSES = {"superseded", "recalled"}
+HISTORY_FIELDS = ("approved_at", "recalled_at", "supersedes", "superseded_by", "superseded_at", "expired_at")
+HISTORICAL_STATUSES = {"superseded", "recalled", "expired"}
 AUTHORITY_RANK = {
     authority: rank for rank, authority in enumerate((
         "external_source", "inferred", "trusted_source",
@@ -408,8 +412,8 @@ def historical_on(conn, row, evidence, day):
     start = _recorded_date(evidence.get("valid_from") or evidence.get("approved_at") or evidence.get("created_at"))
     if not start or start > day:
         return False
-    if row["status"] == "recalled":
-        end = _recorded_date(evidence.get("recalled_at"))
+    if row["status"] in {"recalled", "expired"}:
+        end = _recorded_date(evidence.get(row["status"] + "_at"))
     elif row["status"] == "superseded":
         end = _recorded_date(evidence.get("superseded_at"))
         if not end and evidence.get("superseded_by"):
@@ -476,6 +480,262 @@ def conflict_groups(active, project=None):
         if len(peers) > 1:
             groups.append({"topic_key": topic, "scope": scope, "project": name, "items": peers})
     return groups
+
+
+DISMISSALS = "indexes/conflict-dismissals.json"
+GOVERNANCE_TYPES = ("policy_conflict", "stale_fact", "active_overlap", "inbox_redundant")
+FOOTER = re.compile(r"^## (?:Evidence|Lineage|Provenance|Review(?: Status)?|Rejection)\s*$", re.M)
+TERMS = re.compile(r"[a-z][a-z0-9+-]*|[\u3400-\u9fff]+")
+URL_OR_LINK = re.compile(r"https?://[^\s)\]>]+|\[[^\]]+\]\([^)]+\)|`[^\n`]*[/\\][^\n`]*`", re.I)
+VERSION = re.compile(r"\b\d+\.\d+(?:\.\d+)?\b")
+RULE_ACTIONS = (
+    (r"关闭|禁用|停用|解除|\bdisable[sd]?\b|\bturn off\b", r"保持|(?<!不)启用|开启|\benable[sd]?\b|\bkeep\b"),
+    (r"禁止|不允许|不得|\bforbid\w*\b|\b(?:do not|must not) allow\b",
+     r"(?<!不)允许|准许|\b(?:allow(?:s|ed)?|permit(?:s|ted)?)\b"),
+    (r"跳过|豁免|不要求|\bskip\b|\bexempt\w*\b", r"仍需|必须|\brequire\w*\b|\bmust\b"),
+)
+NODE_MISSING = re.compile(
+    r"(?:未安装|没有安装|缺少)[^\n。；]{0,18}\bnode(?:\.js)?\b"
+    r"|\bnode(?:\.js)?\b[^\n。；]{0,18}(?:未安装|尚未安装|不可用|\bnot (?:installed|available)\b)",
+    re.I,
+)
+CLI_ONLY = re.compile(
+    r"(?:晋升|入库|审批|批准)[^\n。；]{0,24}(?:只经|仅经|只通过|仅通过|只能通过)[^\n。；]{0,12}"
+    r"\bCLI(?:\s+approve)?\b|\b(?:canonical (?:writes|approvals)|approval)\b[^\n.]{0,24}\bCLI[- ]only\b",
+    re.I,
+)
+REVISION_CUE = re.compile(r"替换|修订|更新|取代|revises|replaces", re.I)
+OLD_RULE_CUE = re.compile(r"(?:替换|修订|取代)(?:了)?(?:之前|此前|原有|旧版)|\b(?:revises|replaces) the (?:old|previous)\b", re.I)
+
+
+def normalized_title(value):
+    return re.sub(r"[^\w]+", "", unicodedata.normalize("NFKC", value).casefold())
+
+
+def substantive_text(body):
+    return FOOTER.split(body, maxsplit=1)[0].strip()
+
+
+def _terms(text):
+    result = set()
+    text = URL_OR_LINK.sub("", text)
+    for term in TERMS.findall(unicodedata.normalize("NFKC", text).casefold()):
+        if term.isascii():
+            if len(term) >= 2 and term not in CONTENT_STOP:
+                result.add(term)
+        else:
+            result.update(term[i:i + 2] for i in range(len(term) - 1))
+    return result
+
+
+def _coverage(left, right):
+    return len(left & right) / max(1, min(len(left), len(right)))
+
+
+def _sentences(item):
+    text = item["title"] + "\n" + substantive_text(item["body"])
+    return list(dict.fromkeys(line.strip(" -#*\t") for line in re.split(r"[\n。；!?]+", text)
+                              if 8 <= len(line.strip()) <= 550))
+
+
+def _title_phrases(title):
+    parts = TERMS.findall(URL_OR_LINK.sub("", title).casefold())
+    phrases = {a + " " + b for a, b in zip(parts, parts[1:])
+               if a.isascii() and b.isascii() and not ({a, b} & (CONTENT_STOP | {"knowledge", "node"}))}
+    phrases.update(part[i:i + 3] for part in parts if not part.isascii() for i in range(len(part) - 2))
+    return phrases
+
+
+def _aligned_excerpt(left, right):
+    best = (0, "", "")
+    for a, a_terms in left:
+        for b, b_terms in right:
+            shared = len(a_terms & b_terms)
+            if shared >= 5:
+                weight = shared * shared / len(a_terms | b_terms)
+                if weight > best[0]:
+                    best = (weight, a, b)
+    return best
+
+
+def _relation(left, right):
+    return left["id"] in right.get("supersedes", ()) or right["id"] in left.get("supersedes", ())
+
+
+def _scope_compatible(left, right):
+    return (left["scope"] == "global" or right["scope"] == "global"
+            or (left["scope"], left["project"]) == (right["scope"], right["project"]))
+
+
+def _opposing_statements(left, right, left_lines, right_lines):
+    # Routing names in headings can refer to a worker while the rule text
+    # concerns a router. Prefer statements from the card itself.
+    left_title, right_title = (normalized_title(item["title"]) for item in (left, right))
+    left_lines = [(line, terms) for line, terms in left_lines if normalized_title(line) != left_title]
+    right_lines = [(line, terms) for line, terms in right_lines if normalized_title(line) != right_title]
+    best = (0, None)
+    for a, a_terms in left_lines:
+        for b, b_terms in right_lines:
+            shared = a_terms & b_terms
+            if len(shared) < 2 or _coverage(a_terms, b_terms) < 0.12:
+                continue
+            for negative, positive in RULE_ACTIONS:
+                if ((re.search(negative, a, re.I) and not re.search(negative, b, re.I)
+                     and re.search(positive, b, re.I))
+                        or (re.search(negative, b, re.I) and not re.search(negative, a, re.I)
+                            and re.search(positive, a, re.I))):
+                    named_subject = _title_phrases(a) & _title_phrases(b)
+                    rank = len(shared) * _coverage(a_terms, b_terms) + sum(
+                        2 for phrase in named_subject if phrase.isascii())
+                    if rank > best[0]:
+                        best = (rank, [a, b])
+    if best[1]:
+        return best[1]
+    # A later card can name its predecessor and explicitly revise the rule
+    # without using a literal antonym. A mere cross-reference is insufficient.
+    for old, new in ((left, right), (right, left)):
+        newer = (new.get("created_at") or "") > (old.get("created_at") or "")
+        same_subject = _title_phrases(old["title"]) & _title_phrases(new["title"])
+        for line in _sentences(new):
+            if ((old["id"] in line and REVISION_CUE.search(line))
+                    or (newer and same_subject and OLD_RULE_CUE.search(line))):
+                return [line if item is new else old["title"] for item in (left, right)]
+    return None
+
+
+def _stale_fact(item, *, node, web_approval):
+    for sentence in _sentences(item):
+        if re.search(r"当时|曾经|如果|假设|\b(?:if|previously|historically)\b", sentence, re.I):
+            continue
+        if node and NODE_MISSING.search(sentence):
+            return (f"本机只读探针通过 shutil.which('node') 找到可执行文件 {node}。", sentence)
+        if web_approval and CLI_ONLY.search(sentence):
+            return ("当前仓库的本机 Web 控制台已注册 POST /api/proposals，并支持人工批准。", sentence)
+    return None
+
+
+def _node_executable():
+    # launchd often omits shell-managed binaries from PATH.
+    directories = ["/opt/homebrew/bin", "/usr/local/bin",
+                   *(str(path) for path in sorted((Path.home() / ".nvm/versions/node").glob("*/bin")))]
+    return shutil.which("node", path=os.pathsep.join([os.environ.get("PATH", os.defpath), *directories]))
+
+
+def review_group(kind, items, note, *, similarity=None, excerpts=(), extra=None):
+    items = sorted(items, key=lambda item: (item.get("created_at") or item["updated_at"] or "", item["id"]),
+                   reverse=True)
+    content = sorted((item["path"], item["content_hash"]) for item in items)
+    version = sorted((item["path"], item["file_hash"]) for item in items)
+    pairs = list(combinations(content, 2)) if len(content) > 1 else [content]
+    fingerprints = [digest(json.dumps([kind, pair], ensure_ascii=False)) for pair in pairs]
+    return {
+        **(extra or {}), "id": digest(json.dumps([kind, version], ensure_ascii=False)),
+        "type": kind, "fingerprints": fingerprints, "evidence_note": note, "similarity": similarity,
+        "items": items, "excerpts": dict(excerpts),
+    }
+
+
+def dismissals(root):
+    path = safe_path(root, DISMISSALS)
+    if path != root / DISMISSALS:
+        raise ValueError("conflict dismissal path cannot use symbolic links")
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def governance_groups(root, items, similarity, *, exact_groups=None, web_approval=False):
+    """Join exact topic peers with local semantic and independently verified facts."""
+    active = [item for item in items if item["status"] == "active"]
+    wiki = [item for item in active if item["path"].startswith("wiki/")]
+    groups, exact = [], set()
+    visible = {item["path"]: item for item in active}
+    exact_groups = conflict_groups(active) if exact_groups is None else exact_groups
+    for group in exact_groups:
+        if any(item["path"] not in visible for item in group["items"]):
+            continue
+        peers = [visible[item["path"]] for item in group["items"]]
+        exact.update(frozenset((a["path"], b["path"])) for a, b in combinations(peers, 2))
+        groups.append(review_group("policy_conflict", peers, "主题键、作用域和最高权威级别一致。",
+                                   extra={key: group[key] for key in ("topic_key", "scope", "project")}))
+
+    node = _node_executable()
+    for item in wiki:
+        fact = _stale_fact(item, node=node, web_approval=web_approval)
+        if fact:
+            note, sentence = fact
+            groups.append(review_group("stale_fact", [item], note, excerpts=[(item["id"], sentence)]))
+
+    summaries = {item["path"]: _terms(item["summary"] or substantive_text(item["body"])[:1000])
+                 for item in items}
+    titles = {item["path"]: _terms(item["title"]) for item in items}
+    phrases = {item["path"]: _title_phrases(item["title"]) for item in items}
+    lines = {item["path"]: [(line, _terms(line)) for line in _sentences(item)] for item in items}
+    for left, right in combinations(wiki, 2):
+        a, b = left["path"], right["path"]
+        if frozenset((a, b)) in exact or _relation(left, right):
+            continue
+        score = similarity(a, b)
+        if score is None or score < .90:
+            continue
+        shared_title = titles[a] & titles[b]
+        title_close = len(shared_title) >= 2 and _coverage(titles[a], titles[b]) >= .28
+        body_close = _coverage(summaries[a], summaries[b]) >= .25
+        explicit_link = left["id"] in right["body"] or right["id"] in left["body"]
+        named_topic = bool(phrases[a] & phrases[b])
+        if (score >= .92 and _scope_compatible(left, right)
+                and (title_close or body_close or explicit_link or named_topic)):
+            opposite = _opposing_statements(left, right, lines[a], lines[b])
+            if opposite:
+                groups.append(review_group("policy_conflict", [left, right], "发现可能互斥的规则或未建立替代关系的修订。",
+                                           similarity=score, excerpts=zip((left["id"], right["id"]), opposite)))
+                continue
+        alignment, excerpt_a, excerpt_b = _aligned_excerpt(lines[a], lines[b])
+        similar_preferences = (left["type"] == right["type"] == "preference" and score >= .92
+                               and (bool(shared_title) or left["scope"] != right["scope"])
+                               and _coverage(summaries[a], summaries[b]) >= .12 and alignment >= .5)
+        same_type = left["type"] == right["type"]
+        if same_type and (named_topic and alignment >= 1 or title_close and body_close and score >= .92
+                          or similar_preferences):
+            groups.append(review_group("active_overlap", [left, right], "标题、摘要或主题实体重合，需核对各自的适用范围。",
+                                       similarity=score, excerpts=[(left["id"], excerpt_a), (right["id"], excerpt_b)]))
+
+    proposals = [item for item in items if item["path"].startswith("inbox/proposals/")]
+    for proposal in proposals:
+        matches = []
+        for other in wiki:
+            a, b = proposal["path"], other["path"]
+            score = similarity(a, b)
+            declared = proposal["id"] in other.get("supersedes", ()) or any(
+                proposal["id"] in line and re.search(r"取代|替代|替换|覆盖|supersedes|replaces", line, re.I)
+                for line in _sentences(other))
+            same_title = normalized_title(proposal["title"]) == normalized_title(other["title"])
+            aligned = bool(phrases[a] & phrases[b]) and _aligned_excerpt(lines[a], lines[b])[0] >= 1.5
+            if declared or (score is not None and score >= .92 and (same_title or aligned)):
+                matches.append((declared, score if score is not None else -1, other["path"], other))
+        if matches:
+            declared, score, _, other = max(matches, key=lambda match: match[:3])
+            note = "正式卡记录了对此待审提案的替代关系。" if declared else "待审提案与正式卡内容重合，请核对差异后裁决。"
+            groups.append(review_group("inbox_redundant", [proposal, other], note,
+                                       similarity=score if score >= 0 else None, extra={"kept_path": other["path"]}))
+
+    captures = [item for item in items if item["path"].startswith("inbox/needs-review/")]
+    for left, right in combinations(captures, 2):
+        a, b = left["path"], right["path"]
+        left_versions, right_versions = (set(VERSION.findall(item["title"])) for item in (left, right))
+        if left_versions and right_versions and left_versions.isdisjoint(right_versions):
+            continue
+        score = similarity(a, b)
+        left_core, right_core = (substantive_text(item["body"]) for item in (left, right))
+        left_terms, right_terms = _terms(left_core), _terms(right_core)
+        substantial = min(len(left_terms - {"summary", "key", "points", "knowledge", "node"}),
+                          len(right_terms - {"summary", "key", "points", "knowledge", "node"})) >= 8
+        if (left_core and left_core == right_core
+                or substantial and score is not None and score >= .93 and _coverage(left_terms, right_terms) >= .62):
+            groups.append(review_group("inbox_redundant", [left, right], "采集内容存在重复，请核对各条保留的来源和细节。",
+                                       similarity=score))
+    ignored = dismissals(root)
+    return sorted((group for group in groups if any(key not in ignored for key in group["fingerprints"])),
+                  key=lambda group: (GOVERNANCE_TYPES.index(group["type"]), -len(group["items"]),
+                                     -(group["similarity"] or 0), group["id"]))
 
 
 def conflict_target(root, item):

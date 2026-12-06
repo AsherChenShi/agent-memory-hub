@@ -130,3 +130,12 @@ test("graph uses shared native control sizing and a dedicated playback row", asy
     assert.match(graph, /range\.setAttribute\("aria-valuetext",/);
     assert.match(graph, /playback\.append\([^;]*play,[^;]*speed\), range, progress, rewind\)/);
 });
+
+test("conflict review shortcut and filter states have accessible markup", async () => {
+    const html = await readFile(join(web, "index.html"), "utf8");
+    assert.match(html, /<button type="button" id="conflict-shortcut"[^>]*disabled>/);
+    assert.match(html, /<span id="conflict-count" class="conflict-count"><\/span>/);
+    const script = await readFile(join(web, "app.js"), "utf8");
+    assert.match(script, /aria-label", "按冲突类型筛选"/);
+    assert.match(script, /aria-pressed", String\(selected === type\)/);
+});

@@ -4,11 +4,12 @@ import json
 from contextlib import closing
 from pathlib import Path
 import re
+import secrets
 import sys
 import memory_feedback
 import memory_semantics
-from memory_conflicts import governing_rule, topic_metadata
-from memory_episodes import clean_content, digest, get_event, private_write, safe_path
+from memory_conflicts import DISMISSALS, conflict_target, dismissals, governing_rule, topic_metadata
+from memory_episodes import LEVELS, clean_content, digest, get_event, private_write, safe_path
 from memory_provenance import RootProvenance
 from memory_tombstones import LEDGER, check_tombstones, ledger_change, record_for
 from memory_trace import references
@@ -75,7 +76,7 @@ def _flush_feedback(root, journal, record):
     private_write(journal, json.dumps(record, ensure_ascii=False, indent=2))
 
 
-def _apply_transaction(root, mcp, transaction_id, operation, changes, *, resolution=None, feedback=()):
+def _apply_transaction(root, mcp, transaction_id, operation, changes, *, resolution=None, feedback=(), vectors=False):
     journal = safe_path(root, f"inbox/transactions/{transaction_id}.json")
     record = {"state": "prepared", "operation": operation, "files": changes}
     if resolution is not None:
@@ -93,6 +94,8 @@ def _apply_transaction(root, mcp, transaction_id, operation, changes, *, resolut
                 if operation == "renew" and path.read_bytes() != change["after"].encode("utf-8"):
                     raise ValueError("renewal write did not match the verified frontmatter edit")
         result = mcp._refresh_index()
+        if vectors:
+            mcp.embedding_index(update=True)
         record["state"] = "committed"
         private_write(journal, json.dumps(record, ensure_ascii=False, indent=2))
     except Exception:
@@ -179,6 +182,104 @@ def reject(root, mcp, proposal, meta, body, reason):
     }
     _apply_transaction(root, mcp, f"reject-{memory_id}", "reject", changes)
     return {"rejected": memory_id, "to": destination, "reason": reason}
+
+
+def _adjudication_edit(mcp, before, meta, **fields):
+    from memory_evolve import FRONTMATTER
+
+    frontmatter = FRONTMATTER.match(before)
+    if not frontmatter:
+        raise ValueError("adjudication requires existing frontmatter")
+    expected = {**meta, **fields}
+    metadata = FRONTMATTER.match(mcp.markdown_with_frontmatter(expected, ""))
+    if mcp.yaml_like_load(metadata["meta"]) != expected:
+        raise ValueError("adjudication would alter protected frontmatter")
+    header = metadata[0].replace("\n", frontmatter["newline"])
+    return header + before[frontmatter.end():]
+
+
+def adjudicate(root, mcp, group, action, keep, reason):
+    """Apply the owner's reviewed group under the existing vault and journal protocol."""
+    reason = clean_content(reason)
+    kind = group["type"]
+    items = group["items"]
+    today = dt.date.today().isoformat()
+    audit = {"group_id": group["id"], "type": kind, "by": "web_ui", "at": mcp.now_iso(),
+             "reason": reason, "kept_path": keep, "targets": []}
+    notes = {}
+    for item in items:
+        target = conflict_target(root, item)
+        path = target["path"]
+        raw = (root / path).read_bytes()
+        if digest(raw) != target["hash"]:
+            raise ValueError("conflict target changed during review; re-run conflicts resolve")
+        before = raw.decode("utf-8")
+        meta, _ = mcp.split_frontmatter(before.replace("\r\n", "\n"))
+        if (meta.get("id") != item["id"] or (meta.get("status") or "active") != item["status"]
+                or meta.get("sensitivity", "confidential") not in LEVELS.keys() - {"secret"}):
+            raise ValueError("conflict target identity, status or sensitivity changed")
+        notes[path] = (before, meta)
+        audit["targets"].append({"id": item["id"], **target})
+    if action == "dismiss" and keep is None:
+        path = safe_path(root, DISMISSALS)
+        existing = dismissals(root)
+        before = path.read_text() if path.exists() else None
+        after = json.dumps({**existing, **dict.fromkeys(group["fingerprints"], audit)}, ensure_ascii=False, indent=2)
+        changes = {DISMISSALS: {"before": before, "after": after}}
+    elif action == "retain" and kind in {"policy_conflict", "active_overlap"} and keep in notes:
+        if any(not path.startswith("wiki/") or governing_rule(meta) for path, (_, meta) in notes.items()):
+            raise ValueError("governing rules and non-wiki notes require manual review")
+        winner, winner_meta = notes[keep]
+        older = {path: pair for path, pair in notes.items() if path != keep}
+        if any(winner_meta["id"] in references(meta.get("supersedes")) for _, meta in older.values()):
+            raise ValueError("the selection would reverse an existing supersedes relationship")
+        changes = {
+            path: {"before": before, "after": _adjudication_edit(
+                mcp, before, meta, status="superseded", superseded_by=winner_meta["id"],
+                superseded_at=today, updated_at=today,
+            )} for path, (before, meta) in older.items()
+        }
+        supersedes = list(dict.fromkeys([*references(winner_meta.get("supersedes")),
+                                         *(meta["id"] for _, meta in older.values())]))
+        changes[keep] = {"before": winner, "after": _adjudication_edit(
+            mcp, winner, winner_meta, supersedes=supersedes, updated_at=today)}
+    elif action == "archive" and kind == "inbox_redundant" and keep in notes:
+        required_keep = group.get("kept_path")
+        if required_keep is not None and keep != required_keep:
+            raise ValueError("select the covering canonical note")
+        changes = {}
+        for path, (before, meta) in notes.items():
+            if path == keep:
+                continue
+            if (Path(path).parent.as_posix() not in {"inbox/proposals", "inbox/needs-review"}
+                    or meta["status"] != "proposed"):
+                raise ValueError("only pending redundant entries can be archived")
+            destination = f"inbox/rejected/{Path(path).name}"
+            target = safe_path(root, destination)
+            if target != root / destination or target.exists() or destination in changes:
+                raise ValueError("archive destination already exists or is symbolic")
+            # A redundant entry is archived with its text intact. Its claim was
+            # not disproved, so do not create a content tombstone.
+            changes[path] = {"before": before, "after": None}
+            changes[destination] = {"before": None, "after": _adjudication_edit(
+                mcp, before, meta, status="rejected", rejected_at=today, updated_at=today,
+                reject_reason=reason, redundant_with=notes[keep][1]["id"],
+            )}
+    elif action == "expire" and kind == "stale_fact" and keep is None and len(notes) == 1:
+        path, (before, meta) = next(iter(notes.items()))
+        if not path.startswith("wiki/") or governing_rule(meta):
+            raise ValueError("governing rules and non-wiki notes require manual review")
+        changes = {path: {"before": before, "after": _adjudication_edit(
+            mcp, before, meta, status="expired", expired_at=today, expiry_reason=reason, updated_at=today)}}
+    else:
+        raise ValueError("action is unavailable for this conflict group")
+    operation = "conflict-" + action
+    transaction = operation + "-" + secrets.token_hex(12)
+    _apply_transaction(root, mcp, transaction, operation, changes, resolution=audit,
+                       vectors=action in {"retain", "expire"})
+    if action != "dismiss":
+        _refresh_obsidian(root, mcp, operation)
+    return {"ok": True, "action": action, "transaction": transaction}
 
 
 def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=False):

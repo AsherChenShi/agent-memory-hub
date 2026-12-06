@@ -62,6 +62,36 @@ class DreamTests(unittest.TestCase):
         self.assertEqual(list(self.root.glob('inbox/proposals/*.md')),[])
         self.assertNotIn('proposals',dream.show(self.root,run))
 
+    def test_duplicate_drafts_merge_evidence_without_combining_distinct_commands(self):
+        second_source = self.root / 'second.jsonl'
+        second_source.write_text(json.dumps(dict(session_id='s2', event_id='e2', timestamp='2026-11-20T10:01:00+08:00',
+            kind='user_message', content='Confirm the same Python test command in another observation.')) + '\n')
+        ep.import_episode(self.root, second_source, 'ours', 'project-public')
+        first = self.item()
+        other = first | {'title': 'ＣＵＲＲＥＮＴ test-command', 'evidence_refs': ['s2:e2'],
+                         'reason': 'A second observation confirms the reusable command.'}
+        distinct = first | {'title': 'Bash retry · different command'}
+        run = self.prepared()
+        self.assertEqual(2, dream.analyze(self.root, run, {'changes': [first, other, distinct]}, mcp=self.m)['changes'])
+        merged, kept = dream.show(self.root, run)['changes']
+        self.assertEqual(['s1:e1', 's2:e2'], merged['evidence_refs'])
+        self.assertIn(other['reason'], merged['reason'])
+        self.assertEqual(distinct, kept)
+        self.assertEqual([merged], dream.merge_candidates([merged, other]))
+
+        legacy = self.prepared()
+        with mock.patch.object(dream, 'merge_candidates', side_effect=lambda changes, **_: changes):
+            dream.analyze(self.root, legacy, {'changes': [first, other, distinct]}, mcp=self.m)
+        self.assertEqual(1, dream.deduplicate_pending(self.root, legacy)['merged'])
+        plan = dream.run_dir(self.root, legacy) / 'plan.json'
+        before = plan.read_bytes()
+        self.assertEqual(0, dream.deduplicate_pending(self.root, legacy)['merged'])
+        self.assertEqual(before, plan.read_bytes())
+        self.assertEqual(['s1:e1', 's2:e2'], dream.show(self.root, legacy)['changes'][0]['evidence_refs'])
+        dream.propose(self.root, self.m, legacy, [1], True)
+        with self.assertRaisesRegex(ValueError, 'unapplied'):
+            dream.deduplicate_pending(self.root, legacy)
+
     def test_supersede_corrects_future_recall_with_traceable_evidence(self):
         self.memory('old','ours','project')
         run,ident=self.proposal(self.item('supersede',['old']))

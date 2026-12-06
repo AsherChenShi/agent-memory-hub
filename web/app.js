@@ -25,7 +25,7 @@ const FILTERED = {
 const ACCESS = {allow: ["全文", "Full"], reference: ["引用", "Reference"], deny: ["拒绝", "Denied"]};
 const EVENTS = {
     created: ["创建", "Created"], approved: ["批准", "Approved"], updated: ["更新", "Updated"],
-    superseded: ["被替代", "Superseded"], recalled: ["撤回", "Recalled"], feedback: ["反馈", "Feedback"],
+    superseded: ["被替代", "Superseded"], recalled: ["撤回", "Recalled"], expired: ["已标记过期", "Expired"], feedback: ["反馈", "Feedback"],
 };
 const AGES = ["0–30", "31–90", "91–180", "181+", "unknown"];
 const STALE = {
@@ -300,6 +300,7 @@ function openPage(tab, options = {}) {
     if (!TABS.some(([id]) => id === tab)) return;
     state.tab = tab;
     if (options.queue) state.queue = options.queue;
+    if (options.allConflicts) state.filters.conflicts = "all";
     if (options.filters) Object.assign(state.queues[state.queue], options.filters);
     if (options.focus) Object.assign(state.graph, {focus: options.focus, search: "", mode: "network"});
     if (location.hash !== "#" + tab) history.replaceState(null, "", "#" + tab);
@@ -333,6 +334,10 @@ async function refresh(message) {
 
 function nav() {
     const navigation = $("navigation");
+    const conflictShortcut = $("conflict-shortcut");
+    const conflictCount = state.data?.action_summary.conflicts_count;
+    conflictShortcut.disabled = conflictCount === undefined;
+    $("conflict-count").textContent = conflictCount ?? "";
     navigation.replaceChildren();
     for (const [id, icon, zh, en] of TABS) {
         if (GROUPS[id]) navigation.append(el("div", t(...GROUPS[id]), "nav-group"));
@@ -419,7 +424,7 @@ function overview(main, data, heading) {
         gauge(t("L3 待审", "L3 pending"), fmt(actions.pending_by_tier.L3),
             t("全部提案 ", "All proposals ") + counts.proposals, "risk",
             () => openPage("review", {queue: "proposals", filters: {tier: "L3", search: "", project: ""}})),
-        gauge(t("现行冲突", "Active conflicts"), fmt(actions.conflicts_count), t("待人工裁决", "Awaiting resolution"),
+        gauge(t("待裁决记忆", "Active conflicts"), fmt(actions.conflicts_count), t("待人工裁决", "Awaiting resolution"),
             "warn", () => openPage("conflicts")),
         gauge(t("超期 / 标记", "Stale / flagged"), counts.stale + " / " + counts.flagged, t("健康巡检", "Health checks"),
             "warn", () => openPage("health")),
@@ -432,16 +437,16 @@ function overview(main, data, heading) {
     for (const [title, items, tab, queue] of [
         [t("近期提案", "Pending proposals"), data.proposals.slice().sort((a, b) => b.tier.localeCompare(a.tier)), "review", "proposals"],
         [t("采集条目", "Captured items"), data.captures, "review", "captures"],
-        [t("主题冲突", "Topic conflicts"), data.conflicts, "conflicts", null],
+        [t("待裁决组", "Conflict groups"), data.conflicts, "conflicts", null],
     ]) {
         const card = el("article", "", "card");
         card.append(el("h3", title + " · " + items.length));
         for (const item of items.slice(0, 3)) {
             const row = el("p");
-            row.append(button(item.title ?? item.topic_key, () => {
+            row.append(button(item.title ?? conflictTitle(item), () => {
                 if (queue) state.queues[queue] = {selected: item.path};
-                openPage(tab, {queue});
-                if (!queue) document.getElementById("conflict-" + data.conflicts.indexOf(item))?.scrollIntoView();
+                openPage(tab, {queue, allConflicts: !queue});
+                if (!queue) document.getElementById("conflict-" + item.id)?.scrollIntoView();
             }, "note-link"));
             if (item.tier) row.append(" ", badge(item.tier, item.tier === "L3" ? "risk" : ""));
             card.append(row);
@@ -820,32 +825,130 @@ function renderDebugger(main, data) {
     draw();
 }
 
-function conflicts(main, data) {
-    if (!data.conflicts.length) empty(main, t("当前没有需要裁决的冲突。", "No current conflicts require resolution."));
-    for (const [index, group] of data.conflicts.entries()) {
-        const panel = section(group.topic_key, main, "stack");
-        panel.id = "conflict-" + index;
-        panel.append(badge([group.scope, group.project].filter(Boolean).join(" · "), "warn"));
-        const grid = el("div", "", "grid");
+const CONFLICT_TYPES = {
+    all: "全部", policy_conflict: "策略冲突", stale_fact: "事实过期",
+    active_overlap: "正式卡重叠", inbox_redundant: "待审冗余",
+};
+
+function conflictTitle(group) {
+    return group.topic_key ?? group.items[0]?.title ?? CONFLICT_TYPES[group.type];
+}
+
+function conflicts(main, data, heading) {
+    const selected = state.filters.conflicts ?? "all";
+    const counts = data.action_summary.conflicts_by_type ?? {};
+    heading.append(el("span", `${data.conflicts.length} 组待裁决`, "conflict-count"));
+    const filters = el("div", "", "conflict-filters");
+    filters.setAttribute("role", "group");
+    filters.setAttribute("aria-label", "按冲突类型筛选");
+    for (const [type, label] of Object.entries(CONFLICT_TYPES)) {
+        const count = type === "all" ? data.conflicts.length : counts[type] ?? 0;
+        const choice = button("", () => {
+            state.filters.conflicts = type;
+            render();
+            $("view").querySelector('.conflict-filters [aria-pressed="true"]')?.focus();
+        }, "conflict-filter");
+        choice.setAttribute("aria-pressed", String(selected === type));
+        choice.append(el("span", label), el("span", count, "conflict-count"));
+        filters.append(choice);
+    }
+    main.append(filters);
+    const groups = data.conflicts.filter(group => selected === "all" || selected === group.type);
+    if (!groups.length) empty(main, "此分类暂无待裁决条目。");
+    for (const group of groups) {
+        const panel = el("section", "", "section conflict-panel");
+        panel.id = "conflict-" + group.id;
+        panel.setAttribute("aria-label", CONFLICT_TYPES[group.type] + " · " + conflictTitle(group));
+        const header = el("div", "", "conflict-header");
+        const signal = el("div", "", "badges");
+        const label = badge(CONFLICT_TYPES[group.type], group.type === "policy_conflict" ? "risk" : "warn");
+        const title = el("h2", "", "conflict-type");
+        title.append(label);
+        signal.append(title);
+        if (Number.isFinite(group.similarity)) {
+            signal.append(el("span", `语义相似度 ${(group.similarity * 100).toFixed(1)}%`, "metadata"));
+        }
+        header.append(signal);
+        if (group.topic_key) header.append(el("p", group.topic_key, "metadata"));
+        header.append(el("p", group.evidence_note, "muted"));
+        panel.append(header);
+        const grid = el("div", "", "conflict-grid");
+        const canRetain = ["policy_conflict", "active_overlap"].includes(group.type)
+            && group.items.every(item => item.can_retire);
         for (const item of group.items) {
-            const card = el("article", "", "card");
-            card.append(link(item), decorate(item), details([
-                [t("权威级别", "Authority"), item.authority_level], [t("更新时间", "Updated"), item.updated_at],
-            ]), el("pre", item.body_preview, "markdown"));
-            addActions(card, button(t("保留此条，拟定裁决", "Keep this peer and draft resolution"), () => resolve(group, item)));
+            const card = el("article", "", "conflict-note");
+            const itemTitle = el("h3");
+            itemTitle.append(link(item));
+            card.append(itemTitle, details([
+                ["编号", item.id], ["创建时间", item.created_at || "—"],
+                ["作用域", {global: "全局", project: "项目", session: "会话"}[item.scope] ?? item.scope],
+                ["项目", item.project || "—"], ["状态", item.status === "active" ? "已入库" : "待审"],
+            ]));
+            if (item.excerpt) {
+                const excerpt = el("p", "", "conflict-excerpt");
+                excerpt.append(el("mark", item.excerpt.replaceAll("**", "")));
+                card.append(excerpt);
+            }
+            const summary = (item.summary || item.body_preview).replace(/^# [^\n]*\n|^## Summary\s*$/gm, "");
+            const preview = previewMarkdown(summary);
+            preview.classList.add("conflict-summary");
+            card.append(preview);
+            if (canRetain) {
+                addActions(card, button("保留此卡，替代其余正式卡",
+                    () => actOnConflict(group, "retain", item), "primary"));
+            }
+            if (group.topic_key && group.items.every(peer => peer === item || peer.can_retire)) {
+                addActions(card, button("保留此卡，拟定裁决提案", () => resolve(group, item)));
+            }
+            if (group.type === "inbox_redundant" && (!group.kept_path || group.kept_path === item.path)) {
+                addActions(card, button(group.kept_path ? "归档重复待审项" : "保留此条，归档重复项",
+                    () => actOnConflict(group, "archive", item), "primary"));
+            }
+            if (group.type === "stale_fact" && item.can_retire) {
+                addActions(card, button("发起修订", () => studio(item), "primary"),
+                    button("标记过期", () => actOnConflict(group, "expire"), "danger"));
+            }
             grid.append(card);
         }
         panel.append(grid);
-        addActions(panel, button(t("合并为裁决提案", "Draft merge proposal"), () => resolve(group), "primary"),
-            button(t("比较完整正文", "Compare complete bodies"), async () => {
-                const peers = await Promise.all(group.items.map(fetchNote));
-                const content = el("div", "", "stack");
-                for (const peer of peers.slice(1)) {
-                    content.append(el("h3", peers[0].title + " ↔ " + peer.title), diffView(ui, peers[0].body, peer.body));
-                }
-                await ask(t("冲突正文差异", "Conflict body differences"), {content, action: t("关闭", "Close")});
-            }));
+        const buttons = [button("确认并存 / 忽略", () => actOnConflict(group, "dismiss"))];
+        if (group.topic_key && canRetain) buttons.push(button("合并为裁决提案", () => resolve(group)));
+        if (group.items.length > 1) {
+            buttons.push(button("比较完整正文", async () => {
+                    const peers = await Promise.all(group.items.map(fetchNote));
+                    const content = el("div", "", "stack");
+                    for (const peer of peers.slice(1)) {
+                        content.append(el("h3", peers[0].title + " ↔ " + peer.title), diffView(ui, peers[0].body, peer.body));
+                    }
+                    await ask("冲突正文差异", {content, action: null});
+                }));
+        }
+        addActions(panel, ...buttons);
+        main.append(panel);
     }
+}
+
+async function actOnConflict(group, action, chosen) {
+    const [label, description, message] = {
+        retain: ["确认保留与替代", "保留所选正式卡，其他正式卡标为已被替代，并保留原文及审计记录。", "已记录保留与替代。"],
+        archive: ["确认归档重复项", "保留所选条目，将其余待审条目移入归档并保留原文及审计记录。", "已归档重复待审项。"],
+        expire: ["确认标记过期", "此卡将退出正式召回，原文及历史记录仍可查看。", "已标记过期。"],
+        dismiss: ["确认并存 / 忽略", "记住这组条目的当前内容。条目修改后会重新参与检测。", "已忽略此组。"],
+    }[action];
+    const reason = required(textarea("", 3));
+    reason.maxLength = 2000;
+    const values = await ask(label, {
+        description, action: label, danger: action !== "dismiss",
+        items: group.items.map(item => item.id + " · " + item.title + (item === chosen ? " · 保留" : "")),
+        fields: [["reason", "裁决理由", reason]],
+    });
+    if (!values) return;
+    await api("/api/conflicts/action", {
+        ...values, action, confirmed: true, group_id: group.id, keep_path: chosen?.path ?? null,
+        revisions: Object.fromEntries(group.items.map(item => [item.id, item.revision])),
+    });
+    await refresh(message);
+    if (state.tab === "conflicts") $("view").querySelector('.conflict-filters [aria-pressed="true"]')?.focus();
 }
 
 async function resolve(group, selected) {
@@ -1415,6 +1518,7 @@ function start() {
         render();
         if (inspectorItem) await inspect(inspectorItem, inspectorItem.trigger);
     });
+    $("conflict-shortcut").addEventListener("click", () => openPage("conflicts", {allConflicts: true}));
     $("refresh").addEventListener("click", () => refresh(t("本地快照已刷新。", "Local snapshot refreshed.")));
     $("search-notes").addEventListener("click", searchNotes);
     window.addEventListener("hashchange", () => openPage(location.hash.slice(1)));

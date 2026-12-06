@@ -106,7 +106,7 @@ EXCLUDED_DIRS = OBSIDIAN_DIRS | {
 NESTED_EXCLUDED_DIRS = EXCLUDED_DIRS - {"packs"}
 
 INDEX_EXTENSIONS = {".md", ".yaml", ".yml"}
-EVIDENCE_INDEX_VERSION = 11
+EVIDENCE_INDEX_VERSION = 13
 STEM_INDEX_VERSION = 5
 MISLEADING_THRESHOLD = 2
 
@@ -1382,7 +1382,7 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
         sys.stderr.write(f"[index] refused: {relative_path}: {exc}\n")
         return False
     evidence_fields = (
-        "verification_kind", "evidence_refs", "applicability", "created_at", "observed_at", "review_scope",
+        "verification_kind", "evidence_refs", "applicability", "created_at", "captured_at", "observed_at", "review_scope",
         "tags", "last_recalled_helpful", "pack_pin",
         *memory_conflicts.HISTORY_FIELDS,
     )
@@ -1395,7 +1395,7 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
         evidence.update(memory_semantics.procedure_metadata(metadata))
     evidence.update(episodic)
     if is_markdown and Path(relative_path).parts[0] in {"wiki", "profile", "agents", "projects", "sources"}:
-        if metadata.get("status", "active") not in {"proposed", "superseded", "recalled", "rejected"}:
+        if metadata.get("status", "active") not in memory_conflicts.HISTORICAL_STATUSES | {"proposed", "rejected"}:
             extracted = memory_semantics.extract(
                 metadata, str(metadata.get("title") or first_heading(body) or path.stem), body,
                 Path(relative_path), str(metadata.get("id") or relative_path),
@@ -2111,14 +2111,41 @@ def retrieval_explanation(row, item, terms, reasons):
     }
 
 
-def embedding_index(*, build=False):
+def embedding_index(*, build=False, update=False):
     if build:
         refresh_index()
     with closing(connect_db()) as conn:
         init_db(conn)
         model = memory_embeddings.runtime(ROOT)
-        built = memory_embeddings.sync(conn, model) if build else {}
+        built = memory_embeddings.sync(conn, model) if build or update else {}
         return memory_embeddings.status(conn, model) | built
+
+
+def governance_conflicts(conn, visible_paths, *, web_approval=False):
+    """Owner-only diagnostics used by the loopback console, outside agent recall."""
+    rows = conn.execute(f"""
+        SELECT m.*, f.file_hash, f.content_hash FROM memories m JOIN files f USING (path)
+        WHERE m.sensitivity <> 'secret' AND (
+            (m.status = 'active' AND {memory_conflicts.CANONICAL_PATHS})
+            OR (m.status = 'proposed' AND (m.path GLOB 'inbox/proposals/*.md'
+                                          OR m.path GLOB 'inbox/needs-review/*.md')))
+        ORDER BY m.path
+    """)
+    items = []
+    for row in rows:
+        if row["path"] not in visible_paths:
+            continue
+        item = dict(row)
+        evidence = json.loads(item.pop("evidence_meta") or "{}")
+        item.update({key: evidence[key] for key in memory_conflicts.TOPIC_FIELDS if key in evidence})
+        item["created_at"] = evidence.get("created_at") or evidence.get("captured_at")
+        item["supersedes"] = references(evidence.get("supersedes"))
+        item["content_hash"] = text_hash(json.dumps([item["title"], item["content_hash"],
+                                                    item["scope"], item["project"]], ensure_ascii=False))
+        items.append(item)
+    compare = memory_embeddings.review_similarity(conn, memory_embeddings.runtime(ROOT), items)
+    exact = memory_conflicts.conflict_groups(memory_conflicts.active_canonical(conn))
+    return memory_conflicts.governance_groups(ROOT, items, compare, exact_groups=exact, web_approval=web_approval)
 
 
 def semantic_query(conn, query, mode, *, update=False):

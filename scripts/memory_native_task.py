@@ -193,14 +193,14 @@ def submit(root,mcp,run_id,input_hash,response,*,agent=None):
         directory,status,snapshot=_assert_remote(root,mcp,run_id,agent=agent,check_live=False)
         if input_hash!=status['input_hash']:
             raise ValueError('response does not match the selected input snapshot')
-        plan=dream.validate(snapshot,response,root=root,mcp=mcp)
+        plan=dream.validate(snapshot,response,root=root,mcp=mcp,deduplicate=True)
         plan_text=json.dumps(plan,ensure_ascii=False,indent=2)
         if status['state']=='analyzed':
             dream.assert_live(root,mcp,snapshot)
             if status['plan_hash']!=digest(plan_text):
                 raise ValueError('analyzed plan cannot be overwritten; prepare a new run')
             return {'run_id':run_id,'state':'analyzed','changes':len(plan['changes']),'duplicate':True}
-        result=dream.analyze(root,run_id,response=plan,mcp=mcp)
+        result=dream.analyze(root,run_id,response=response,mcp=mcp)
         _,status,_=dream.read_run(root,run_id)
         status['inference']={'backend':'codex-task','model':'native-task-selected-model'}
         private_write(directory/'status.json',json.dumps(status))

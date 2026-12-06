@@ -45,6 +45,7 @@ WRITES = {
     "/api/simulate-pack": "simulate", "/api/proposals/action": "proposals",
     "/api/studio": "studio", "/api/note/save": "save_note", "/api/hygiene": "hygiene",
     "/api/conflicts/resolve": "resolve_conflict", "/api/workboard": "workboard",
+    "/api/conflicts/action": "adjudicate_conflict",
 }
 
 
@@ -121,7 +122,8 @@ class Console:
 
     def bootstrap(self):
         with vault_lock(self.root):
-            snapshot = memory_obsidian.data(self.root, self.mcp, self.approval_target, include_graph=True)
+            snapshot = memory_obsidian.data(self.root, self.mcp, self.approval_target, include_graph=True,
+                                            web_approval=self.has_web_approval())
             workboard = self.workboard({"action": "list"})
             dreaming = memory_dream.pending_review(self.root)
         return {
@@ -535,6 +537,41 @@ class Console:
                     "helpful": counts["human_helpful"] + counts["agent_helpful"],
                     "misleading": counts["human_misleading"] + counts["agent_misleading"],
                     "demoted": memory_feedback.demoted(counts)}
+
+    def has_web_approval(self):
+        return WRITES.get("/api/proposals/action") == "proposals" and callable(self._approve)
+
+    def adjudicate_conflict(self, payload):
+        action = payload.get("action")
+        if action not in ("dismiss", "retain", "archive", "expire") or payload.get("confirmed") is not True:
+            raise ValueError("confirm one conflict action")
+        group_id = expected_revision(payload, "group_id")
+        reason = required_text(payload, "reason", 2000)
+        keep = payload.get("keep_path")
+        if keep is not None and not isinstance(keep, str):
+            raise ValueError("invalid note path")
+        with vault_lock(self.root):
+            self.mcp.require_agent_access(write=True)
+            memory_changes.recover(self.root)
+            self.mcp._refresh_index()
+            with closing(self.mcp.connect_db()) as conn:
+                paths = set()
+                for (relative,) in conn.execute("SELECT path FROM memories WHERE sensitivity <> 'secret'"):
+                    try:
+                        safe_note(self.root, relative)
+                    except (ValueError, RuntimeError):
+                        continue
+                    paths.add(relative)
+                groups = self.mcp.governance_conflicts(conn, paths, web_approval=self.has_web_approval())
+            group = next((item for item in groups if item["id"] == group_id), None)
+            if group is None or payload.get("revisions") != {item["id"]: item["file_hash"] for item in group["items"]}:
+                raise RequestError(409, "conflict peers changed since review")
+            try:
+                return memory_changes.adjudicate(self.root, self.mcp, group, action, keep, reason)
+            except ValueError as exc:
+                if str(exc).startswith("conflict target changed"):
+                    raise RequestError(409, "conflict peers changed since review") from exc
+                raise
 
     def resolve_conflict(self, payload):
         topic = memory_conflicts.normalize_topic_key(required_text(payload, "topic_key"))

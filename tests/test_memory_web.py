@@ -398,6 +398,115 @@ class WebConsoleTests(unittest.TestCase):
         self.assertEqual("active", self.ok("/api/note?id=replace")["status"])
         self.assertTrue((self.root / result["path"]).is_file())
 
+    def test_semantic_conflict_dismissal_reopens_on_edit_and_retain_syncs(self):
+        older = self.note("older", "Always verify the deployment checklist and record the result.",
+                          title="Deployment checklist verification")
+        newer = self.note("newer", "Always verify the deployment checklist and record the result.",
+                          title="Deployment checklist verification", supersedes=["prior"])
+        stale = self.note("stale", title="本地环境未安装 Node 运行时")
+        self.note("first-policy", "Deployment alerts 禁止并行发送。", title="Deployment alerts policy")
+        self.note("second-policy", "Deployment alerts 允许并行发送。", title="Deployment alerts policy")
+        scores = {
+            frozenset(("wiki/nodes/older.md", "wiki/nodes/newer.md")): .96,
+            frozenset(("wiki/nodes/first-policy.md", "wiki/nodes/second-policy.md")): .96,
+        }
+        api = "/api/conflicts/action"
+
+        def request_body(group, action, keep=None):
+            return dict(action=action, group_id=group["id"], confirmed=True, keep_path=keep,
+                        reason="Reviewed synthetic card contents.",
+                        revisions={item["id"]: item["revision"] for item in group["items"]})
+
+        with mock.patch("memory_conflicts.shutil.which", return_value="/test/bin/node"), mock.patch(
+            "memory_embeddings.review_similarity", return_value=lambda a, b: scores.get(frozenset((a, b)))
+        ):
+            snapshot = self.launch()
+            groups = {group["type"]: group for group in snapshot["conflicts"]}
+            self.assertEqual({"policy_conflict": 1, "active_overlap": 1, "stale_fact": 1},
+                             snapshot["action_summary"]["conflicts_by_type"])
+            self.assertIn("/test/bin/node", groups["stale_fact"]["evidence_note"])
+            self.assertTrue(all(item["excerpt"] for item in groups["policy_conflict"]["items"]))
+            group = groups["active_overlap"]
+            payload = request_body(group, "dismiss")
+            before = {path: path.read_bytes() for path in (older, newer)}
+            self.assertEqual(403, self.request(api, payload, {"X-AMH-Token": "invalid"})[0])
+            self.assertEqual(400, self.request(api, dict(payload, confirmed=False))[0])
+            self.ok(api, payload)
+            self.assertEqual(before, {path: path.read_bytes() for path in before})
+            self.assertEqual(2, self.ok("/api/bootstrap")["action_summary"]["conflicts_count"])
+
+            older.write_bytes(before[older] + b"\nRecord the issue number.\n")
+            self.assertEqual(409, self.request(api, payload)[0])
+            snapshot = self.ok("/api/bootstrap")
+            updated = next(row for row in snapshot["conflicts"] if row["type"] == "active_overlap")
+            self.assertNotEqual(group["id"], updated["id"])
+            keep = newer.relative_to(self.root).as_posix()
+            with mock.patch.object(self.mcp, "embedding_index", wraps=self.mcp.embedding_index) as sync:
+                response = self.ok(api, request_body(updated, "retain", keep))
+                sync.assert_called_once_with(update=True)
+            journal = json.loads((self.root / f"inbox/transactions/{response['transaction']}.json").read_text())
+            self.assertEqual("committed", journal["state"])
+            self.assertEqual(keep, journal["resolution"]["kept_path"])
+            self.assertEqual(["prior", "older"], self.mcp.split_frontmatter(newer.read_text())[0]["supersedes"])
+            retired = self.mcp.split_frontmatter(older.read_text())[0]
+            self.assertEqual(("superseded", "newer"), (retired["status"], retired["superseded_by"]))
+            self.assertTrue(older.read_text().endswith("Record the issue number.\n"))
+
+            self.ok(api, request_body(groups["stale_fact"], "expire"))
+            self.assertEqual("expired", self.mcp.split_frontmatter(stale.read_text())[0]["status"])
+            self.assertEqual("deny", self.mcp.get_memory({"id": "stale", "record_log": False})["access"])
+            snapshot = self.ok("/api/bootstrap")
+            self.assertEqual({"policy_conflict": 1}, snapshot["action_summary"]["conflicts_by_type"])
+            self.assertTrue(any(event["id"] == "stale" and event["kind"] == "expired" for event in snapshot["timeline"]))
+
+    def test_redundant_proposal_and_capture_archive_keep_body_and_audit(self):
+        self.note("current", title="Stable ingestion review checklist", supersedes=["draft"])
+        draft = self.note("draft", "Source statement retained for audit.", status="proposed",
+                          relative="inbox/proposals/draft.md")
+        text = "Validate ingestion checks, compare timestamps and retain the independent audit observations."
+        self.note("capture-one", text, status="proposed", relative="inbox/needs-review/capture-one.md")
+        capture = self.note("capture-two", text, status="proposed", relative="inbox/needs-review/capture-two.md",
+                            created_at=None, captured_at="2020-01-02T04:00:00+08:00")
+        groups = self.launch()["conflicts"]
+        self.assertEqual(["inbox_redundant"] * 2, [group["type"] for group in groups])
+        capture_item = next(item for group in groups for item in group["items"] if item["id"] == "capture-two")
+        self.assertEqual("2020-01-02T04:00:00+08:00", capture_item["created_at"])
+        api = "/api/conflicts/action"
+        for group, keep, archived in (
+            (next(row for row in groups if "kept_path" in row), "wiki/nodes/current.md", draft),
+            (next(row for row in groups if "kept_path" not in row), "inbox/needs-review/capture-one.md", capture),
+        ):
+            payload = dict(action="archive", group_id=group["id"], confirmed=True, keep_path=keep,
+                           reason="Compared sources and retained the other note.",
+                           revisions={item["id"]: item["revision"] for item in group["items"]})
+            original_body = self.mcp.split_frontmatter(archived.read_text())[1]
+            wrong_path = archived.relative_to(self.root).as_posix() if archived == draft else "inbox/missing.md"
+            self.assertEqual(400, self.request(api, dict(payload, keep_path=wrong_path))[0])
+            response = self.ok(api, payload)
+            self.assertFalse(archived.exists())
+            destination = self.root / "inbox/rejected" / archived.name
+            meta, archived_body = self.mcp.split_frontmatter(destination.read_text())
+            self.assertEqual(original_body, archived_body)
+            self.assertEqual("rejected", meta["status"])
+            audit = json.loads((self.root / f"inbox/transactions/{response['transaction']}.json").read_text())
+            self.assertEqual("conflict-archive", audit["operation"])
+            self.assertEqual("committed", audit["state"])
+        self.assertEqual([], self.ok("/api/bootstrap")["conflicts"])
+
+    def test_dismissed_topic_pairs_stay_dismissed_if_another_peer_leaves(self):
+        for ident in ("a", "b", "c"):
+            self.note(ident, topic_key="three-peers")
+        group, = self.launch()["conflicts"]
+        self.ok("/api/conflicts/action", {
+            "action": "dismiss", "group_id": group["id"], "confirmed": True, "reason": "Reviewed scope.",
+            "revisions": {item["id"]: item["revision"] for item in group["items"]},
+        })
+        self.note("c", status="superseded", topic_key="three-peers")
+        self.assertEqual([], self.ok("/api/bootstrap")["conflicts"])
+        self.note("a", body="Check a changed requirement.", topic_key="three-peers")
+        current, = self.ok("/api/bootstrap")["conflicts"]
+        self.assertEqual({"a", "b"}, {item["id"] for item in current["items"]})
+
     def test_workboard_owner_update_retains_ttl_and_rejects_stale_version(self):
         self.launch()
         api = "/api/workboard"

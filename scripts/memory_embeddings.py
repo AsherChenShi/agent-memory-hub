@@ -1,5 +1,6 @@
 """Derived local neural vectors and reciprocal rank fusion for canonical cards."""
 import atexit
+from collections import OrderedDict
 from contextlib import closing
 from functools import lru_cache
 import hashlib
@@ -33,6 +34,7 @@ class LocalEmbedder:
         self.process = self.connection = self.reader = None
         self.retry_at = 0
         self.last_query = None
+        self.review_cache = OrderedDict()
 
     def paths(self):
         assets = local_path(self.root, "indexes/vectors")
@@ -183,6 +185,42 @@ def sync(conn, embedder):
 def prune(conn):
     conn.execute(f"""DELETE FROM memory_embeddings WHERE NOT EXISTS (
         SELECT 1 FROM memories m WHERE m.id = doc_id AND {ELIGIBLE})""")
+
+
+def review_similarity(conn, embedder, items):
+    """Reuse canonical E5 vectors and keep pending-card vectors in process memory."""
+    sync(conn, embedder)
+    eligible = {item["path"] for item in items if item["path"].startswith("wiki/")}
+    vectors = {
+        path: struct.unpack(f"<{DIMENSIONS}f", blob)
+        for path, blob in conn.execute(f"""SELECT m.path, v.embedding FROM memories m {VECTOR_JOIN}
+            WHERE v.model_name = ? AND m.path GLOB 'wiki/*'""", (MODEL_VERSION,))
+        if path in eligible and len(blob) == DIMENSIONS * 4
+    }
+    drafts = {item["path"]: passage(item["title"], item["summary"], item["body"]) for item in items
+              if item["status"] == "proposed"}
+    if drafts and embedder.available():
+        cache = embedder.review_cache
+        missing = list(dict.fromkeys(text for text in drafts.values() if text not in cache))
+        for start in range(0, len(missing), 8):
+            batch = missing[start:start + 8]
+            results = embedder.embed(batch, "passage")
+            if results is None:
+                break
+            cache.update(zip(batch, results))
+        for path, text in drafts.items():
+            if text in cache:
+                vectors[path] = cache[text]
+                cache.move_to_end(text)
+        while len(cache) > 512:
+            cache.popitem(last=False)
+
+    def compare(left, right):
+        if left in vectors and right in vectors:
+            return min(1.0, math.fsum(a * b for a, b in zip(vectors[left], vectors[right])))
+        return None
+
+    return compare
 
 
 def copy_cache(root, path, destination):

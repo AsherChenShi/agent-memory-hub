@@ -942,3 +942,71 @@ dialog::backdrop { background: rgba(6, 10, 18, 0.62); backdrop-filter: blur(3px)
 .graph-node-card ul { margin: 4px 0 0; padding-inline-start: 20px; }
 
 .dream-review { overflow-wrap: anywhere; }
+
+
+/* Conflict review */
+#conflict-shortcut, .conflict-filters, .conflict-filter {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.conflict-count {
+  display: inline-grid;
+  place-items: center;
+  min-inline-size: 20px;
+  padding-inline: 4px;
+  border-radius: 99px;
+  color: var(--muted);
+  background: var(--surface-subtle);
+  font-size: .85em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.conflict-count:empty { display: none; }
+.conflict-filters {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  margin-block: 4px 16px;
+}
+.conflict-filter { min-height: 36px; border-radius: 99px; }
+.conflict-filter[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--surface-subtle);
+  font-weight: 650;
+}
+.conflict-panel { display: grid; gap: 12px; margin-block-end: 12px; }
+.conflict-header, .conflict-note { min-width: 0; overflow-wrap: anywhere; }
+.conflict-header h2, .conflict-header p, .conflict-note h3 { margin-block: 4px; }
+.conflict-header .conflict-type { margin: 0; font-size: inherit; }
+.conflict-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.conflict-note {
+  display: flex;
+  flex-direction: column;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+.conflict-note:only-child { grid-column: 1 / -1; }
+.conflict-note .details { grid-template-columns: minmax(64px, 24%) 1fr; }
+.conflict-note .actions { margin-block-start: auto; padding-block-start: 8px; }
+.conflict-summary { color: var(--muted); }
+.conflict-excerpt { margin-block: 4px; }
+.conflict-excerpt mark {
+  color: inherit;
+  background: transparent;
+  font-weight: 650;
+  text-decoration: underline;
+  text-decoration-color: var(--accent);
+  text-underline-offset: .2em;
+}
+@media (max-width: 760px) {
+  .conflict-grid { grid-template-columns: minmax(0, 1fr); }
+  .conflict-filters { gap: 6px; }
+}

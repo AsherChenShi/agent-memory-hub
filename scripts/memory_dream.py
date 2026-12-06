@@ -6,6 +6,7 @@ write capability supplied by this application. Canonical writes remain CLI-only.
 from collections import defaultdict
 from contextlib import closing
 import datetime as dt
+from difflib import SequenceMatcher
 import ipaddress
 import json
 from pathlib import Path
@@ -20,7 +21,8 @@ from memory_changes import recover
 from memory_episodes import (HARVEST_ORIGIN, LEVELS, access, clean_content, digest, get_event, identifier,
                              local_path, mark_recall_echoes, private_write, read_events, read_session, resolve_agent,
                              safe_path, vault_lock)
-from memory_conflicts import normalize_topic_key, topic_metadata
+from memory_conflicts import normalize_topic_key, normalized_title, topic_metadata
+import memory_embeddings
 from memory_review import active_pool, rank_candidates, validate_scope
 from memory_semantics import PROCEDURAL_TYPES, PROCEDURE_FIELDS, procedure_metadata
 from memory_tombstones import active_tombstones, check_tombstones, overlaps
@@ -178,7 +180,50 @@ def prepare(root,mcp,project,agent='codex',max_bytes=96000,exclude_sessions=(),s
         return {'run_id':run_id,'state':'prepared','events':len(pending),'sessions':sorted({e['session_id'] for e in pending})}
 
 
-def validate(snapshot,response,*,root=None,mcp=None,verify_evidence=True):
+def merge_candidates(changes, *, root=None, title_only=False):
+    """Merge duplicate drafts without changing their operation, scope or provenance class."""
+    model = memory_embeddings.runtime(Path(root).resolve()) if root is not None and not title_only else None
+    merged = []
+    for item in changes:
+        title = normalized_title(item["title"])
+        claim = normalized_title(item["claim"])
+        for index, prior in enumerate(merged):
+            fields = set(item) | set(prior)
+            compared = {"title", "claim", "reason", "evidence_refs", "target_ids"}
+            if (set(item["target_ids"]) != set(prior["target_ids"])
+                    or any(item.get(key) != prior.get(key) for key in fields - compared)):
+                continue
+            prior_title = normalized_title(prior["title"])
+            same_title = bool(title) and title == prior_title
+            if not same_title:
+                if (title_only or " · " in item["title"] or " · " in prior["title"]
+                        or SequenceMatcher(None, title, prior_title, autojunk=False).ratio() < .60):
+                    continue
+                other = normalized_title(prior["claim"])
+                if (re.findall(r"\d+", claim) != re.findall(r"\d+", other)
+                        or re.findall(r"不|禁止|关闭|\b(?:not|never|disable)\b", item["claim"], re.I)
+                        != re.findall(r"不|禁止|关闭|\b(?:not|never|disable)\b", prior["claim"], re.I)):
+                    continue
+                lexical = SequenceMatcher(None, claim, other, autojunk=False).ratio()
+                if lexical < .94:
+                    if lexical < .75 or model is None:
+                        continue
+                    vectors = model.embed([item["claim"][:2000], prior["claim"][:2000]], "passage")
+                    if vectors is None or sum(a * b for a, b in zip(*vectors)) < .98:
+                        continue
+            combined = {key: "\n\n".join(dict.fromkeys([*prior[key].split("\n\n"), *item[key].split("\n\n")]))
+                        for key in ("claim", "reason")}
+            if any(len(value) > 4000 for value in combined.values()):
+                continue
+            merged[index] = {**prior, **combined,
+                             "evidence_refs": list(dict.fromkeys([*prior["evidence_refs"], *item["evidence_refs"]]))}
+            break
+        else:
+            merged.append(item)
+    return merged
+
+
+def validate(snapshot,response,*,root=None,mcp=None,verify_evidence=True,deduplicate=False):
     if not isinstance(response,dict) or set(response)!={'changes'} or not isinstance(response['changes'],list):
         raise ValueError('expected a JSON object containing changes array')
     if len(response['changes'])>20:
@@ -233,6 +278,10 @@ def validate(snapshot,response,*,root=None,mcp=None,verify_evidence=True):
         valid.append({key: value for key, value in item.items() if key not in PROCEDURE_FIELDS} | procedure)
     if root is not None:
         check_dream_tombstones(root, mcp, snapshot, valid)
+    if deduplicate:
+        valid = merge_candidates(valid, root=root)
+        if root is not None:
+            check_dream_tombstones(root, mcp, snapshot, valid)
     return {'changes':valid}
 
 
@@ -315,14 +364,17 @@ def analyze(root,run_id,response=None,endpoint=None,model=None,mcp=None,backend=
         from memory_inference import infer
         inference=infer(root,mcp,snapshot,backend,endpoint,model)
         response=inference['response']
-    plan=validate(snapshot,response)
+    validated = validate(snapshot, response)['changes']
+    plan = {'changes': merge_candidates(validated, root=root)}
     text=json.dumps(plan,ensure_ascii=False,indent=2)
     with vault_lock(root):
         recover(root)
         _, current, _ = read_run(root, run_id)
         if current['state'] != 'prepared' or current['input_hash'] != status['input_hash']:
             raise ValueError('dream snapshot changed during analysis; read the current snapshot')
-        check_dream_tombstones(root, mcp, snapshot, plan['changes'])
+        check_dream_tombstones(root, mcp, snapshot, validated)
+        if plan['changes'] != validated:
+            check_dream_tombstones(root, mcp, snapshot, plan['changes'])
         assert_live(root, mcp, snapshot)
         private_write(directory/'plan.json',text)
         current.update(state='analyzed',plan_hash=digest(text))
@@ -332,13 +384,41 @@ def analyze(root,run_id,response=None,endpoint=None,model=None,mcp=None,backend=
     return {'run_id':run_id,'state':'analyzed','changes':len(plan['changes'])}
 
 
+def _plan_text(directory, status):
+    text = safe_path(directory, 'plan.json').read_text()
+    if digest(text) not in {status['plan_hash'], status.get('dedup_plan_hash')}:
+        raise ValueError('dream plan changed since analysis')
+    return text
+
+
+def deduplicate_pending(root, run_id):
+    """Migrate an unapplied draft by title only, preserving numbering of applied runs."""
+    with vault_lock(root):
+        directory, status, snapshot = read_run(root, run_id)
+        if status['state'] != 'analyzed' or status.get('proposed_ids'):
+            raise ValueError('only unapplied analyzed plans may be deduplicated')
+        text = _plan_text(directory, status)
+        plan = validate(snapshot, json.loads(text), verify_evidence=False)
+        merged = merge_candidates(plan['changes'], title_only=True)
+        if len(merged) < len(plan['changes']):
+            text = json.dumps({'changes': merged}, ensure_ascii=False, indent=2)
+            # The old and new hashes are both readable during an interrupted migration.
+            status['dedup_plan_hash'] = digest(text)
+            private_write(directory / 'status.json', json.dumps(status))
+            private_write(directory / 'plan.json', text)
+        elif 'dedup_plan_hash' not in status:
+            return {'run_id': run_id, 'changes': len(merged), 'merged': 0}
+        status.pop('dedup_plan_hash')
+        status['plan_hash'] = digest(text)
+        private_write(directory / 'status.json', json.dumps(status))
+        return {'run_id': run_id, 'changes': len(merged), 'merged': len(plan['changes']) - len(merged)}
+
+
 def show(root,run_id):
     directory,status,snapshot=read_run(root,run_id)
     if status['state']!='analyzed':
         return {'run_id':run_id,'state':status['state']}
-    text=safe_path(directory, 'plan.json').read_text()
-    if digest(text)!=status['plan_hash']:
-        raise ValueError('dream plan changed since analysis')
+    text = _plan_text(directory, status)
     return {'run_id':run_id,'project':snapshot['project'],
             'changes':validate(snapshot,json.loads(text),verify_evidence=False)['changes']}
 
@@ -447,7 +527,7 @@ def plan_local(root, mcp, project=None, *, max_projects=3):
             refs = dict.fromkeys(ref for item in changes.values() for ref in item['evidence_refs'])
             snapshot = {'project': name, 'agent': 'codex', 'local_harvest': True, 'memories': {},
                         'events': [snapshot_event(by_ref[ref], local_harvest=True) for ref in refs]}
-            plan = validate(snapshot, {'changes': list(changes.values())}, root=root, mcp=mcp)
+            plan = validate(snapshot, {'changes': list(changes.values())}, root=root, mcp=mcp, deduplicate=True)
             assert_live(root, mcp, snapshot)
             run_id = 'dream_' + dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S') + '_' + secrets.token_hex(4)
             directory = run_dir(root, run_id)

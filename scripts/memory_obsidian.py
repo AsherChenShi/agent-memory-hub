@@ -23,7 +23,7 @@ import memory_semantics
 import memory_embeddings
 from memory_captures import backfill_titles, bare_title, capture_title, readable_title, redact_urls_in_text
 from memory_coauthor import review_item
-from memory_conflicts import active_canonical, conflict_groups, governing_rule
+from memory_conflicts import HISTORICAL_STATUSES, active_canonical, conflict_groups, governing_rule
 from memory_episodes import private_write, vault_lock
 from memory_metrics import analyze
 from memory_provenance import EVENT_REF, RootProvenance, normalize_ref
@@ -42,7 +42,7 @@ BANNER = (
 )
 COLORS = (
     ('path:"obsidian"', 0xA78BFA),
-    ('[status:superseded] OR [status:recalled] OR [status:rejected] OR path:"inbox/rejected"', 0x64748B),
+    ('[status:superseded] OR [status:recalled] OR [status:expired] OR [status:rejected] OR path:"inbox/rejected"', 0x64748B),
     ('[status:proposed] OR path:"inbox" OR path:"sources"', 0xF59E0B),
     ('[sensitivity:local-private] OR [sensitivity:confidential] OR [sensitivity:secret]', 0xFB7185),
     ('path:"projects" OR path:"wiki/decisions"', 0x34D399),
@@ -247,15 +247,14 @@ def governance_diagnostics(root, mcp, conn, proposals, captures, conflicts, hygi
         "提案等待审批" if proposals else "采集收件箱等待分拣" if captures else "收件箱清爽无积压")
     review = (f"优先核对 {pending['tier']} 提案《{pending['title']}》。" if pending else
               f"从采集条目《{captures[0]['title']}》开始核对来源。" if captures else "当前没有待审提案或采集。")
-    conflict = (f"现行记忆在主题「{conflicts[0]['topic_key']}」上存在冲突，待人工裁决。" if conflicts
-                else "当前没有需要人工裁决的现行记忆冲突。")
+    conflict = f"有 {len(conflicts)} 组需要人工裁决。" if conflicts else "当前没有需要人工裁决的记忆。"
     stale = any(item["stale_warning"] for item in hygiene.values())
     freshness = "有超期记忆待核对。" if stale else "巡检范围内没有超期记忆。"
     if any(item["anchor_missing"] or item["invalid_anchors"] for item in hygiene.values()):
         freshness += "有来源锚点需要重新核实。"
     overview = {
         "review": {"headline": inbox, "detail": review},
-        "conflicts": {"headline": "现行记忆有冲突" if conflicts else "现行记忆无冲突", "detail": conflict},
+        "conflicts": {"headline": "有记忆待裁决" if conflicts else "当前无待裁决记忆", "detail": conflict},
         "context": {"headline": "记忆需要复核" if stale else "记忆保鲜巡检正常", "detail": freshness},
     }
     try:
@@ -787,7 +786,7 @@ def build_knowledge_graph(root, mcp, notes, lineage, conflicts, *, indexed_seman
     aliases = defaultdict(set)
 
     def add_node(key, ident, path, title, kind, project, sensitivity, status, group, layer="evidence"):
-        if status in {"superseded", "recalled", "rejected"}:
+        if status in HISTORICAL_STATUSES or status == "rejected":
             group = "history"
         elif layer != "entity" and sensitivity in {"local-private", "confidential"}:
             group = "restricted"
@@ -862,6 +861,8 @@ def build_knowledge_graph(root, mcp, notes, lineage, conflicts, *, indexed_seman
         elif kind in {"cite", "target"}:
             connect(origin, target, "wikilink")
     for group in conflicts:
+        if group.get("type", "policy_conflict") != "policy_conflict":
+            continue
         for left, right in combinations(group["items"], 2):
             connect(left["path"], right["path"], "conflict", "contradicts",
                     (left["path"], right["path"]))
@@ -995,6 +996,20 @@ def conflicts_data(conn):
             items.append({**{key: item[key] for key in CONFLICT_FIELDS}, "body_preview": preview})
         group["items"] = items
     return groups
+
+
+def web_conflicts(mcp, conn, visible_paths, *, web_approval):
+    result = []
+    for group in mcp.governance_conflicts(conn, visible_paths, web_approval=web_approval):
+        items = [{
+            **{key: item.get(key) for key in (*CONFLICT_FIELDS, "status", "created_at")},
+            "revision": item["file_hash"], "body_preview": item["body"][:BODY_PREVIEW_LENGTH],
+            "excerpt": group["excerpts"].get(item["id"]),
+            "can_retire": item["path"].startswith("wiki/") and not governing_rule(item),
+        } for item in group["items"]]
+        result.append({**{key: value for key, value in group.items() if key not in {"items", "excerpts", "fingerprints"}},
+                       "items": items})
+    return result
 
 
 def lineage_canvas(mcp, lineage, conflicts):
@@ -1280,7 +1295,7 @@ def timeline_data(mcp, rows_by_path, lineage):
 
     def events():
         for path, row in rows_by_path.items():
-            for kind in ("created", "approved", "recalled"):
+            for kind in ("created", "approved", "recalled", "expired"):
                 if timestamp := metadata[path].get(f"{kind}_at"):
                     yield event(row, timestamp, kind)
             if row["updated_at"]:
@@ -1300,7 +1315,7 @@ def timeline_data(mcp, rows_by_path, lineage):
     return [item for _, item in nlargest(100, dated, key=lambda entry: entry[0])]
 
 
-def data(root, mcp, resolve_approval_target, *, repo=None, include_graph=False):
+def data(root, mcp, resolve_approval_target, *, repo=None, include_graph=False, web_approval=False):
     """Local human snapshot. The per-agent list describes policy decisions."""
     root = Path(root).resolve()
     with vault_lock(root):
@@ -1311,7 +1326,8 @@ def data(root, mcp, resolve_approval_target, *, repo=None, include_graph=False):
         notes = vault_notes(root, mcp)
         with closing(mcp.connect_db()) as conn:
             repo_root = mcp.resolve_anchor_repo(repo, git_root=False) if repo is not None else root
-            return data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root, include_graph=include_graph)
+            return data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root,
+                                 include_graph=include_graph, web_approval=web_approval)
 
 
 def overlay_snapshot(root, mcp):
@@ -1351,7 +1367,8 @@ def health_facets(meta):
             "verification": verification}
 
 
-def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root, *, include_graph=False):
+def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root, *,
+                  include_graph=False, web_approval=False):
     rows_by_path = {row["path"]: row for row in conn.execute(
         """SELECT id, path, title, type, project, sensitivity, status, scope, agent_visibility,
                   authority_level, updated_at, last_validated_at, summary, evidence_meta FROM memories
@@ -1433,15 +1450,13 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root, *,
             "evidence": review_evidence(note, notes_by_path, notes_by_id, source),
         })
 
-    conflicts = conflicts_data(conn)
+    conflicts = (web_conflicts(mcp, conn, rows_by_path, web_approval=web_approval)
+                 if include_graph else conflicts_data(conn))
     tiers = Counter(item["tier"] for item in proposals)
     if include_graph:
         revisions = dict(conn.execute("SELECT path, file_hash FROM files"))
         for proposal in proposals:
             proposal["revision"] = revisions.get(proposal["path"])
-        conflicts = [{**group, "items": [dict(item, revision=revisions.get(item["path"]))
-                                       for item in group["items"]]}
-                     for group in conflicts if all(item["path"] in rows_by_path for item in group["items"])]
     emergency = mcp.emergency_state()
     flagged = sum(item["flagged"] for item in active)
     vault_status = status(root, mcp, notes)
@@ -1458,6 +1473,7 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root, *,
         "action_summary": {
             "pending_by_tier": {tier: tiers[tier] for tier in ("L1", "L2", "L3")},
             "conflicts_count": len(conflicts), "flagged_count": flagged, "emergency_mode": emergency["mode"],
+            **({"conflicts_by_type": dict(Counter(item["type"] for item in conflicts))} if include_graph else {}),
         },
         "vault_status": vault_status, "overlay": overlay,
         "telemetry": {
