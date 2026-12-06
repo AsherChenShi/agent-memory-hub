@@ -346,13 +346,14 @@ function nav() {
         if (count) node.append(el("span", count, "nav-count"));
         navigation.append(node);
     }
-    $("refresh").textContent = t("刷新", "Refresh");
-    $("search-notes").textContent = t("查找记忆", "Find memory");
+    const currentTab = TABS.find(([id]) => id === state.tab) ?? TABS[0];
+    $("refresh").textContent = t("↻ 刷新", "↻ Refresh");
+    $("search-notes").textContent = t("⌘K 查找记忆", "⌘K Find");
     $("search-notes").disabled = !state.data;
     $("locale").textContent = t("EN", "中文");
-    $("theme").textContent = document.documentElement.dataset.theme === "dark" ? t("浅色", "Light") : t("深色", "Dark");
-    $("workspace-title").textContent = t("记忆治理工作区", "Memory governance workspace");
-    $("connection-label").textContent = t("仅此设备", "This device only");
+    $("theme").textContent = document.documentElement.dataset.theme === "dark" ? t("☀ 浅色", "☀ Light") : t("☾ 深色", "☾ Dark");
+    $("workspace-title").textContent = "Agent Memory Hub / " + t(currentTab[2], currentTab[3]);
+    $("connection-label").textContent = t("127.0.0.1 · 仅本机受控访问", "127.0.0.1 · Local Vault Only");
     const status = $("emergency-state");
     status.replaceChildren();
     if (state.data) status.append(badge(state.data.emergency.mode, state.data.emergency.mode === "normal" ? "good" : "risk"));
@@ -372,17 +373,28 @@ function render() {
 }
 
 function chart(parent, values, clicked) {
-    const maximum = Math.max(1, ...Object.values(values));
-    for (const [key, count] of Object.entries(values)) {
+    const entries = Object.entries(values);
+    const maximum = Math.max(1, ...entries.map(([, count]) => Number(count) || 0));
+    for (const [key, count] of entries) {
         const row = el("div", "", "chart-row");
-        const bar = el("progress");
-        bar.value = count;
-        bar.max = maximum;
-        bar.setAttribute("aria-label", key);
-        row.append(clicked ? button(key, () => clicked(key), "note-link") : el("span", key), bar, el("span", fmt(count)));
+        const track = el("div", "", "meter-track");
+        const fill = el("div", "", "meter-fill");
+        const ratio = Math.max(0, Math.min(100, ((Number(count) || 0) / maximum) * 100));
+        fill.style.width = "0%";
+        track.setAttribute("role", "meter");
+        track.setAttribute("aria-label", key);
+        track.setAttribute("aria-valuenow", String(count));
+        track.setAttribute("aria-valuemax", String(maximum));
+        track.append(fill);
+        row.append(clicked ? button(key, () => clicked(key), "note-link") : el("span", key), track, el("span", fmt(count), "chart-val"));
         parent.append(row);
+        if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => { fill.style.width = ratio.toFixed(1) + "%"; });
+        } else {
+            fill.style.width = ratio.toFixed(1) + "%";
+        }
     }
-    if (!Object.keys(values).length) empty(parent);
+    if (!entries.length) empty(parent);
 }
 
 function gauge(label, value, note, tone, callback) {
@@ -391,12 +403,15 @@ function gauge(label, value, note, tone, callback) {
     return node;
 }
 
-function overview(main, data) {
+function overview(main, data, heading) {
     const {counts, action_summary: actions, diagnostics, emergency, telemetry} = data;
-    const banner = el("div", "", "banner" + (emergency.mode === "normal" ? "" : " error"));
-    banner.append(el("strong", t("紧急模式", "Emergency mode") + " · " + emergency.mode));
-    if (emergency.reason) banner.append(el("p", emergency.reason));
-    main.append(banner);
+    heading.append(button(t("◎ 打开交互知识图谱", "◎ Open Knowledge Graph"), () => openPage("graph"), "primary"));
+    if (emergency.mode !== "normal" || emergency.reason) {
+        const banner = el("div", "", "banner error");
+        banner.append(el("strong", t("紧急制动模式", "Emergency mode") + " · " + emergency.mode));
+        if (emergency.reason) banner.append(el("p", emergency.reason));
+        main.append(banner);
+    }
     const gauges = el("div", "", "grid four");
     gauges.append(
         gauge(t("L3 待审", "L3 pending"), fmt(actions.pending_by_tier.L3),
@@ -454,13 +469,15 @@ function review(main, data) {
     const items = state.data[state.queue];
     const selection = settings.batch ??= new Set();
     for (const id of selection) if (!data.proposals.some(item => item.proposal_key === id && item.tier === "L1")) selection.delete(id);
-    const tabs = el("div", "", "toolbar");
-    for (const [key, name] of [["proposals", t("提案", "Proposals")], ["captures", t("采集", "Captures")]]) {
+    const tabs = el("div", "", "page-heading");
+    const seg = el("div", "", "segmented");
+    for (const [key, name] of [["proposals", t("提案队列", "Proposals")], ["captures", t("采集收件箱", "Captures")]]) {
         const tab = button(name + " · " + data[key].length, () => openPage("review", {queue: key}),
             key === state.queue ? "selected" : "");
         tab.setAttribute("aria-pressed", String(key === state.queue));
-        tabs.append(tab);
+        seg.append(tab);
     }
+    tabs.append(seg);
     const batch = button(t("批量批准所选 L1", "Batch approve selected L1"), async () => {
         const confirmed = approvalEntries(selection, data.proposals);
         if (!confirmed.length) throw new Error(t("请选择仍有效的 L1 提案。", "Select current L1 proposals."));
@@ -1295,7 +1312,7 @@ function searchNotes() {
 function start() {
     state.locale = preference("locale", "zh") === "en" ? "en" : "zh";
     document.documentElement.lang = state.locale === "en" ? "en" : "zh-CN";
-    document.documentElement.dataset.theme = preference("theme", "light") === "dark" ? "dark" : "light";
+    document.documentElement.dataset.theme = preference("theme", "dark") === "light" ? "light" : "dark";
     const tab = location.hash.slice(1);
     if (TABS.some(([id]) => id === tab)) state.tab = tab;
     $("menu-toggle").addEventListener("click", () => {
@@ -1306,8 +1323,14 @@ function start() {
     $("theme").addEventListener("click", () => {
         const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
         document.documentElement.dataset.theme = next;
-        $("theme").textContent = next === "dark" ? t("浅色", "Light") : t("深色", "Dark");
+        $("theme").textContent = next === "dark" ? t("☀ 浅色", "☀ Light") : t("☾ 深色", "☾ Dark");
         remember("theme", next);
+    });
+    window.addEventListener("keydown", event => {
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+            event.preventDefault();
+            searchNotes();
+        }
     });
     $("locale").addEventListener("click", async () => {
         if (!await canCloseInspector()) return;

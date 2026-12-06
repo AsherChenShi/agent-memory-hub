@@ -1,32 +1,51 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>上下闻 · Agent Memory Hub 治理台</title>
+  <title>Agent Memory Hub · Governance Console</title>
   <link rel="stylesheet" href="/styles.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
   <div class="shell">
     <aside class="sidebar">
-      <div class="brand"><span class="brand-icon" aria-hidden="true">上下</span><div><strong>上下闻</strong><small>Agent Memory Hub</small></div></div>
-      <nav id="navigation" aria-label="治理台导航"></nav>
-      <div id="connection" class="connection"><span class="status-dot"></span><span id="connection-label">本地工作区</span></div>
+      <div class="brand">
+        <span class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="5" r="2.5"/>
+            <circle cx="5.5" cy="17.5" r="2.5"/>
+            <circle cx="18.5" cy="17.5" r="2.5"/>
+            <path d="M10.5 7.2L6.8 15.2M13.5 7.2l3.7 8M8 17.5h8"/>
+          </svg>
+        </span>
+        <div class="brand-text">
+          <strong>Agent Memory Hub</strong>
+          <small id="brand-sub">Governance Console</small>
+        </div>
+      </div>
+      <nav id="navigation" aria-label="Governance navigation"></nav>
+      <div id="connection" class="connection">
+        <span class="status-dot"></span>
+        <span id="connection-label">127.0.0.1 · Local Vault</span>
+      </div>
     </aside>
     <div class="workspace">
       <header class="topbar">
-        <div class="top-title"><button type="button" id="menu-toggle" aria-controls="navigation" aria-expanded="false">☰</button><span id="workspace-title">治理台</span></div>
-        <div class="top-actions">
+        <div class="top-title">
+          <button type="button" id="menu-toggle" aria-controls="navigation" aria-expanded="false">☰</button>
+          <span id="workspace-title">Agent Memory Hub</span>
           <span id="emergency-state"></span>
-          <button type="button" id="search-notes">查找</button>
-          <button type="button" id="refresh">刷新</button>
-          <button type="button" id="theme">深色</button>
-          <button type="button" id="locale" aria-label="Switch language">EN</button>
+        </div>
+        <div class="top-actions">
+          <button type="button" id="search-notes" class="ghost-btn">⌘K 查找记忆</button>
+          <button type="button" id="refresh" class="ghost-btn">刷新</button>
+          <button type="button" id="theme" class="ghost-btn">浅色</button>
+          <button type="button" id="locale" class="ghost-btn" aria-label="Switch language">EN</button>
         </div>
       </header>
       <div id="notice" role="status" hidden></div>
-      <main id="view" tabindex="-1">正在连接本地治理台…</main>
+      <main id="view" tabindex="-1">正在加载本地知识库快照…</main>
     </div>
   </div>
   <aside id="inspector" aria-labelledby="inspector-title" hidden></aside>
