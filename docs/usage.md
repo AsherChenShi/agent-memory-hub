@@ -70,6 +70,28 @@ their successful retries or repeated user decisions. Every change cites episode 
 The command prints counts and run IDs. Use `dream show <run_id>` to review locally.
 The native model receives only separately authorized evidence.
 
+### Semantic graph and procedural exports
+
+Add `entities` and `relations` to a formal memory card as frontmatter lists.
+An entity has `name`, optional `id`, and a type such as `module` or `protocol`.
+A relation has `to`, `relation_type`, optional `from` (defaults to the current
+card), and optional `evidence_refs`. Endpoints can refer to memory IDs, vault
+paths, or declared entity IDs. The graph recognizes `depends_on`, `mitigates`,
+`implements`, `supersedes`, `contradicts`, and `evidenced_by`. The graph layer
+selector can focus on formal cards and their semantic entities.
+
+Procedure cards can include `trigger`, ordered `steps`, `script_entry`, and
+`verify_cmd`. `bin/agent-memory-cli hygiene skill-candidates` combines deduplicated
+recall counts, verified feedback, and attributable execution outcomes. A
+promotion candidate needs at least three recalls and two verified helpful
+signals. Misleading feedback or an attributable unresolved failure goes to
+revision review.
+
+`bin/agent-memory-cli hygiene export-skill <id>` compiles an active procedure to
+`exports/skills/<name>/SKILL.md`. Use `--out <directory>` for an explicit destination
+or `--name <slug>` to choose the skill name. Exports are reviewable local files.
+The exporter renders procedures and verification commands as text.
+
 ### Import a selected WorkBuddy session
 
 ```bash

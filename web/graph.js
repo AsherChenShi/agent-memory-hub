@@ -1,16 +1,19 @@
 const EDGE_COLORS = {
+    semantic: "#527a70",
     evidence: "#f59e0b",
     supersedes: "#10b981",
     wikilink: "#64748b",
     conflict: "#fb7185",
 };
 const EDGE_NAMES = {
+    semantic: ["语义关系", "Semantic relation"],
     evidence: ["证据溯源", "Evidence"],
     supersedes: ["版本演进", "Supersedes"],
     wikilink: ["双链引用", "Wikilink"],
     conflict: ["现行冲突", "Conflict"],
 };
 const COLOR_NAMES = {
+    entity: ["语义实体", "Semantic entity"],
     core: ["核心记忆", "Core"],
     project: ["项目与决策", "Projects & decisions"],
     inbox: ["待审与来源", "Review & sources"],
@@ -57,8 +60,22 @@ export function graphLabels(candidates, width, height) {
             chosen = rect;
             break;
         }
-        if (!chosen && forced) chosen = {x: clamp(options[0][0], width - w),
-                                        y: clamp(options[0][1], height - h), w, h};
+        if (!chosen && forced) {
+            const left = clamp(options[0][0], width - w);
+            const top = clamp(options[0][1], height - h);
+            for (let offset = h + 4; offset < height && !chosen; offset += h + 4) {
+                for (const direction of [1, -1]) {
+                    const y = top + direction * offset;
+                    if (y < 0 || y + h > height) continue;
+                    const rect = {x: left, y, w, h};
+                    if (!cells(rect).some(key => occupied.get(key)?.some(other => overlaps(rect, other)))) {
+                        chosen = rect;
+                        break;
+                    }
+                }
+            }
+            chosen ??= {x: left, y: top, w, h};
+        }
         if (!chosen) continue;
         for (const key of cells(chosen)) {
             if (!occupied.has(key)) occupied.set(key, []);
@@ -89,9 +106,11 @@ function wrapTitle(title, maxWidth, measure) {
     return lines;
 }
 
-export function filterGraph(graph, {colors, types, project, sensitivity} = {}) {
+export function filterGraph(graph, {colors, types, project, sensitivity, layer = "all"} = {}) {
     const nodes = graph.nodes.filter(node => (!colors || colors.has(node.color_group))
-        && (!project || node.project === project) && (!sensitivity || node.sensitivity === sensitivity));
+        && (!project || node.project === project || node.projects?.includes(project))
+        && (!sensitivity || node.sensitivity === sensitivity)
+        && (layer === "all" || node.layer === "memory" || (layer === "semantic" && node.layer === "entity")));
     const keys = new Set(nodes.map(node => node.key));
     return {
         nodes,
@@ -662,6 +681,12 @@ class ObsidianPhysicsGraph {
                 ?? (isDark ? "rgba(255,255,255,0.36)" : "rgba(29,38,38,0.32)");
             ctx.lineWidth = (isHero ? 2.2 : appearance ? 1.3 : 1) / scale;
             ctx.stroke();
+            if (node.layer === "entity" && r > 2 / scale) {
+                ctx.beginPath();
+                ctx.arc(node.x, node.y, r - 2 / scale, 0, Math.PI * 2);
+                ctx.lineWidth = 1 / scale;
+                ctx.stroke();
+            }
         }
 
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -672,6 +697,16 @@ class ObsidianPhysicsGraph {
             ? neighborhood(this.edges, this.selected.key, 1) : null;
         const measure = value => ctx.measureText(value).width;
         const labelCandidates = [];
+        for (const edge of this.edges) {
+            if (!focus || !edge.relation_type || (edge.a !== focus && edge.b !== focus)) continue;
+            const label = edge.relation_type;
+            labelCandidates.push({
+                lines: [label], forced: false, r: 0, w: measure(label) + 10, h: 20,
+                x: width / 2 + x + (edge.a.x + edge.b.x) * scale / 2,
+                y: height / 2 + y + (edge.a.y + edge.b.y) * scale / 2,
+                priority: 500,
+            });
+        }
         for (const node of this.nodes) {
             const isHero = node === this.hover || node === this.selected;
             const isNear = this.near?.get(node.key) === 1 || selectedNear?.get(node.key) === 1;
@@ -917,6 +952,10 @@ export function mountGraph(parent, data, ui, state, inspect) {
         t("全部敏感度", "All sensitivities"),
     );
     const hop = select([["1", t("1 跳聚光", "1-hop")], ["2", t("2 跳聚光", "2-hop")], ["3", t("3 跳聚光", "3-hop")]], String(state.hops ?? 2));
+    const layer = select([["all", "全部图层"], ["semantic", "正式记忆与实体"],
+                          ["memory", "仅正式记忆"]], state.layer ?? "all");
+    layer.setAttribute("aria-label", "图谱图层");
+    quickFilters.append(layer);
     quickFilters.append(project, levels, hop);
     topbar.append(modeSwitch, quickFilters);
 
@@ -961,7 +1000,7 @@ export function mountGraph(parent, data, ui, state, inspect) {
     }
 
     function graphSelection() {
-        return filterGraph(graph, {...selected, project: project.value, sensitivity: levels.value});
+        return filterGraph(graph, {...selected, project: project.value, sensitivity: levels.value, layer: layer.value});
     }
 
     function setFocus(key, open = false) {
@@ -969,7 +1008,7 @@ export function mountGraph(parent, data, ui, state, inspect) {
         if (mode === "network") canvasGraph?.locate(key);
         else drawLineage();
         const node = byKey.get(key);
-        if (open && node) inspect(node);
+        if (open && node && node.layer !== "entity") inspect(node);
     }
 
     function makeSlider(labelZh, labelEn, min, max, step, initial, onChange) {
@@ -1146,6 +1185,7 @@ export function mountGraph(parent, data, ui, state, inspect) {
         // Bottom HUD: status pill + Zoom / Reheat / Obsidian Timelapse Animate bar!
         const hudBottom = el("div", "", "graph-hud-bottom");
         const status = el("span", "", "graph-status");
+        status.setAttribute("role", "status");
         const zoomBar = el("div", "", "graph-zoom-bar");
         const timelapseBtn = button(t("✦ 演化回放", "✦ Animate"), () => {
             canvasGraph?.startTimelapse(active => {
@@ -1178,7 +1218,7 @@ export function mountGraph(parent, data, ui, state, inspect) {
             if (!node) return;
             const category = {capture: "采集项", episode: "情景事件", entity: "语义实体", memory: "正式记忆"};
             card.append(el("strong", node.title), el("div", [
-                category[node.layer], ui.labelFor?.("type", node.type) ?? node.type, node.raw_id ?? node.id,
+                category[node.layer], node.entity_type ?? ui.labelFor?.("type", node.type) ?? node.type, node.raw_id ?? node.id,
             ].filter(Boolean).join(" · "), "muted"));
             if (!connections.length) return;
             const list = el("ul");
@@ -1186,7 +1226,12 @@ export function mountGraph(parent, data, ui, state, inspect) {
                 const outgoing = edge.a === node;
                 const peer = outgoing ? edge.b : edge.a;
                 const predicate = edge.relation_type ?? EDGE_NAMES[edge.type] ?? edge.type;
-                list.append(el("li", [outgoing ? "→" : "←", predicate, peer.title].join(" ")));
+                const item = el("li", [outgoing ? "→" : "←", predicate, peer.title].join(" "));
+                if (edge.evidence_refs?.length) {
+                    const evidence = el("small", "依据 " + edge.evidence_refs.join(" · "), "muted");
+                    item.append(el("br"), evidence);
+                }
+                list.append(item);
             }
             card.append(list);
         }
@@ -1205,7 +1250,7 @@ export function mountGraph(parent, data, ui, state, inspect) {
             timelapseText: (cur, tot) => t(`演化生长中 ${cur} / ${tot}…`, `Growing ${cur} / ${tot}…`),
             inspect: node => {
                 focus = state.focus = node.key;
-                inspect(node);
+                if (node.layer !== "entity") inspect(node);
             },
             describe,
             onViewChange: v => { state.savedView = {...v}; },
@@ -1216,6 +1261,10 @@ export function mountGraph(parent, data, ui, state, inspect) {
         if (focus) canvasGraph.locate(focus);
     }
 
+    layer.addEventListener("change", () => {
+        state.layer = layer.value;
+        refresh();
+    });
     project.addEventListener("change", () => {
         state.project = project.value;
         refresh();

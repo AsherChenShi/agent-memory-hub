@@ -19,6 +19,7 @@ import memory_delegation
 import memory_feedback
 import memory_overlay
 import memory_episodes
+import memory_semantics
 from memory_captures import backfill_titles, bare_title, capture_title, readable_title, redact_urls_in_text
 from memory_coauthor import review_item
 from memory_conflicts import active_canonical, conflict_groups, governing_rule
@@ -717,6 +718,7 @@ GRAPH_COLORS = dict(zip(
     ("hub", "history", "inbox", "restricted", "project", "core"),
     (f"#{color:06X}" for _, color in COLORS),
 ))
+GRAPH_COLORS["entity"] = "#65847e"
 GRAPH_FOLDERS = CANONICAL_DIRS | {"sources", "captures"}
 CAPTURE_RECORD = re.compile(r"cap_[A-Za-z0-9_.-]{1,124}\.json")
 INTERNAL_REF = re.compile(
@@ -780,13 +782,13 @@ def graph_title(note):
 
 def build_knowledge_graph(root, mcp, notes, lineage, conflicts):
     root = Path(root).resolve()
-    nodes, edges, known = {}, set(), {}
+    nodes, edges, known = {}, {}, {}
     aliases = defaultdict(set)
 
     def add_node(key, ident, path, title, kind, project, sensitivity, status, group, layer="evidence"):
         if status in {"superseded", "recalled", "rejected"}:
             group = "history"
-        elif sensitivity in {"local-private", "confidential"}:
+        elif layer != "entity" and sensitivity in {"local-private", "confidential"}:
             group = "restricted"
         nodes[key] = dict(key=key, id=ident, raw_id=ident, path=path, title=title, type=kind, project=project,
                           sensitivity=sensitivity, status=status, color_group=group,
@@ -833,21 +835,28 @@ def build_knowledge_graph(root, mcp, notes, lineage, conflicts):
             add_node(key, item["id"], None, item["title"], item["type"],
                      nodes[item["archive_path"]]["project"], None, item["status"], "inbox")
 
-    def connect(origin, target, kind):
+    def connect(origin, target, kind, relation=None, evidence=()):
         if origin in nodes and target in nodes and origin != target:
             if kind == "conflict":
                 origin, target = sorted((origin, target))
-            edges.add((origin, target, kind))
+            edge = edges.setdefault((origin, target, kind, relation or ""),
+                                    {"from": origin, "to": target, "type": kind})
+            if relation:
+                edge["relation_type"] = relation
+                edge["evidence_refs"] = sorted(set(edge.get("evidence_refs", ())) | set(evidence))
 
     for edge in lineage["edges"]:
         origin, target, kind = edge["from"], edge["to"], edge["kind"]
         if kind in {"evidence", "slice", "supersede"}:
-            connect(target, origin, "supersedes" if kind == "supersede" else "evidence")
+            predicate = "supersedes" if kind == "supersede" else "evidenced_by"
+            connect(target, origin, "supersedes" if kind == "supersede" else "evidence",
+                    predicate, (target, origin))
         elif kind in {"cite", "target"}:
             connect(origin, target, "wikilink")
     for group in conflicts:
         for left, right in combinations(group["items"], 2):
-            connect(left["path"], right["path"], "conflict")
+            connect(left["path"], right["path"], "conflict", "contradicts",
+                    (left["path"], right["path"]))
 
     def resolve(ref, origin):
         ref = unquote(ref.split("|", 1)[0].split("#", 1)[0].strip())
@@ -862,6 +871,72 @@ def build_knowledge_graph(root, mcp, notes, lineage, conflicts):
         return next(iter(matches)) if len(matches) == 1 else None
 
     provenance = RootProvenance(root, mcp.split_frontmatter)
+    entity_aliases, per_note, declarations = defaultdict(set), defaultdict(dict), {}
+    for key, note in known.items():
+        node = nodes[key]
+        if node["layer"] != "memory" or node["status"] != "active":
+            continue
+        declared = memory_semantics.semantic_metadata(note.meta)
+        declarations[key] = declared.get("relations", [])
+        explicit = declared.get("entities", [])
+        inferred = memory_semantics.inferred_entities(note.meta, node["title"], note.path)
+        seen = set()
+        for entity in (*explicit, *inferred):
+            entity_id = memory_semantics.entity_key(entity)
+            if entity_id in seen:
+                continue
+            seen.add(entity_id)
+            if entity_id not in nodes:
+                add_node(entity_id, entity["id"], None, entity["name"], "entity", node["project"],
+                         node["sensitivity"], "active", "entity", "entity")
+                nodes[entity_id].update(entity_type=entity["type"], projects=[])
+            entry = nodes[entity_id]
+            if node["project"] and node["project"] not in entry["projects"]:
+                entry["projects"].append(node["project"])
+            if len(entry["projects"]) > 1:
+                entry["project"] = None
+            elif entry["projects"]:
+                entry["project"] = entry["projects"][0]
+            rank = memory_episodes.LEVELS
+            if rank.get(node["sensitivity"], 2) > rank.get(entry["sensitivity"], 2):
+                entry["sensitivity"] = node["sensitivity"]
+            for alias in {entity["name"], entity["id"]}:
+                alias = memory_semantics.identity(alias)
+                entity_aliases[alias].add(entity_id)
+                per_note[key].setdefault(alias, set()).add(entity_id)
+            predicate = "belongs_to" if entity["type"] == "project" else "mentions"
+            connect(key, entity_id, "semantic", predicate, (key,))
+
+    def resolve_endpoint(ref, key):
+        if ref in nodes and nodes[ref]["layer"] == "entity":
+            return ref
+        ref = ref.removeprefix("memory:")
+        if target := resolve(ref, key):
+            return target
+        alias = memory_semantics.identity(ref.removeprefix("entity:"))
+        matches = per_note[key].get(alias) or entity_aliases.get(alias, ())
+        return next(iter(matches)) if len(matches) == 1 else None
+
+    def episode_node(project, ref):
+        if not isinstance(project, str) or not EVENT_REF.fullmatch(ref):
+            return None
+        try:
+            memory_episodes.identifier(project)
+            event = provenance.project_events(project).get(ref)
+        except (OSError, ValueError, IndexError):
+            return None
+        if not event or event["sensitivity"] == "secret":
+            return None
+        target = f"episode:{project}:{ref}"
+        if target not in nodes:
+            title = f"会话事件 · {event['kind']}"
+            if event.get("origin") != memory_episodes.HARVEST_ORIGIN and event["kind"] != "system_prompt":
+                title = readable_title(event["content"], fallback=title)
+            add_node(target, target, f"sources/conversations/{project}/{event['session_id']}.jsonl",
+                     title, "episode", project, event["sensitivity"], "captured", "inbox", "episode")
+            nodes[target]["raw_id"] = ref
+        return target
+
     for key, note in known.items():
         body = CODE.sub("", note.body)
         for ref in (*WIKILINK.findall(body), *MD_LINK.findall(body), *INTERNAL_REF.findall(body)):
@@ -873,26 +948,23 @@ def build_knowledge_graph(root, mcp, notes, lineage, conflicts):
         project = note.meta.get("project")
         for ref in references(note.meta.get("evidence_refs")):
             ref = ref.strip()
-            if target := resolve(ref.removeprefix("memory:"), key):
-                connect(key, target, "evidence")
-            elif isinstance(project, str) and EVENT_REF.fullmatch(ref):
-                try:
-                    memory_episodes.identifier(project)
-                    event = provenance.project_events(project).get(ref)
-                except (OSError, ValueError, IndexError):
-                    continue
-                if event and event["sensitivity"] != "secret":
-                    target = f"episode:{project}:{ref}"
-                    add_node(target, target, f"sources/conversations/{project}/{event['session_id']}.jsonl",
-                             readable_title(event["content"], fallback=f"会话事件 · {event['kind']}"),
-                             "episode", project, event["sensitivity"], "captured", "inbox", "episode")
-                    connect(key, target, "evidence")
+            target = resolve(ref.removeprefix("memory:"), key) or episode_node(project, ref)
+            connect(key, target, "evidence", "evidenced_by", (ref, key))
+        for relation in declarations.get(key, ()):
+            predicate = relation["relation_type"]
+            origin = resolve_endpoint(relation["from"], key) if "from" in relation else key
+            target = resolve_endpoint(relation["to"], key)
+            if predicate == "evidenced_by" and origin and not target:
+                target = episode_node(project, relation["to"])
+            kind = {"supersedes": "supersedes", "contradicts": "conflict",
+                    "evidenced_by": "evidence"}.get(predicate, "semantic")
+            connect(origin, target, kind, predicate, (key, *relation.get("evidence_refs", ())))
 
-    for origin, target, _ in edges:
+    for origin, target, _, _ in edges:
         nodes[origin]["degree"] += 1
         nodes[target]["degree"] += 1
     return {"nodes": list(nodes.values()), "edges": [
-        {"from": origin, "to": target, "type": kind} for origin, target, kind in sorted(edges)
+        edges[key] for key in sorted(edges)
     ], "color_legend": GRAPH_COLORS.copy()}
 
 

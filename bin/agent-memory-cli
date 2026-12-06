@@ -1173,6 +1173,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--apply", action="store_true")
     p_auto.add_argument("--if-preview")
     p_auto.add_argument("--json", action="store_true")
+    skill_candidates = hsub.add_parser("skill-candidates", help="List procedural skill promotions and revisions")
+    skill_candidates.add_argument("--project")
+    export_skill = hsub.add_parser("export-skill", help="Compile one active procedure to SKILL.md")
+    export_skill.add_argument("id")
+    export_skill.add_argument("--out", type=Path, help="Output skill directory")
+    export_skill.add_argument("--name", help="Override the exported skill name")
     p_feedback.add_argument("--json", action="store_true", help="emit raw JSON")
 
     session = groups.add_parser("session", help="Save and recall local session checkpoints")
@@ -1338,6 +1344,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             return hygiene_feedback(args)
         if args.action == "auto-feedback":
             return hygiene_auto_feedback(args)
+        if args.action in ("skill-candidates", "export-skill"):
+            try:
+                mcp = _mcp()
+                if args.action == "skill-candidates":
+                    _print(memory_feedback.skill_candidates(ROOT, mcp, project=args.project))
+                else:
+                    from memory_startup import export_skill
+                    _print(export_skill(ROOT, mcp, args.id, out=args.out, name=args.name))
+            except (OSError, ValueError, PermissionError) as exc:
+                _print({"error": str(exc)})
+                return 1
+            return 0
     if args.group == "session":
         if args.action == "checkpoint":
             return session_checkpoint(args)

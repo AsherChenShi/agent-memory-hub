@@ -13,6 +13,7 @@ TYPE_TARGET_DIR = {
     "decision": "wiki/decisions",
     "knowledge_node": "wiki/nodes",
     "procedural": "wiki/runbooks",
+    "runbook": "wiki/runbooks",
     "preference": "wiki/preferences",
     "profile": "wiki/profiles",
     "pitfall": "wiki/pitfalls",

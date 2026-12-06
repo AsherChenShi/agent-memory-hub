@@ -76,6 +76,19 @@ class DreamTests(unittest.TestCase):
         self.assertEqual(record['verification_kind'],'user_report')
         self.assertIsNone(record['last_validated_at'])
 
+    def test_procedural_contract_survives_review_and_skill_export(self):
+        from memory_startup import export_skill
+        fields = {'trigger': 'Testing the current project', 'steps': ['Run the existing suite'],
+                  'script_entry': 'scripts/check.py', 'verify_cmd': 'python3 -m unittest'}
+        _, ident = self.proposal(self.item() | fields | {'type': 'runbook'})
+        self.assertEqual(list(self.root.glob('wiki/**/*.md')), [])
+        self.assertEqual(self.approve(ident), 0)
+        card = self.m.get_memory({'id': ident, 'record_log': False})['item']
+        self.assertEqual({key: card[key] for key in fields}, fields)
+        generated = export_skill(self.root, self.m, ident)
+        self.assertTrue(generated['structured'])
+        self.assertIn(fields['verify_cmd'], Path(generated['path']).read_text())
+
     def test_invalid_evidence_authority_and_schema_are_rejected(self):
         run=self.prepared()
         _,_,snapshot=dream.read_run(self.root,run)

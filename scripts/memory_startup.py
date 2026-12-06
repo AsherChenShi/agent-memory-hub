@@ -1,12 +1,15 @@
 """Own only the marked Memory Hub section in shared agent startup files and client bundles."""
+from contextlib import closing
 import json
 import os
 import re
 import shlex
 import stat
 import subprocess
+import unicodedata
 from pathlib import Path
-from memory_episodes import digest, private_write, vault_lock
+from memory_episodes import digest, harvest_content, identifier, local_path, private_write, vault_lock
+from memory_semantics import PROCEDURAL_TYPES, procedure_metadata
 
 try:
     import tomllib
@@ -138,6 +141,79 @@ def default_target(agent='codex', home=None):
 def render_export(body, agent):
     key, _ = resolve_profile(agent)
     return (WORKBUDDY_FRONTMATTER if key == 'workbuddy' else '') + render(body, key)
+
+
+def skill_code(text):
+    longest = max((len(match) for match in re.findall(r'\x60+', text)), default=0)
+    fence = chr(96) * max(3, longest + 1)
+    return f'{fence}text\n{text}\n{fence}'
+
+
+def render_skill(metadata, body, name, source):
+    fields = procedure_metadata(metadata)
+    title = ' '.join(str(metadata.get('title') or metadata['id']).split())
+    trigger = fields.get('trigger') or metadata.get('applies_when') or metadata.get('applicability')
+    trigger = trigger if isinstance(trigger, str) and trigger.strip() else 'Use the workflow when the source runbook applies.'
+    description = ' '.join((title + '. ' + trigger).split())[:1000]
+    content = [
+        '---', 'name: ' + name, 'description: ' + json.dumps(description, ensure_ascii=False), '---',
+        '', '# ' + title, '', '## Trigger', '', trigger, '', '## Workflow', '',
+    ]
+    if fields.get('steps'):
+        content.extend(f'{number}. ' + step.replace('\n', '\n   ')
+                       for number, step in enumerate(fields['steps'], 1))
+    else:
+        content.append(re.sub(r'^# [^\n]+\n+', '', body.lstrip()).rstrip())
+    if 'script_entry' in fields:
+        content.extend(('', 'Script entry', '', skill_code(fields['script_entry'])))
+    content.extend(('', '## Verification', '',
+                    skill_code(fields['verify_cmd']) if 'verify_cmd' in fields else
+                    'Review the source runbook for verification evidence. A command has not been recorded.',
+                    '', '## Source', '', f'{metadata["id"]} · {source}', ''))
+    rendered = '\n'.join(content)
+    harvest_content(rendered)
+    return rendered
+
+
+def export_skill(root, mcp, memory_id, *, out=None, name=None):
+    """Compile an active local runbook into a reviewable Skill export."""
+    root = Path(root).resolve()
+    ident = identifier(memory_id)
+    mcp.require_agent_access()
+    with vault_lock(root):
+        mcp.refresh_index()
+        with closing(mcp.connect_db()) as conn:
+            row = conn.execute("SELECT * FROM memories WHERE id = ? AND status = 'active'", (ident,)).fetchone()
+        if (not row or not row["path"].startswith('wiki/') or row["type"] not in PROCEDURAL_TYPES
+                or row["sensitivity"] == 'secret'):
+            raise ValueError('an active procedural memory is required')
+        source = local_path(root, row['path'])
+        metadata, body = mcp.split_frontmatter(source.read_text(encoding='utf-8'))
+        if metadata.get('id') != ident or metadata.get('status', 'active') != 'active':
+            raise ValueError('source runbook changed during export')
+        if name is None:
+            title = unicodedata.normalize('NFKD', row['title']).encode('ascii', 'ignore').decode()
+            name = re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-')[:64].rstrip('-')
+            name = name or 'runbook-' + digest(ident)[:12]
+        if not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', name) or len(name) > 64:
+            raise ValueError('skill name must be 1 to 64 lowercase letters, digits, or single hyphens')
+        destination = (Path(out).expanduser().absolute() if out else root / 'exports' / 'skills' / name) / 'SKILL.md'
+        if destination.resolve() != destination:
+            raise ValueError('skill export path must not use symbolic links')
+        if destination.is_relative_to(root) and not destination.is_relative_to(root / 'exports'):
+            raise ValueError('exports inside the vault must stay under exports/')
+        text = render_skill(metadata, body, name, row['path'])
+        duplicate = False
+        try:
+            private_write(destination, text, overwrite=False)
+        except FileExistsError:
+            if destination.is_file() and destination.read_text(encoding='utf-8') == text:
+                duplicate = True
+            else:
+                raise ValueError('a different skill already exists at the export path') from None
+        fields = procedure_metadata(metadata)
+        return {'id': ident, 'name': name, 'path': str(destination), 'duplicate': duplicate,
+                'structured': {'trigger', 'steps', 'verify_cmd'} <= fields.keys()}
 
 
 def read_client_file(path):

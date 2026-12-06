@@ -7,8 +7,10 @@ import re
 import unicodedata
 from uuid import uuid4
 
-from memory_episodes import digest, identifier, local_path, private_write, read_events, vault_lock
+from memory_episodes import HARVEST_ORIGIN, digest, identifier, local_path, private_write, read_events, vault_lock
+from memory_semantics import PROCEDURAL_TYPES, procedure_metadata
 from memory_trace import append_pack, pack_records, references
+from memory_trajectories import command, evidence_ref, trace_cases
 from memory_views import CANONICAL
 from secret_scan import scan_text
 
@@ -434,7 +436,7 @@ def lineage(mcp, meta, targets, transition, operation):
                   transition=transition) for ident in sources]
 
 
-def episode_candidates(root, mcp, conn, project=None):
+def attributed_episodes(root, mcp, conn, project=None, *, procedure_ids=None):
     base = local_path(root, "sources/conversations")
     projects = [identifier(project)] if project is not None else []
     if project is None and base.is_dir():
@@ -446,9 +448,9 @@ def episode_candidates(root, mcp, conn, project=None):
         agent = recall.get("agent")
         if (time and isinstance(agent, str) and not recall.get("delegation_jti")):
             exposures[mcp.canonical_agent_id(agent)].append((time, recall))
-    candidates = {}
     for name in projects:
-        events = read_events(root, name)
+        events = read_events(root, name, include_harvest=procedure_ids is not None)
+        unresolved = {case["result_ref"] for case in trace_cases(events)["unresolved"]} if procedure_ids is not None else set()
         calls = {(e["session_id"], e.get("tool_call_id")): e for e in events if e["kind"] == "tool_call"}
         for result in events:
             if result["kind"] != "tool_result" or "exit_code" not in result or result.get("is_recall_echo"):
@@ -475,28 +477,81 @@ def episode_candidates(root, mcp, conn, project=None):
             matched = set()
             for time, recall in exposures[agent]:
                 recall_session = recall.get("session_key")
+                same_session = recall_session == session
+                if result.get("origin") == HARVEST_ORIGIN and recall_session:
+                    from memory_harvester import session_key
+                    same_session = same_session or session_key(agent, recall_session) == session
                 if (recall.get("project") not in (None, "", name) or time > start
-                        or (recall_session != session if recall_session else start - time > LOOKBACK)):
+                        or (not same_session if recall_session else start - time > LOOKBACK)):
                     continue
                 matched.update(recall_ids(recall))
+            if procedure_ids is not None:
+                matched.intersection_update(procedure_ids)
             for ident in sorted(matched):
-                if not re.search(r"(?<![\w.-])" + re.escape(ident) + r"(?![\w.-])", content):
-                    continue
+                explicit = re.search(r"(?<![\w.-])" + re.escape(ident) + r"(?![\w.-])", content)
                 row = conn.execute("SELECT * FROM memories WHERE id = ?", (ident,)).fetchone()
                 if (not canonical(row, root) or row["status"] != "active" or row["project"] not in ("", None, name)
                         or mcp.authorize(row, agent) != "allow"):
                     continue
-                code = result["exit_code"]
-                verdict = "misleading" if code else "helpful"
-                key = (ident, session)
-                # A verified failure wins when a session contains both outcomes.
-                if key in candidates and (not code or candidates[key]["verdict"] == "misleading"):
-                    continue
-                candidates[key] = event(
-                    ident, verdict, "agent", "episode_verified", agent=agent, session_key=session,
-                    evidence=f"Episode {session}/{result['event_id']}: tool exited {code}", project=name,
-                )
+                entry = json.loads(row["evidence_meta"] or "{}").get("script_entry") if procedure_ids is not None else None
+                script_matched = (isinstance(entry, str) and "/" in entry
+                                  and re.search(r"(?<![\w./-])" + re.escape(entry) + r"(?![\w./-])", command(call)))
+                if explicit or script_matched:
+                    yield ident, name, agent, result, evidence_ref(result) in unresolved
+
+
+def episode_candidates(root, mcp, conn, project=None):
+    candidates = {}
+    for ident, name, agent, result, _ in attributed_episodes(root, mcp, conn, project):
+        session = result["session_id"]
+        code = result["exit_code"]
+        verdict = "misleading" if code else "helpful"
+        key = (ident, session)
+        # A verified failure wins when a session contains both outcomes.
+        if key in candidates and (not code or candidates[key]["verdict"] == "misleading"):
+            continue
+        candidates[key] = event(
+            ident, verdict, "agent", "episode_verified", agent=agent, session_key=session,
+            evidence=f"Episode {session}/{result['event_id']}: tool exited {code}", project=name,
+        )
     return list(pending_events(root, candidates.values()))
+
+
+def skill_candidates(root, mcp, *, project=None):
+    """Assess reuse and execution evidence locally, without recording feedback or edits."""
+    if project is not None:
+        identifier(project)
+    mcp.require_agent_access()
+    with vault_lock(root):
+        mcp.refresh_index()
+        with closing(mcp.connect_db()) as conn:
+            rows = {row["id"]: row for row in conn.execute(
+                "SELECT * FROM memories WHERE status = 'active' AND sensitivity <> 'secret' "
+                "AND type IN ('runbook', 'pitfall', 'procedural') ORDER BY id")
+                    if canonical(row, root) and (project is None or row["project"] in ("", None, project))}
+            outcomes = defaultdict(list)
+            if rows:
+                for ident, _, _, result, unresolved in attributed_episodes(root, mcp, conn, project, procedure_ids=rows):
+                    outcomes[ident].append((result, unresolved))
+    totals, _, _ = tally(root)
+    hits = Counter(ident for recall in recalls(root) if not recall.get("delegation_jti") for ident in recall_ids(recall))
+    promotions, revisions = [], []
+    for ident, row in rows.items():
+        counts = totals[ident]
+        verified = counts["human_helpful"] + counts["verified_agent_helpful"]
+        misleading = counts["human_misleading"] + counts["agent_misleading"]
+        failed = [evidence_ref(result) for result, unresolved in outcomes[ident] if unresolved]
+        successes = {result["session_id"] for result, _ in outcomes[ident] if result["exit_code"] == 0}
+        contract = procedure_metadata(json.loads(row["evidence_meta"] or "{}"))
+        item = {"id": ident, "path": row["path"], "title": row["title"], "type": row["type"],
+                "recall_hits": hits[ident], "verified_helpful": verified, "misleading": misleading,
+                "successful_sessions": len(successes), "failure_refs": failed,
+                "structured": {"trigger", "steps", "verify_cmd"} <= contract.keys()}
+        if misleading or failed:
+            revisions.append(item | {"next": "review evidence and propose a revision"})
+        elif hits[ident] >= 3 and verified >= 2:
+            promotions.append(item | {"next": f"agent-memory-cli hygiene export-skill {ident}"})
+    return {"examined": len(rows), "promotion_candidates": promotions, "revision_candidates": revisions}
 
 
 def review_episodes(root, mcp, *, project=None, apply=False, if_preview=None):

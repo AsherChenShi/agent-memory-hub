@@ -22,8 +22,9 @@ from memory_episodes import (HARVEST_ORIGIN, LEVELS, access, clean_content, dige
                              safe_path, vault_lock)
 from memory_conflicts import normalize_topic_key, topic_metadata
 from memory_review import active_pool, rank_candidates, validate_scope
+from memory_semantics import PROCEDURAL_TYPES, PROCEDURE_FIELDS, procedure_metadata
 from memory_tombstones import active_tombstones, check_tombstones, overlaps
-from memory_trajectories import evidence_ref, trace_cases
+from memory_trajectories import TRACE_VERSION, evidence_ref, trace_cases
 
 DREAM_TOPIC_FIELDS = ('topic_key', 'valid_from', 'valid_until')
 
@@ -35,13 +36,17 @@ and actual tool observations. Absence of evidence is not a contradiction. Scope
 claims to the project/version; do not broaden consent or permissions. Preserve
 uncertainty. Suggest corrections only when evidence warrants them. Do not copy
 secrets. Return JSON only: {"changes": [{"operation": "create|supersede|merge|retract",
-"target_ids": [], "title": "...", "type": "pitfall|decision|procedural|knowledge_node|preference",
+"target_ids": [], "title": "...", "type": "pitfall|decision|procedural|runbook|knowledge_node|preference",
 "claim": "...", "reason": "why useful or why a correction is warranted",
 "applicability": "project/version/situation", "verification_kind": "inferred|user_report|tool_observed",
 "evidence_refs": ["session-id:event-id"]}]}. Use supplied target IDs and evidence refs only.
 No more than 20 changes. A tool observation is evidence only about what that tool
 returned at that time, not a guarantee about the environment now.
 Events marked is_recall_echo are ineligible as evidence.
+For a pitfall, runbook or procedural change, include optional trigger, steps (an
+ordered array of text), script_entry and verify_cmd only when supported by the
+references. Preserve the observed trigger and verification command, and leave
+unknown fields null. Never execute a proposed step or command.
 Review signals are retrieval hints. Similar language does not establish a conflict.
 Use trajectory hints to compare same-command failures and successful retries.
 Check the linked observations before inferring a remedy. Cite independent sessions
@@ -181,7 +186,7 @@ def validate(snapshot,response,*,root=None,mcp=None,verify_evidence=True):
     refs={e['session_id']+':'+e['event_id']:e for e in mark_recall_echoes(snapshot['events'])}
     valid=[]
     allowed={'operation','target_ids','title','type','claim','reason','applicability','verification_kind','evidence_refs'}
-    optional={'review_scope', *DREAM_TOPIC_FIELDS}
+    optional={'review_scope', *DREAM_TOPIC_FIELDS, *PROCEDURE_FIELDS}
     for item in response['changes']:
         if not isinstance(item,dict) or set(item)-optional!=allowed:
             raise ValueError('invalid or missing change fields')
@@ -198,8 +203,11 @@ def validate(snapshot,response,*,root=None,mcp=None,verify_evidence=True):
         if (operation=='create' and targets or operation in ('supersede','retract') and len(targets)!=1
                 or operation=='merge' and len(targets)<2):
             raise ValueError('wrong number of targets')
-        if item['type'] not in ('pitfall','decision','procedural','knowledge_node','preference'):
+        if item['type'] not in ('pitfall','decision','procedural','runbook','knowledge_node','preference'):
             raise ValueError('dreaming cannot propose governing rules or profiles')
+        procedure = procedure_metadata(item, strict=True)
+        if procedure and item['type'] not in PROCEDURAL_TYPES:
+            raise ValueError('procedure fields require a procedural change')
         evidence=item['evidence_refs']
         if not isinstance(evidence,list) or not evidence or any(ref not in refs for ref in evidence):
             raise ValueError('evidence reference missing from snapshot')
@@ -222,7 +230,7 @@ def validate(snapshot,response,*,root=None,mcp=None,verify_evidence=True):
         for key in ('title','claim','reason','applicability'):
             if not clean_content(item[key]).strip() or len(item[key])>4000:
                 raise ValueError('missing or oversized '+key)
-        valid.append(item)
+        valid.append({key: value for key, value in item.items() if key not in PROCEDURE_FIELDS} | procedure)
     if root is not None:
         check_dream_tombstones(root, mcp, snapshot, valid)
     return {'changes':valid}
@@ -344,10 +352,12 @@ def local_changes(events):
         except ValueError:
             continue
         refs = case['evidence_refs']
+        observation = ('同一工具输入先失败，随后重试通过。' if case['match'] == 'exact' else
+                       '同一验证入口先失败，随后使用不同参数通过。')
         yield (digest(refs[1] + '|' + refs[-1]), {
             'operation': 'create', 'target_ids': [], 'type': 'pitfall',
             'title': f'{tool} 失败后重试通过' + (f' · {command}' if command else ''),
-            'claim': f'同一工具输入先以退出码 {case["exit_code"]} 失败，随后退出码为 0。核对中间操作后再归因。',
+            'claim': f'{observation} 首次退出码为 {case["exit_code"]}，随后退出码为 0。核对中间操作后再归因。',
             'reason': '失败与成功重试均有事件引用，可结合会话中间操作复核。',
             'applicability': '仅限本项目、相同工作目录及该次会话所观察到的运行条件。',
             'verification_kind': 'tool_observed', 'evidence_refs': refs,
@@ -385,8 +395,9 @@ def plan_local(root, mcp, project=None, *, max_projects=3):
                 completed[status['project']].update(status['case_keys'])
         for name in projects:
             paths = sorted((source / name).glob('harvest-*.jsonl'))
-            signature = digest(json.dumps([(path.name, info.st_size, info.st_mtime_ns)
-                                           for path in paths for info in (path.stat(),)]))
+            signature = digest(json.dumps([TRACE_VERSION, [
+                (path.name, info.st_size, info.st_mtime_ns) for path in paths for info in (path.stat(),)
+            ]]))
             if progress.get(name) == signature:
                 continue
             events = [event for path in paths for event in mark_recall_echoes(read_session(root, name, path.stem))
@@ -503,7 +514,8 @@ def propose(root,mcp,run_id,selections,confirmed=False,*,override_tombstone=Fals
                 'verification_kind':change['verification_kind'],'evidence_refs':change['evidence_refs'],
                 'applicability':change['applicability'],'review_scope':change.get('review_scope'),
                 'override_tombstone':override_tombstone,
-                **proposal_topic(snapshot['project'], change)}, reviewed_change=reviewed_change)
+                **proposal_topic(snapshot['project'], change),
+                **procedure_metadata(change, strict=True)}, reviewed_change=reviewed_change)
             done[str(n)]=result['proposal_id']
             private_write(directory/'status.json',json.dumps(status))
         return {'run_id':run_id,'proposals':{str(n):done[str(n)] for n in selections}}

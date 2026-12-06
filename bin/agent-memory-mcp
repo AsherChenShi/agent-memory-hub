@@ -57,6 +57,7 @@ import memory_handoff
 import memory_overlay
 import memory_delegation
 import memory_feedback
+import memory_semantics
 from memory_trace import references
 
 try:
@@ -104,7 +105,7 @@ EXCLUDED_DIRS = OBSIDIAN_DIRS | {
 NESTED_EXCLUDED_DIRS = EXCLUDED_DIRS - {"packs"}
 
 INDEX_EXTENSIONS = {".md", ".yaml", ".yml"}
-EVIDENCE_INDEX_VERSION = 6
+EVIDENCE_INDEX_VERSION = 7
 STEM_INDEX_VERSION = 5
 MISLEADING_THRESHOLD = 2
 
@@ -176,7 +177,7 @@ def yaml_like_load(text: str, *, strict: bool = False) -> Any:
         line = cleaned.strip()
         if strict and "\t" in cleaned[:len(cleaned) - len(cleaned.lstrip())]:
             raise ValueError("unexpected tab in YAML indentation")
-        if strict and re.match(r"- [\w-]+:(?:\s|$)", line):
+        if re.match(r"- [\w-]+:(?:\s|$)", line):
             raw_lines.extend(((indent, "-"), (indent + 2, line[2:])))
         else:
             raw_lines.append((indent, line))
@@ -221,7 +222,7 @@ def yaml_like_load(text: str, *, strict: bool = False) -> Any:
             if isinstance(container, list):
                 if not list_item(line):
                     break
-                if strict and line == "-" and index + 1 < len(raw_lines) and raw_lines[index + 1][0] > indent:
+                if line == "-" and index + 1 < len(raw_lines) and raw_lines[index + 1][0] > indent:
                     child, index = parse_block(index + 1, raw_lines[index + 1][0])
                     container.append(child)
                 else:
@@ -389,7 +390,9 @@ def yaml_inline_list(values: List[str]) -> str:
 def markdown_with_frontmatter(metadata: Dict[str, Any], body: str) -> str:
     lines = ["---"]
     for key, value in metadata.items():
-        if isinstance(value, list):
+        if key in memory_semantics.SEMANTIC_FIELDS and isinstance(value, list):
+            lines.append(f"{key}: {json.dumps(value, ensure_ascii=False, separators=(',', ':'))}")
+        elif isinstance(value, list):
             lines.append(f"{key}: {yaml_inline_list([str(item) for item in value])}")
         elif isinstance(value, dict):
             lines.append(f"{key}:")
@@ -1386,6 +1389,8 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
     evidence.update(topic)
     if metadata.get("sensitivity") != "secret":
         evidence.update(boundaries)
+        evidence.update(memory_semantics.semantic_metadata(metadata))
+        evidence.update(memory_semantics.procedure_metadata(metadata))
     evidence.update(episodic)
     supplied_summary = metadata.get("summary")
     if unchanged:
@@ -2011,6 +2016,7 @@ def row_to_item(row: sqlite3.Row, agent: str, include_body: bool = False,
         item["topic_key"] = evidence["topic_key"]
     if decision == "allow":
         fields = ("evidence_refs", "applicability", "review_scope", "session_id",
+                  *memory_semantics.SEMANTIC_FIELDS, *memory_semantics.PROCEDURE_FIELDS,
                   *memory_conflicts.TOPIC_FIELDS, *memory_conflicts.BOUNDARY_DESCRIPTIONS)
         item.update({k: evidence[k] for k in fields if k in evidence})
         item["verification_kind"] = evidence.get("verification_kind", "legacy_unchecked")
@@ -2862,7 +2868,7 @@ def capture_text(args: Dict[str, Any]) -> Dict[str, Any]:
 # capture_* path, not this one.)
 PROPOSAL_TYPES = {
     "preference", "project_rule", "decision", "pitfall",
-    "profile", "procedural", "knowledge_node",
+    "profile", "procedural", "runbook", "knowledge_node",
 }
 # Authority an agent-proposed memory may claim. Agents can never self-assign
 # hard_rule / project_rule authority; a human elevates those on/after approval.
@@ -2927,9 +2933,13 @@ def propose_write(args: Dict[str, Any], *, workboard_entry_id: Optional[str] = N
     body = str(args.get("body") or args.get("summary") or "").strip()
     if not body:
         raise ValueError("body is required")
+    semantics = memory_semantics.semantic_metadata(args, strict=True)
+    procedure = memory_semantics.procedure_metadata(args, strict=True)
+    if procedure and mem_type not in memory_semantics.PROCEDURAL_TYPES:
+        raise ValueError("procedure fields require a runbook, pitfall or procedural memory")
 
     # A durable memory must never carry a real secret value.
-    scan = secret_scan_text(markdown_with_frontmatter(topic, body + "\n\n" + boundary_section),
+    scan = secret_scan_text(markdown_with_frontmatter(topic | semantics | procedure, title + "\n" + body + "\n\n" + boundary_section),
                             source="propose_write")
     blocking = [f for f in scan
                 if f["rule"].startswith("prefix:") or f["rule"] == "assignment"]
@@ -2986,6 +2996,8 @@ def propose_write(args: Dict[str, Any], *, workboard_entry_id: Optional[str] = N
         "tags": ["proposed", *tags],
         **topic,
         **boundaries,
+        **semantics,
+        **procedure,
     }
     if reviewed_change is not None:
         metadata.update(reviewed_change)
@@ -3541,12 +3553,25 @@ def tool_schemas() -> List[Dict[str, Any]]:
                         "type": "string",
                         "enum": [
                             "preference", "project_rule", "decision", "pitfall",
-                            "profile", "procedural", "knowledge_node",
+                            "profile", "procedural", "runbook", "knowledge_node",
                         ],
                     },
                     "body": {"type": "string", "description": "The durable learning in Markdown. Reference Keychain for any secret; never inline a secret value."},
                     "project": {"type": "string"},
                     "evidence_refs": {"type": "array", "items": {"type": "string"}},
+                    "entities": {"type": "array", "maxItems": 16, "items": {"anyOf": [
+                        {"type": "string"}, {"type": "object", "properties": {
+                            "id": {"type": "string"}, "name": {"type": "string"},
+                            "type": {"type": "string", "enum": list(memory_semantics.ENTITY_TYPES)},
+                        }, "required": ["name"]},
+                    ]}},
+                    "relations": {"type": "array", "maxItems": 24, "items": {"type": "object", "properties": {
+                        "from": {"type": "string"}, "to": {"type": "string"},
+                        "relation_type": {"type": "string", "enum": list(memory_semantics.RELATION_TYPES)},
+                        "evidence_refs": {"type": "array", "items": {"type": "string"}},
+                    }, "required": ["to", "relation_type"]}},
+                    **{key: {"type": "string", "maxLength": 800} for key in ("trigger", "script_entry", "verify_cmd")},
+                    "steps": {"type": "array", "maxItems": 24, "items": {"type": "string", "maxLength": 800}},
                     "override_tombstone": {"type": "boolean", "default": False,
                                            "description": "Explicitly allow a rejected or recalled claim to be proposed again."},
                     "review_scope": scope_schema(),

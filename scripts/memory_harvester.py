@@ -234,6 +234,10 @@ def cursor_identity(info):
     return [info.st_dev, info.st_ino]
 
 
+def session_key(host, native):
+    return 'harvest-' + host + '-' + digest(str(native))[:32]
+
+
 def unchanged(cursor, info):
     return cursor and cursor['file'] == cursor_identity(info) and tuple(cursor['stat']) == (info.st_size, info.st_mtime_ns)
 
@@ -297,7 +301,7 @@ def events_from_file(root, mcp, host, path, previous, known_sessions):
         native = matches[-1] if matches else None
     if native and native == os.environ.get('CODEX_THREAD_ID') and host == 'codex':
         return state, counts, []
-    sid = 'harvest-' + host + '-' + digest(str(native or path))[:32]
+    sid = session_key(host, native or path)
     project = known_sessions.get(sid) or project_for(mcp, state.get('cwd', ''))
     state.update(session_id=sid, project=project)
     if not drafts:

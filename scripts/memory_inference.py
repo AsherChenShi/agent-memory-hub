@@ -7,6 +7,7 @@ import urllib.request
 
 from memory_episodes import HARVEST_ORIGIN, clean_content, private_write
 from memory_review import scope_schema
+from memory_semantics import PROCEDURE_FIELDS
 
 BACKENDS=('codex-task','api','local')
 
@@ -14,14 +15,19 @@ BACKENDS=('codex-task','api','local')
 def output_schema(strict=False):
     fields={name:{'type':'string'} for name in ('title','type','claim','reason','applicability','verification_kind','operation')}
     fields['operation']['enum']=['create','supersede','merge','retract']
-    fields['type']['enum']=['pitfall','decision','procedural','knowledge_node','preference']
+    fields['type']['enum']=['pitfall','decision','procedural','runbook','knowledge_node','preference']
     fields['verification_kind']['enum']=['inferred','user_report','tool_observed']
     for name in ('target_ids','evidence_refs'):
         fields[name]={'type':'array','items':{'type':'string'}}
     required=list(fields)
     if strict:
-        required.append('review_scope')
+        required.extend(('review_scope', *PROCEDURE_FIELDS))
     fields['review_scope']=scope_schema(strict=strict)
+    for field in PROCEDURE_FIELDS:
+        kind = 'array' if field == 'steps' else 'string'
+        fields[field] = {'type': [kind, 'null']}
+        if field == 'steps':
+            fields[field]['items'] = {'type': 'string'}
     item={'type':'object','properties':fields,'required':required,'additionalProperties':False}
     return {'type':'object','properties':{'changes':{'type':'array','items':item}},
             'required':['changes'],'additionalProperties':False}
