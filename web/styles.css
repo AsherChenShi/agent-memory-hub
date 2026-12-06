@@ -730,19 +730,6 @@ dialog::backdrop { background: rgba(6, 10, 18, 0.62); backdrop-filter: blur(3px)
 /* =========================================================
    Obsidian-Class Immersive Knowledge Graph Stage & HUD
    ========================================================= */
-.graph-shell {
-  display: grid;
-  gap: 10px;
-}
-
-.graph-topbar {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-}
-
 .graph-stage {
   position: relative;
   border: 1px solid var(--line-strong);
@@ -756,51 +743,12 @@ dialog::backdrop { background: rgba(6, 10, 18, 0.62); backdrop-filter: blur(3px)
 
 .graph-stage canvas {
   width: 100%;
-  height: clamp(480px, calc(100dvh - 188px), 840px);
   display: block;
   touch-action: none;
   cursor: grab;
 }
 
 .graph-stage canvas:active { cursor: grabbing; }
-
-/* Floating Glass Controls inside Graph Stage (Obsidian style) */
-.graph-dock {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  width: min(286px, calc(100% - 24px));
-  max-height: calc(100% - 68px);
-  overflow-y: auto;
-  padding: 12px;
-  border-radius: 12px;
-  border: 1px solid var(--line-strong);
-  background: var(--glass);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  box-shadow: var(--shadow-lg);
-  display: grid;
-  gap: 10px;
-  z-index: 3;
-}
-
-.graph-dock[data-collapsed="true"] .graph-dock-body {
-  display: none;
-}
-
-.graph-dock-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  font-weight: 650;
-}
-
-.graph-dock-body {
-  display: grid;
-  gap: 10px;
-}
 
 .graph-search-hits {
   display: flex;
@@ -826,60 +774,6 @@ dialog::backdrop { background: rgba(6, 10, 18, 0.62); backdrop-filter: blur(3px)
 .slider-row input[type="range"] {
   grid-column: 1 / -1;
   width: 100%;
-}
-
-.graph-hud-bottom {
-  position: absolute;
-  left: 12px;
-  bottom: 12px;
-  right: 12px;
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  pointer-events: none;
-  z-index: 3;
-}
-
-.graph-hud-bottom > * {
-  pointer-events: auto;
-}
-
-.graph-status {
-  padding: 5px 10px;
-  border-radius: 999px;
-  background: var(--glass);
-  backdrop-filter: blur(12px);
-  border: 1px solid var(--line-strong);
-  font: 550 11.5px var(--mono);
-  color: var(--ink-secondary);
-}
-
-.graph-zoom-bar {
-  display: inline-flex;
-  gap: 4px;
-  padding: 4px;
-  border-radius: 10px;
-  background: var(--glass);
-  backdrop-filter: blur(12px);
-  border: 1px solid var(--line-strong);
-}
-
-.graph-zoom-bar button {
-  padding: 4px 9px;
-  font-size: 12px;
-  border-color: transparent;
-  background: transparent;
-}
-
-.graph-zoom-bar button:hover:not(:disabled) {
-  background: var(--surface-subtle);
-}
-
-.graph-zoom-bar button.active-anim {
-  background: var(--accent);
-  color: #ffffff;
 }
 
 .legend-chip {
@@ -912,6 +806,99 @@ dialog::backdrop { background: rgba(6, 10, 18, 0.62); backdrop-filter: blur(3px)
 }
 .tree-list > li { margin: 8px 0; }
 
+/* Graph controls share a height and baseline even when a row wraps. */
+.graph-shell {
+  --graph-control-height: 36px;
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.graph-shell .graph-control-row,
+.graph-shell .graph-control-row > .field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+}
+.graph-shell .graph-control-row > .field { flex-wrap: nowrap; }
+.graph-control-row :is(button, input, select) {
+  box-sizing: border-box;
+  height: var(--graph-control-height);
+  min-height: var(--graph-control-height);
+  margin: 0;
+  font-size: var(--small, 13px);
+  line-height: 1.35;
+}
+.graph-control-row button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 10px;
+  white-space: nowrap;
+}
+.graph-control-row .segmented {
+  flex: none;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.graph-control-row .segmented button { border-color: var(--line); }
+.graph-control-row .segmented button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft, var(--surface-subtle));
+  color: var(--accent);
+}
+.graph-topbar select { max-width: min(100%, 14rem); }
+.graph-topbar .graph-search { flex: 1 1 160px; min-width: min(100%, 160px); }
+.graph-shell .graph-search-hits:empty { display: none; }
+.graph-workspace { display: grid; gap: 8px; min-width: 0; }
+.graph-playback {
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius, 8px);
+  background: var(--surface);
+}
+.graph-playback > strong { font-size: var(--small, 13px); white-space: nowrap; }
+.graph-playback input[type="range"] {
+  flex: 1 1 112px;
+  min-width: min(100%, 92px);
+  padding: 0;
+  accent-color: var(--accent);
+}
+.graph-playback-count {
+  align-self: center;
+  text-align: end;
+  white-space: nowrap;
+  font-size: var(--small, 13px);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.graph-workspace .graph-stage { min-width: 0; }
+.graph-workspace .graph-stage canvas { height: clamp(320px, calc(100dvh - 286px), 720px); }
+.graph-actions .graph-status {
+  margin-inline-start: auto;
+  color: var(--muted);
+  font-size: var(--small, 13px);
+  font-variant-numeric: tabular-nums;
+}
+.graph-settings { padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius, 8px); }
+.graph-settings-body { display: grid; gap: 8px; }
+.graph-settings-body > .stack {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: 8px 16px;
+}
+.graph-settings-body .legend-chip { min-height: var(--graph-control-height); }
+@media (max-width: 760px) {
+  .graph-workspace .graph-stage canvas { height: clamp(280px, 42dvh, 420px); }
+  .graph-topbar .graph-search { flex-basis: 100%; }
+  .graph-actions .graph-status { margin-inline-start: 0; }
+}
+@media (max-width: 450px) {
+  .graph-control-row button { padding-inline: 8px; }
+}
+
 .timeline-row {
   display: grid;
   grid-template-columns: minmax(136px, 0.55fr) minmax(0, 1.8fr) auto;
@@ -937,7 +924,6 @@ dialog::backdrop { background: rgba(6, 10, 18, 0.62); backdrop-filter: blur(3px)
   #navigation { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .nav-group { grid-column: 1 / -1; }
   .split, .grid, .grid.three { grid-template-columns: minmax(0, 1fr); }
-  .graph-dock { position: static; width: 100%; max-height: none; border-radius: 0; border-inline: 0; border-top: 0; }
   .timeline-row { grid-template-columns: 1fr; }
 }
 
@@ -946,11 +932,6 @@ dialog::backdrop { background: rgba(6, 10, 18, 0.62); backdrop-filter: blur(3px)
 }
 
 .graph-node-card {
-  position: absolute;
-  inset: 12px auto auto 12px;
-  width: min(320px, 44%);
-  max-height: 36%;
-  overflow: auto;
   padding: 8px 12px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -959,8 +940,5 @@ dialog::backdrop { background: rgba(6, 10, 18, 0.62); backdrop-filter: blur(3px)
   overflow-wrap: anywhere;
 }
 .graph-node-card ul { margin: 4px 0 0; padding-inline-start: 20px; }
-@media (max-width: 900px) {
-  .graph-node-card { position: static; width: auto; max-height: 160px; margin: 8px; }
-}
 
 .dream-review { overflow-wrap: anywhere; }

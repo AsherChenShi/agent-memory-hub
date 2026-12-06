@@ -119,3 +119,14 @@ test("untrusted titles, Markdown and diffs are rendered through text nodes", asy
         assert.doesNotMatch(content, /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/);
     }
 });
+
+test("graph uses shared native control sizing and a dedicated playback row", async () => {
+    const [css, graph] = await Promise.all(["styles.css", "graph.js"]
+        .map(name => readFile(join(web, name), "utf8")));
+    assert.match(css, /\.graph-shell\s*\{[^}]*--graph-control-height:\s*36px/);
+    assert.match(css, /\.graph-control-row > \.field\s*\{[^}]*align-items:\s*center/);
+    assert.match(css, /\.graph-control-row :is\(button, input, select\)\s*\{[^}]*height:\s*var\(--graph-control-height\)/);
+    assert.match(graph, /input\("range", "0"\)/);
+    assert.match(graph, /range\.setAttribute\("aria-valuetext",/);
+    assert.match(graph, /playback\.append\([^;]*play,[^;]*speed\), range, progress, rewind\)/);
+});

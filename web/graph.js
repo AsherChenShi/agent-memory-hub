@@ -28,7 +28,7 @@ const NODE_APPEARANCE = {
     entity: {fill: "#65847e", outline: "#245953"},
 };
 
-export function graphLabels(candidates, width, height) {
+export function graphLabels(candidates, width, height, reserved = []) {
     const occupied = new Map();
     const cellSize = 64;
     function cells(rect) {
@@ -43,15 +43,22 @@ export function graphLabels(candidates, width, height) {
     function overlaps(a, b) {
         return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
     }
+    for (const rect of reserved) {
+        for (const key of cells(rect)) {
+            if (!occupied.has(key)) occupied.set(key, []);
+            occupied.get(key).push(rect);
+        }
+    }
     const placed = [];
     for (const item of [...candidates].sort((a, b) => b.priority - a.priority)) {
         const {x, y, r, w, h, forced} = item;
-        if (!forced && (x < 0 || y < 0 || x > width || y > height || w > width)) continue;
+        if (x < 0 || y < 0 || x > width || y > height || w > width) continue;
         const clamp = (value, max) => Math.max(0, Math.min(value, max));
         const options = [
             [x + r + 4, y - h / 2], [x - r - 4 - w, y - h / 2],
             [x - w / 2, y - r - h - 4], [x - w / 2, y + r + 4],
         ];
+        if (item.anchored) options.unshift([x - w / 2, y - h / 2]);
         let chosen;
         for (const [left, top] of options) {
             const rect = {x: clamp(left, width - w), y: clamp(top, height - h), w, h};
@@ -89,7 +96,8 @@ export function graphLabels(candidates, width, height) {
 function wrapTitle(title, maxWidth, measure) {
     const lines = [];
     let line = "";
-    for (const word of title.match(/[\x00-˿]+|\S|\s/gu) ?? []) {
+    for (const word of title.match(/[\p{Script=Latin}\p{N}._/-]+|\S|\s/gu) ?? []) {
+        if (!line && !word.trim()) continue;
         if (line && measure(line + word) > maxWidth) {
             lines.push(line.trimEnd());
             line = "";
@@ -106,7 +114,7 @@ function wrapTitle(title, maxWidth, measure) {
     return lines;
 }
 
-export function filterGraph(graph, {colors, types, project, sensitivity, layer = "all", focus} = {}) {
+export function filterGraph(graph, {colors, types, project, sensitivity, layer = "all", focus, includeContext = false} = {}) {
     const scoped = graph.nodes.filter(node => (!project || node.project === project || node.projects?.includes(project))
         && (!sensitivity || node.sensitivity === sensitivity));
     const allowed = scoped.filter(node => !colors || colors.has(node.color_group));
@@ -120,6 +128,7 @@ export function filterGraph(graph, {colors, types, project, sensitivity, layer =
         const scopeKeys = new Set(scoped.map(node => node.key));
         const semantic = edges.filter(edge => edge.type === "semantic"
             && (!edge.evidence_keys?.length || edge.evidence_keys.some(key => scopeKeys.has(key))));
+        if (includeContext) return {nodes: allowed, edges: [...semantic, ...edges.filter(edge => edge.type === "evidence")]};
         const concepts = new Set(selected);
         if (concepts.has(focus)) {
             for (const edge of semantic) {
@@ -137,6 +146,126 @@ export function filterGraph(graph, {colors, types, project, sensitivity, layer =
     }
     return {nodes: allowed.filter(node => selected.has(node.key)),
         edges: edges.filter(edge => selected.has(edge.from) && selected.has(edge.to))};
+}
+
+export function overviewGraph({nodes, edges}) {
+    const degree = new Map();
+    for (const edge of edges) {
+        const weight = edge.edge_layer === "concept" ? 4 : 1;
+        for (const key of [edge.from, edge.to]) degree.set(key, (degree.get(key) ?? 0) + weight);
+    }
+    const score = node => (degree.get(node.key) ?? 0)
+        + (node.color_group === "hub" ? 8 : 0)
+        + (node.layer === "entity" ? 5 : node.layer === "memory" ? 2 : 0);
+    const ranked = [...nodes].sort((a, b) => score(b) - score(a));
+    const main = ranked.slice(0, 20);
+    const keys = new Set(main.map(node => node.key));
+    const priority = edge => edge.edge_layer === "concept" ? 0 : edge.relation_type ? 1 : 2;
+    const candidates = edges.filter(edge => keys.has(edge.from) && keys.has(edge.to))
+        .sort((a, b) => priority(a) - priority(b));
+    const components = new Map(main.map(node => [node.key, node.key]));
+    const backbone = [];
+    const extra = [];
+    const pairs = new Map();
+    for (const edge of candidates) {
+        const [left, right] = [edge.from, edge.to].sort();
+        if (!pairs.has(left)) pairs.set(left, new Set());
+        if (pairs.get(left).has(right)) continue;
+        pairs.get(left).add(right);
+        const start = components.get(edge.from);
+        const end = components.get(edge.to);
+        if (start === end) {
+            if (edge.edge_layer === "concept" && extra.length < 4) extra.push(edge);
+            continue;
+        }
+        backbone.push(edge);
+        for (const [key, value] of components) {
+            if (value === end) components.set(key, start);
+        }
+    }
+    return {nodes: main, edges: [...backbone, ...extra]};
+}
+
+export function focusGraph({nodes, edges}, focus, connectEvidence = true) {
+    const available = new Set(nodes.map(node => node.key));
+    if (!available.has(focus)) return {nodes: [], edges: []};
+
+    const keys = new Set([focus]);
+    const evidence = new Map();
+    for (const edge of edges) {
+        if (edge.from === focus || edge.to === focus) {
+            keys.add(edge.from);
+            keys.add(edge.to);
+            for (const key of edge.evidence_keys ?? []) {
+                if (connectEvidence && available.has(key) && key !== focus) evidence.set(key, [focus, key]);
+            }
+        } else if (connectEvidence && edge.evidence_keys?.includes(focus)) {
+            // A content card may substantiate a relation without being one of its endpoints.
+            evidence.set(edge.from, [edge.from, focus]);
+            evidence.set(edge.to, [edge.to, focus]);
+        }
+    }
+    for (const key of evidence.keys()) keys.add(key);
+    const visible = edges.filter(edge => keys.has(edge.from) && keys.has(edge.to));
+    const directlyLinked = new Set(visible.flatMap(edge =>
+        edge.from === focus ? [edge.to] : edge.to === focus ? [edge.from] : []));
+    for (const [key, [from, to]] of evidence) {
+        if (!directlyLinked.has(key)) visible.push({from, to, type: "evidence", relation_type: "evidenced_by"});
+    }
+    return {nodes: nodes.filter(node => keys.has(node.key)), edges: visible};
+}
+
+export const PLAYBACK_SPEEDS = [0.25, 0.5, 1, 2];
+export const DEFAULT_PLAYBACK_SPEED = 0.5;
+const PLAYBACK_STEP_MS = 360;
+
+export class GraphPlayback {
+    constructor(total, speed = DEFAULT_PLAYBACK_SPEED) {
+        this.total = total;
+        this.batch = Math.max(1, Math.ceil(total / 32));
+        this.steps = Math.ceil(total / this.batch);
+        this.speed = PLAYBACK_SPEEDS.includes(speed) ? speed : DEFAULT_PLAYBACK_SPEED;
+        this.step = 0;
+        this.elapsed = 0;
+        this.lastTick = null;
+    }
+
+    get playing() { return this.lastTick !== null; }
+    get count() { return Math.min(this.total, this.step * this.batch); }
+
+    play(now) {
+        if (!this.steps || this.playing) return;
+        if (this.step === this.steps) this.seek(0);
+        this.lastTick = now;
+    }
+
+    pause(now) {
+        this.tick(now);
+        this.lastTick = null;
+    }
+
+    seek(step) {
+        this.step = Math.max(0, Math.min(this.steps, Math.round(step)));
+        this.elapsed = 0;
+        this.lastTick = null;
+    }
+
+    setSpeed(speed, now) {
+        if (!PLAYBACK_SPEEDS.includes(speed)) return;
+        this.tick(now);
+        this.speed = speed;
+    }
+
+    tick(now) {
+        if (!this.playing) return;
+        if (now < this.lastTick) return;
+        this.elapsed += (now - this.lastTick) * this.speed;
+        this.lastTick = now;
+        const steps = Math.floor(this.elapsed / PLAYBACK_STEP_MS);
+        this.elapsed %= PLAYBACK_STEP_MS;
+        this.step = Math.min(this.steps, this.step + steps);
+        if (this.step === this.steps) this.lastTick = null;
+    }
 }
 
 export function neighborhood(edges, focus, limit) {
@@ -228,7 +357,16 @@ function applyRepulsion(node, cell, charge, alpha) {
     }
     if (cell.nodes) {
         for (const peer of cell.nodes) {
-            if (peer !== node) push(peer.x, peer.y, 1 + Math.min(2.5, peer.degree * 0.12));
+            if (peer === node) continue;
+            push(peer.x, peer.y, 1 + Math.min(2.5, peer.degree * 0.12));
+            const dx = node.x - peer.x;
+            const dy = node.y - peer.y;
+            const distance = Math.hypot(dx, dy);
+            const gap = node.collisionRadius + peer.collisionRadius - distance;
+            if (gap > 0 && distance > 0) {
+                node.vx += dx / distance * gap * .095 * alpha;
+                node.vy += dy / distance * gap * .095 * alpha;
+            }
         }
         return;
     }
@@ -254,20 +392,14 @@ class ObsidianPhysicsGraph {
         this.options = options;
         this.positions = new Map();
 
-        // Physics parameters (live adjustable via sliders!)
-        this.params = options.params ?? {
-            repulsion: 1850,
-            linkDistance: 78,
-            gravity: 0.0042,
-            nodeScale: 1.0,
-        };
+        this.params = options.params;
 
         const golden = Math.PI * (3 - Math.sqrt(5));
         fullGraph.nodes.forEach((node, index) => {
             const prior = options.positions?.get(node.key);
             const angle = index * golden;
             // Start from a tight inner nebula so the opening Bloom animation visibly expands!
-            const startDist = prior ? 0 : 4.5 * Math.sqrt(index + 1);
+            const startDist = 26 * Math.sqrt(index + 1);
             const x = prior?.x ?? startDist * Math.cos(angle);
             const y = prior?.y ?? startDist * Math.sin(angle);
             this.positions.set(node.key, {
@@ -286,7 +418,9 @@ class ObsidianPhysicsGraph {
 
         this.nodes = [];
         this.edges = [];
-        this.allFiltered = {nodes: [], edges: []};
+        this.browseGraph = {nodes: [], edges: []};
+        this.focusKey = null;
+        this.localPositions = null;
         this.timelapse = null;
 
         const initialScale = Math.max(0.38, Math.min(1.05, 13.5 / Math.sqrt(Math.max(8, fullGraph.nodes.length))));
@@ -312,6 +446,8 @@ class ObsidianPhysicsGraph {
         this.dpr = Math.min(2, window.devicePixelRatio || 1);
         this.canvas.width = Math.round(this.width * this.dpr);
         this.canvas.height = Math.round(this.height * this.dpr);
+        if (this.focusKey || this.isOverview || this.fitOnResize) this.fitView(false);
+        this.fitOnResize = false;
         this.wake(0.08);
     }
 
@@ -321,6 +457,10 @@ class ObsidianPhysicsGraph {
     }
 
     reheat() {
+        if (this.focusKey) {
+            this.setGraph(this.browseGraph, this.focusKey);
+            return;
+        }
         for (const node of this.nodes) {
             if (!node.pinned) {
                 const angle = Math.atan2(node.y, node.x) + (Math.random() - 0.5) * 0.6;
@@ -332,90 +472,112 @@ class ObsidianPhysicsGraph {
         this.startLoop();
     }
 
-    setGraph(filtered) {
-        this.stopTimelapse(false);
-        this.allFiltered = filtered;
+    setGraph(filtered, focusKey = null) {
+        const previous = this.localPositions?.get(focusKey) ?? this.positions.get(focusKey);
+        if (focusKey && !this.focusKey) this.browseView = {...this.view};
+        if (!focusKey && this.focusKey && this.browseView) this.view = this.browseView;
+        this.browseGraph = filtered;
+        this.focusKey = focusKey;
+        this.timelapse = null;
+        this.localPositions = focusKey ? this.layoutFocus(filtered.nodes, focusKey) : null;
+        if (focusKey && previous && this.nodes.includes(previous)) {
+            this.view = {...this.view,
+                x: this.view.x + previous.x * this.view.scale,
+                y: this.view.y + previous.y * this.view.scale};
+        }
         this.applyVisibleSubset(filtered.nodes, filtered.edges, 0.65);
+        this.fitOnResize = !this.width;
+        this.fitWhenSettled = !focusKey && !this.options.reduceMotion;
+        this.fitView(true);
+        this.notifyPlayback();
     }
 
-    applyVisibleSubset(rawNodes, rawEdges, heat = 0.5) {
-        this.nodes = rawNodes.map(n => this.positions.get(n.key)).filter(Boolean);
-        const visibleSet = new Set(this.nodes.map(n => n.key));
-        this.edges = rawEdges
-            .filter(e => visibleSet.has(e.from) && visibleSet.has(e.to))
-            .map((edge, idx) => ({
-                ...edge,
-                a: this.positions.get(edge.from),
-                b: this.positions.get(edge.to),
-                renderAlpha: 0.65,
-                seed: (idx * 0.19) % 1,
-            }));
-        if (!this.nodes.includes(this.hover)) this.hover = null;
-        if (!this.nodes.includes(this.selected)) this.selected = null;
-        this.updateSpotlight();
+    layoutFocus(nodes, focusKey) {
+        const peers = nodes.filter(node => node.key !== focusKey);
+        const entities = peers.filter(node => node.layer === "entity");
+        const content = peers.filter(node => node.layer !== "entity");
+        const positions = new Map([[focusKey, {...this.positions.get(focusKey), x: 0, y: 0}]]);
+        let ring = 1;
+        for (const group of [entities, content]) {
+            for (let start = 0; start < group.length; ring++) {
+                const remaining = group.length - start;
+                const capacity = 8 * ring;
+                const count = Math.ceil(remaining / Math.ceil(remaining / capacity));
+                for (let slot = 0; slot < count; slot++, start++) {
+                    const angle = 2 * Math.PI * (slot / count + (ring - 1) / 16);
+                    const key = group[start].key;
+                    positions.set(key, {...this.positions.get(key),
+                        x: 210 * ring * Math.cos(angle), y: 145 * ring * Math.sin(angle)});
+                }
+            }
+        }
+        return positions;
+    }
+
+    applyVisibleSubset(rawNodes, rawEdges, heat) {
+        const positions = this.localPositions ?? this.positions;
+        this.nodes = rawNodes.map(node => positions.get(node.key));
+        const visible = new Set(this.nodes.map(node => node.key));
+        this.edges = rawEdges.filter(edge => visible.has(edge.from) && visible.has(edge.to)).map((edge, index) => ({
+            ...edge, a: positions.get(edge.from), b: positions.get(edge.to), renderAlpha: .65, seed: (index * .19) % 1,
+        }));
+        this.hover = null;
+        this.selected = this.timelapse ? null : positions.get(this.focusKey) ?? null;
+        this.updateSelection();
         this.wake(heat);
     }
 
-    startTimelapse(onStateChange) {
-        if (this.timelapse) {
-            this.stopTimelapse(true);
-            onStateChange?.(false);
-            return;
-        }
-        const ordered = [...this.allFiltered.nodes];
-        if (!ordered.length) return;
-        const golden = Math.PI * (3 - Math.sqrt(5));
-        ordered.forEach((raw, idx) => {
-            const p = this.positions.get(raw.key);
-            if (!p || p.pinned) return;
-            const angle = idx * golden;
-            const dist = 5 * Math.sqrt(idx + 1);
-            p.x = dist * Math.cos(angle);
-            p.y = dist * Math.sin(angle);
-            p.vx = Math.cos(angle) * 3.0;
-            p.vy = Math.sin(angle) * 3.0;
-            p.renderAlpha = 0.0;
-            p.renderScale = 0.15;
-        });
-
-        this.hover = null;
-        this.selected = null;
-        this.timelapse = {
-            count: 0,
-            total: ordered.length,
-            ordered,
-            lastTick: performance.now(),
-            onStateChange,
-        };
-        onStateChange?.(true);
-        this.applyVisibleSubset([], [], 0.9);
+    initPlayback() {
+        this.timelapse ??= new GraphPlayback(this.browseGraph.nodes.length, this.options.speed());
+        return this.timelapse;
     }
 
-    stopTimelapse(restoreFull = true) {
+    togglePlayback(now) {
+        const playback = this.initPlayback();
+        if (playback.playing) playback.pause(now);
+        else playback.play(now);
+        this.showPlaybackFrame();
+    }
+
+    seekPlayback(step) {
+        this.initPlayback().seek(step);
+        this.showPlaybackFrame();
+    }
+
+    setPlaybackSpeed(speed, now) {
         if (!this.timelapse) return;
-        const cb = this.timelapse.onStateChange;
-        this.timelapse = null;
-        cb?.(false);
-        if (restoreFull && this.allFiltered) {
-            this.applyVisibleSubset(this.allFiltered.nodes, this.allFiltered.edges, 0.45);
-        }
+        const prior = this.timelapse.step;
+        this.timelapse.setSpeed(speed, now);
+        if (prior !== this.timelapse.step) this.showPlaybackFrame();
     }
 
-    updateSpotlight() {
-        const focus = this.hover ?? this.selected;
-        this.near = focus ? neighborhood(this.edges, focus.key, this.options.hops()) : null;
-        if (this.timelapse) {
-            this.statusEl.textContent = this.options.timelapseText(this.nodes.length, this.timelapse.total);
-        } else if (focus) {
-            this.statusEl.textContent = [
-                focus.title,
-                this.options.connections(Math.max(0, (this.near?.size ?? 1) - 1)),
-                focus.pinned ? this.options.pinnedText : "",
-            ].filter(Boolean).join(" · ");
-        } else {
-            this.statusEl.textContent = this.options.counts(this.nodes.length, this.edges.length);
-        }
-        this.options.describe?.(focus, focus ? this.edges.filter(edge => edge.a === focus || edge.b === focus) : []);
+    stopTimelapse() {
+        if (!this.timelapse) return;
+        this.timelapse = null;
+        this.applyVisibleSubset(this.browseGraph.nodes, this.browseGraph.edges, .45);
+        this.notifyPlayback();
+    }
+
+    showPlaybackFrame() {
+        const {nodes, edges} = this.browseGraph;
+        this.applyVisibleSubset(nodes.slice(0, this.timelapse.count), edges, .45);
+        this.notifyPlayback();
+    }
+
+    notifyPlayback() {
+        this.options.onPlayback(this.timelapse, this.browseGraph.nodes.length);
+    }
+
+    updateSelection() {
+        const focus = this.selected;
+        const connections = focus ? this.edges.filter(edge => edge.a === focus || edge.b === focus) : [];
+        const status = [
+            focus?.title,
+            this.options.counts(this.nodes.length, this.edges.length),
+            focus?.pinned ? this.options.pinnedText : "",
+        ].filter(Boolean).join(" · ");
+        if (this.statusEl.textContent !== status) this.statusEl.textContent = status;
+        this.options.describe?.(focus, connections);
         this.startLoop();
     }
 
@@ -428,11 +590,12 @@ class ObsidianPhysicsGraph {
             maxX = Math.max(maxX, n.x);
             maxY = Math.max(maxY, n.y);
         }
-        const spanX = Math.max(120, maxX - minX + 90);
-        const spanY = Math.max(120, maxY - minY + 90);
-        const scale = Math.max(0.22, Math.min(1.65, Math.min((this.width * 0.78) / spanX, (this.height * 0.80) / spanY)));
-        const cx = (minX + maxX) / 2;
-        const cy = (minY + maxY) / 2;
+        const isolated = this.focusKey !== null;
+        const cx = isolated ? 0 : (minX + maxX) / 2;
+        const cy = isolated ? 0 : (minY + maxY) / 2;
+        const spanX = Math.max(120, 2 * Math.max(maxX - cx, cx - minX) + (isolated ? 140 : 90));
+        const spanY = Math.max(120, 2 * Math.max(maxY - cy, cy - minY) + (isolated ? 100 : 90));
+        const scale = Math.max(0.12, Math.min(1.65, (this.width * 0.82) / spanX, (this.height * 0.84) / spanY));
         const target = {x: -cx * scale, y: -cy * scale, scale};
         if (animate && !this.options.reduceMotion) {
             this.destination = target;
@@ -445,6 +608,7 @@ class ObsidianPhysicsGraph {
     }
 
     zoomBy(factor) {
+        this.fitWhenSettled = false;
         const scale = Math.max(0.12, Math.min(5, this.view.scale * factor));
         this.destination = {
             scale,
@@ -455,44 +619,20 @@ class ObsidianPhysicsGraph {
     }
 
     stepPhysics(now) {
-        // 1. Advance timelapse growth if active
-        if (this.timelapse) {
-            const elapsed = now - this.timelapse.lastTick;
-            if (elapsed >= 42) {
-                this.timelapse.lastTick = now;
-                const batch = Math.max(1, Math.ceil(this.timelapse.total / 48));
-                this.timelapse.count = Math.min(this.timelapse.total, this.timelapse.count + batch);
-                const slice = this.timelapse.ordered.slice(0, this.timelapse.count);
-                this.nodes = slice.map(n => this.positions.get(n.key)).filter(Boolean);
-                const vis = new Set(this.nodes.map(n => n.key));
-                this.edges = this.allFiltered.edges
-                    .filter(e => vis.has(e.from) && vis.has(e.to))
-                    .map((edge, idx) => ({
-                        ...edge,
-                        a: this.positions.get(edge.from),
-                        b: this.positions.get(edge.to),
-                        renderAlpha: 0.75,
-                        seed: (idx * 0.19) % 1,
-                    }));
-                this.alpha = 0.72;
-                this.updateSpotlight();
-                if (this.timelapse.count >= this.timelapse.total) {
-                    const cb = this.timelapse.onStateChange;
-                    this.timelapse = null;
-                    cb?.(false);
-                    this.updateSpotlight();
-                    this.fitView(true);
-                }
-            }
+        if (this.timelapse?.playing) {
+            const prior = this.timelapse.step;
+            this.timelapse.tick(now);
+            if (prior !== this.timelapse.step) this.showPlaybackFrame();
         }
 
         // 2. Smooth alpha towards alphaTarget (stays warm during dragging!)
         this.alpha += (this.alphaTarget - this.alpha) * 0.032;
-        const activePhysics = this.alpha > 0.004 && this.nodes.length > 0;
+        const activePhysics = !this.options.reduceMotion && !this.focusKey && this.alpha > 0.004 && this.nodes.length > 0;
 
         if (activePhysics && !this.options.reduceMotion) {
             let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
             for (const node of this.nodes) {
+                node.collisionRadius = baseRadius(node, this.params.nodeScale) + 12;
                 minX = Math.min(minX, node.x);
                 minY = Math.min(minY, node.y);
                 maxX = Math.max(maxX, node.x);
@@ -546,15 +686,18 @@ class ObsidianPhysicsGraph {
             }
         }
 
-        // 3. Smooth visual interpolation (Spotlight opacity, hover pop scale, camera fly-to)
+        if (this.fitWhenSettled && !this.focusKey && !this.timelapse && this.alpha < 0.075) {
+            this.fitWhenSettled = false;
+            this.fitView(true);
+        }
+
+        // Smooth visual interpolation (Spotlight opacity, hover pop scale, camera fly-to)
         let visualAnimating = false;
-        const near = this.near;
-        const focus = this.hover ?? this.selected;
+        const active = this.hover ?? this.selected;
 
         for (const node of this.nodes) {
-            const dist = near ? near.get(node.key) : 0;
-            const targetAlpha = !near ? 0.96 : dist === 0 ? 1.0 : dist === 1 ? 0.95 : dist != null ? 0.78 : 0.11;
-            const targetScale = node === this.hover ? 1.42 : node === this.selected ? 1.26 : near && dist === 1 ? 1.08 : 1.0;
+            const targetAlpha = 0.96;
+            const targetScale = node === this.hover ? 1.25 : node === this.selected ? 1.2 : 1;
 
             const da = targetAlpha - (node.renderAlpha ?? 0.96);
             const ds = targetScale - (node.renderScale ?? 1.0);
@@ -569,9 +712,8 @@ class ObsidianPhysicsGraph {
         }
 
         for (const edge of this.edges) {
-            const highlighted = near ? (near.has(edge.a.key) && near.has(edge.b.key)) : false;
-            const directFocus = focus && (edge.a === focus || edge.b === focus);
-            const targetAlpha = !near ? 0.46 : directFocus ? 0.92 : highlighted ? 0.62 : 0.05;
+            const incident = active && (edge.a === active || edge.b === active);
+            const targetAlpha = incident ? 0.88 : this.focusKey && edge.edge_layer === "concept" ? 0.7 : 0.42;
             const de = targetAlpha - (edge.renderAlpha ?? 0.46);
             if (Math.abs(de) > 0.006) {
                 edge.renderAlpha = (edge.renderAlpha ?? 0.46) + de * 0.18;
@@ -597,8 +739,8 @@ class ObsidianPhysicsGraph {
         this.options.onViewChange?.(this.view);
 
         // Keep loop alive if physics, camera, timelapse, or focus directional pulses are active!
-        const hasPulses = !this.options.reduceMotion && (Boolean(focus) || this.edges.some(e => e.type === "supersedes" || e.type === "conflict"));
-        return activePhysics || visualAnimating || Boolean(this.timelapse) || hasPulses;
+        const hasPulses = !this.options.reduceMotion && (Boolean(active) || this.edges.some(e => e.type === "supersedes" || e.type === "conflict"));
+        return activePhysics || visualAnimating || Boolean(this.timelapse?.playing) || hasPulses;
     }
 
     startLoop() {
@@ -609,7 +751,7 @@ class ObsidianPhysicsGraph {
             if (this.width && this.nodes) {
                 const keepAlive = this.stepPhysics(now);
                 this.draw(now);
-                if (keepAlive) this.frame = requestAnimationFrame(tick);
+                if (keepAlive) this.startLoop();
             }
         };
         this.frame = requestAnimationFrame(tick);
@@ -647,7 +789,7 @@ class ObsidianPhysicsGraph {
             ctx.stroke();
 
             // Arrowhead for directed edges
-            if (type === "supersedes" || edge.edge_layer === "concept" || (directFocus && type !== "conflict")) {
+            if ((edge.relation_type || directFocus) && type !== "conflict") {
                 const angle = Math.atan2(b.y - a.y, b.x - a.x);
                 const rb = baseRadius(b, sizeScale) * (b.renderScale || 1);
                 const tipX = b.x - Math.cos(angle) * (rb + 2.5 / scale);
@@ -716,41 +858,56 @@ class ObsidianPhysicsGraph {
         const surface = style.getPropertyValue("--surface").trim() || "#ffffff";
         ctx.font = "550 13px " + (style.getPropertyValue("--sans").trim() || "system-ui");
         ctx.textBaseline = "middle";
-        const selectedNear = this.selected && this.selected !== focus
-            ? neighborhood(this.edges, this.selected.key, 1) : null;
         const measure = value => ctx.measureText(value).width;
         const labelCandidates = [];
+        const labelOffsets = new Map();
         for (const edge of this.edges) {
-            if (!focus || !edge.relation_type || (edge.a !== focus && edge.b !== focus)) continue;
+            if (!this.focusKey || !edge.relation_type) continue;
             const label = edge.relation_type;
+            const direct = edge.a === this.selected || edge.b === this.selected;
+            const hovered = edge.a === this.hover || edge.b === this.hover;
+            const pair = JSON.stringify([edge.a.key, edge.b.key].sort());
+            const index = labelOffsets.get(pair) ?? 0;
+            labelOffsets.set(pair, index + 1);
+            const offset = (index % 2 ? -1 : 1) * Math.ceil(index / 2) * 20;
+            const start = edge.b === this.selected ? edge.b : edge.a;
+            const end = start === edge.a ? edge.b : edge.a;
+            const along = direct && label === "evidenced_by" ? 0.72 : 0.5;
             labelCandidates.push({
-                lines: [label], forced: false, r: 0, w: measure(label) + 10, h: 20,
-                x: width / 2 + x + (edge.a.x + edge.b.x) * scale / 2,
-                y: height / 2 + y + (edge.a.y + edge.b.y) * scale / 2,
-                priority: 500,
+                lines: [label], anchored: true, r: 0, w: measure(label) + 10, h: 20,
+                x: width / 2 + x + (start.x + (end.x - start.x) * along) * scale,
+                y: height / 2 + y + (start.y + (end.y - start.y) * along) * scale + offset,
+                priority: hovered ? 900 : label !== "evidenced_by" ? 800 : direct ? 600 : 500,
             });
         }
+        const reserved = [];
         for (const node of this.nodes) {
+            const screenX = width / 2 + x + node.x * scale;
+            const screenY = height / 2 + y + node.y * scale;
+            const radius = baseRadius(node, sizeScale) * (node.renderScale ?? 1) * scale;
+            reserved.push({x: screenX - radius, y: screenY - radius, w: 2 * radius, h: 2 * radius});
             const isHero = node === this.hover || node === this.selected;
-            const isNear = this.near?.get(node.key) === 1 || selectedNear?.get(node.key) === 1;
-            const forced = isHero || isNear;
-            if (!forced && scale < 0.68 && !(node.layer === "entity" && node.evidence_count >= 3)) continue;
+            const forced = isHero || Boolean(this.focusKey);
+            if (!forced && this.isOverview && width < 500 && node.layer !== "entity" && node.color_group !== "hub") continue;
+            if (!forced && !this.isOverview && scale < 0.68
+                && !(node.layer === "entity" && node.evidence_count >= 3)) continue;
             const title = String(node.title || node.id || "");
             const chars = Array.from(title);
             const label = forced || chars.length <= 45 ? title : chars.slice(0, 44).join("") + "…";
-            const lines = wrapTitle(label, Math.max(40, Math.min(width - 12, forced ? 320 : 230)), measure);
+            const labelWidth = width < 500 ? 148 : forced ? 242 : 230;
+            const lines = wrapTitle(label, Math.max(40, Math.min(width - 12, labelWidth)), measure);
             if (!lines.length) continue;
             const importance = node.layer === "entity" ? 1000 + (node.evidence_count ?? 0)
                 : node.layer === "memory" ? 1000 : 0;
             labelCandidates.push({
-                node, lines, forced, x: width / 2 + x + node.x * scale,
-                y: height / 2 + y + node.y * scale,
-                r: baseRadius(node, sizeScale) * (node.renderScale ?? 1) * scale,
+                node, lines, forced, x: screenX, y: screenY, r: radius,
                 w: Math.max(...lines.map(measure)) + 10, h: lines.length * 16 + 6,
-                priority: (isHero ? 3000 : isNear ? 2000 : importance) + (node.degree || 0),
+                priority: (isHero ? 3000 : forced ? 2000 : importance) + (node.degree || 0),
             });
         }
-        for (const label of graphLabels(labelCandidates, width, height)) {
+        const labels = graphLabels(labelCandidates, width, height, reserved);
+        this.hitLabels = labels.filter(label => label.node).reverse();
+        for (const label of labels) {
             ctx.globalAlpha = label.forced ? 1 : 0.94;
             ctx.fillStyle = surface;
             ctx.fillRect(label.x, label.y, label.w, label.h);
@@ -761,20 +918,15 @@ class ObsidianPhysicsGraph {
         ctx.globalAlpha = 1;
     }
 
-    locate(key) {
-        const node = this.positions.get(key);
-        if (!node || !this.nodes.includes(node)) return false;
-        this.selected = node;
-        this.hover = null;
-        const scale = Math.max(1.15, this.view.scale);
-        this.destination = {x: -node.x * scale, y: -node.y * scale, scale};
-        this.updateSpotlight();
-        return true;
-    }
-
     togglePin(node = this.selected) {
         if (!node) return;
         node.pinned = !node.pinned;
+        if (this.localPositions) {
+            const original = this.positions.get(node.key);
+            original.pinned = node.pinned;
+            original.fx = node.pinned ? original.x : null;
+            original.fy = node.pinned ? original.y : null;
+        }
         if (node.pinned) {
             node.fx = node.x;
             node.fy = node.y;
@@ -783,7 +935,7 @@ class ObsidianPhysicsGraph {
             node.fy = null;
             this.wake(0.42);
         }
-        this.updateSpotlight();
+        this.updateSelection();
     }
 
     bind() {
@@ -814,12 +966,17 @@ class ObsidianPhysicsGraph {
                     best = node;
                 }
             }
-            return best;
+            if (best) return best;
+            const sx = pos.x + this.width / 2;
+            const sy = pos.y + this.height / 2;
+            return this.hitLabels?.find(label => this.nodes.includes(label.node) && sx >= label.x && sy >= label.y
+                && sx <= label.x + label.w && sy <= label.y + label.h)?.node ?? null;
         };
 
         on("wheel", event => {
             event.preventDefault();
             this.destination = null;
+            this.fitWhenSettled = false;
             const cursor = point(event);
             const target = world(cursor);
             const scale = Math.max(0.12, Math.min(5, this.view.scale * Math.exp(-event.deltaY * 0.0016)));
@@ -830,6 +987,7 @@ class ObsidianPhysicsGraph {
         on("pointerdown", event => {
             if (event.button !== 0 || this.drag) return;
             this.destination = null;
+            this.fitWhenSettled = false;
             const pos = point(event);
             const node = hit(pos);
             const w = world(pos);
@@ -860,7 +1018,7 @@ class ObsidianPhysicsGraph {
                 canvas.style.cursor = node ? "pointer" : "grab";
                 if (node !== this.hover) {
                     this.hover = node;
-                    this.updateSpotlight();
+                    this.startLoop();
                 }
                 return;
             }
@@ -879,7 +1037,6 @@ class ObsidianPhysicsGraph {
                 this.hover = drag.node;
                 this.alphaTarget = 0.42;
                 this.wake(0.5);
-                this.updateSpotlight();
             } else {
                 this.view.x = drag.offsetX + dx;
                 this.view.y = drag.offsetY + dy;
@@ -895,10 +1052,8 @@ class ObsidianPhysicsGraph {
 
             if (node) {
                 // Release back into the elastic spring web unless explicitly pinned (or Shift-dragged)!
-                if (event?.shiftKey) {
-                    node.pinned = true;
-                    node.fx = node.x;
-                    node.fy = node.y;
+                if (event?.shiftKey && !wasPinned) {
+                    this.togglePin(node);
                 } else if (!wasPinned) {
                     node.pinned = false;
                     node.fx = null;
@@ -906,28 +1061,27 @@ class ObsidianPhysicsGraph {
                     this.wake(0.38);
                 }
                 if (!moved) {
-                    this.selected = node;
-                    this.options.inspect(node);
+                    if (event) this.options.inspect(node);
                 }
-                this.updateSpotlight();
-            } else if (!moved) {
+                this.updateSelection();
+            } else if (event && !moved) {
                 this.options.clearFocus?.();
             }
         };
 
         on("pointerup", finishDrag);
+        on("pointercancel", () => finishDrag());
         on("lostpointercapture", () => finishDrag());
         on("pointerleave", () => {
             if (!this.drag) {
                 this.hover = null;
-                this.updateSpotlight();
+                this.startLoop();
             }
         });
         on("contextmenu", event => {
             const node = hit(point(event));
             if (node) {
                 event.preventDefault();
-                this.selected = node;
                 this.togglePin(node);
             }
         });
@@ -951,6 +1105,7 @@ class ObsidianPhysicsGraph {
 
 export function mountGraph(parent, data, ui, state, inspect) {
     const {el, t, button, field, select, input, empty} = ui;
+    const tGraph = ui.t ?? (zh => zh);
     const graph = data.graph;
     const byKey = new Map(graph.nodes.map(node => [node.key, node]));
     for (const [key, node] of Object.entries(data.lineage.nodes)) {
@@ -958,40 +1113,65 @@ export function mountGraph(parent, data, ui, state, inspect) {
     }
 
     const shell = el("div", "", "graph-shell");
-    const topbar = el("div", "", "graph-topbar");
+    const topbar = el("div", "", "graph-topbar graph-control-row");
     const modeSwitch = el("div", "", "segmented");
-    const forceBtn = button(t("◎ 力导向星图", "◎ Force Graph"), () => changeMode("network"));
-    const lineageBtn = button(t("↝ 多跳演进树", "↝ Lineage Tree"), () => changeMode("lineage"));
+    modeSwitch.setAttribute("role", "group");
+    modeSwitch.setAttribute("aria-label", tGraph("图谱视图", "Graph view"));
+    const forceBtn = button(tGraph("关系图", "Relation graph"), () => changeMode("network"));
+    const lineageBtn = button(tGraph("演进树", "Lineage tree"), () => changeMode("lineage"));
     modeSwitch.append(forceBtn, lineageBtn);
 
-    const quickFilters = el("div", "", "badges");
     const project = select(
         [...new Set(graph.nodes.map(n => n.project).filter(Boolean))].sort(),
         state.project ?? "",
-        t("全部项目", "All projects"),
+        tGraph("全部项目", "All projects"),
     );
+    project.setAttribute("aria-label", tGraph("项目", "Project"));
     const levels = select(
-        [...new Set(graph.nodes.map(n => n.sensitivity).filter(Boolean))],
+        [...new Set(graph.nodes.map(n => n.sensitivity).filter(Boolean))]
+            .map(key => [key, ui.labelFor?.("sensitivity", key) ?? key]),
         state.sensitivity ?? "",
-        t("全部敏感度", "All sensitivities"),
+        tGraph("全部敏感度", "All sensitivities"),
     );
-    const hop = select([["1", t("1 跳聚光", "1-hop")], ["2", t("2 跳聚光", "2-hop")], ["3", t("3 跳聚光", "3-hop")]], String(state.hops ?? 2));
-    const layer = select([["all", "全部图层"], ["semantic", "语义层 · 实体关系"],
-                          ["memory", "仅正式记忆"]], state.layer ?? "all");
-    layer.setAttribute("aria-label", "图谱图层");
-    const entities = select([], "", "选择实体");
-    entities.setAttribute("aria-label", "选择实体");
-    const entityPicker = field("实体", entities);
-    quickFilters.append(layer, entityPicker);
-    quickFilters.append(project, levels, hop);
-    topbar.append(modeSwitch, quickFilters);
+    levels.setAttribute("aria-label", tGraph("敏感度", "Sensitivity"));
+    const hop = select([1, 2, 3].map(n => [String(n), tGraph(`${n} 跳`, `${n} hops`)]), String(state.hops ?? 2));
+    hop.setAttribute("aria-label", tGraph("追溯深度", "Lineage depth"));
+    const layer = select([
+        ["all", tGraph("全部图层", "All layers")],
+        ["semantic", tGraph("语义层", "Semantic layer")],
+        ["memory", tGraph("正式记忆", "Canonical memory")],
+    ], state.layer ?? "all");
+    layer.setAttribute("aria-label", tGraph("图谱图层", "Graph layer"));
+    const entities = select([], "", tGraph("选择实体", "Choose entity"));
+    entities.setAttribute("aria-label", tGraph("选择实体", "Choose entity"));
+    const display = el("div", "", "segmented");
+    display.setAttribute("role", "group");
+    display.setAttribute("aria-label", tGraph("节点范围", "Node scope"));
+    const overviewBtn = button(tGraph("概览", "Overview"), () => changeScope(false));
+    const fullBtn = button(tGraph("全量节点", "All nodes"), () => changeScope(true));
+    display.append(overviewBtn, fullBtn);
+
+    const search = input("search", state.search ?? "");
+    search.className = "graph-search";
+    search.setAttribute("aria-label", tGraph("搜索节点", "Search nodes"));
+    search.placeholder = tGraph("搜索节点标题或路径…", "Find node title or path…");
+    const hitsBox = el("div", "", "graph-search-hits");
+    hitsBox.setAttribute("aria-live", "polite");
+    const exitFocus = button(tGraph("退出聚焦", "Exit focus"), () => {
+        clearFocus();
+        canvasGraph?.canvas.focus({preventScroll: true});
+    }, "primary");
+    exitFocus.hidden = true;
+    topbar.append(modeSwitch, display, layer, project, levels, entities, hop, search, exitFocus);
 
     const body = el("div");
-    shell.append(topbar, body);
+    shell.append(topbar, hitsBox, body);
     parent.append(shell);
 
     let canvasGraph = null;
     let focus = state.focus;
+    let lineageFocus = focus;
+    let full = state.full ?? false;
     let mode = state.mode ?? "network";
     let hops = state.hops ?? 2;
     const selected = state.filters ??= {
@@ -999,8 +1179,8 @@ export function mountGraph(parent, data, ui, state, inspect) {
         types: new Set(Object.keys(EDGE_NAMES)),
     };
     const physicsParams = state.params ??= {
-        repulsion: 1850,
-        linkDistance: 78,
+        repulsion: 2900,
+        linkDistance: 115,
         gravity: 0.0042,
         nodeScale: 1.0,
     };
@@ -1026,35 +1206,46 @@ export function mountGraph(parent, data, ui, state, inspect) {
         return row;
     }
 
-    function graphSelection() {
-        return filterGraph(graph, {...selected, project: project.value, sensitivity: levels.value, layer: layer.value, focus});
+    function graphSelection(includeContext = false) {
+        return filterGraph(graph, {...selected, project: project.value, sensitivity: levels.value,
+            layer: layer.value, includeContext});
     }
 
     function updateEntityPicker(view) {
-        entityPicker.hidden = layer.value !== "semantic" || mode !== "network";
-        if (entityPicker.hidden) return;
+        entities.hidden = layer.value !== "semantic" || mode !== "network";
+        if (entities.hidden) return;
         const options = view.nodes.filter(node => node.layer === "entity").sort((a, b) =>
             a.title.localeCompare(b.title, "zh-CN"));
-        entities.replaceChildren(new Option("选择实体", ""), ...options.map(node => new Option(node.title, node.key)));
+        entities.replaceChildren(new Option(tGraph("选择实体", "Choose entity"), ""),
+            ...options.map(node => new Option(node.title, node.key)));
         entities.value = options.some(node => node.key === focus) ? focus : "";
     }
 
     function setFocus(key, trigger) {
-        const node = byKey.get(key);
-        if (!node) return;
-        if (node.layer !== "entity" && trigger) inspect(node, trigger);
-        if (layer.value === "semantic" && node.layer !== "entity") return;
+        if (!byKey.has(key)) return;
+        if (mode === "lineage") {
+            lineageFocus = focus = state.focus = key;
+            drawLineage();
+            return;
+        }
         focus = state.focus = key;
-        if (mode === "network") {
-            if (layer.value === "semantic") refresh();
-            canvasGraph?.locate(key);
-        } else drawLineage();
+        hitsBox.replaceChildren();
+        renderNetwork();
+        if (trigger?.matches(".graph-search-hits button, .graph-node-card button")) {
+            canvasGraph?.canvas.focus({preventScroll: true});
+        }
     }
 
     function clearFocus() {
+        if (!focus) return;
         focus = state.focus = null;
-        if (canvasGraph) canvasGraph.selected = null;
-        refresh();
+        renderNetwork();
+    }
+
+    function changeScope(next) {
+        full = state.full = next;
+        focus = state.focus = null;
+        renderNetwork();
     }
 
     function makeSlider(labelZh, labelEn, min, max, step, initial, onChange) {
@@ -1088,13 +1279,13 @@ export function mountGraph(parent, data, ui, state, inspect) {
                 edges.push({from: edge.to, to: edge.from, label: "提供依据", label_en: "Evidence for"});
             }
         }
-        if (!visible.has(focus)) focus = edges[0]?.to ?? view.nodes[0]?.key;
-        if (!focus) return empty(body, t("当前筛选下没有可见节点。", "No visible nodes under current filters."));
+        if (!visible.has(lineageFocus)) lineageFocus = edges[0]?.to ?? view.nodes[0]?.key;
+        if (!lineageFocus) return empty(body, t("当前筛选下没有可见节点。", "No visible nodes under current filters."));
 
         const panel = el("section", "", "section stack");
         const head = el("div", "", "page-heading");
-        head.append(el("h2", byKey.get(focus).title), button(t("打开节点检查器", "Open Inspector"), () => inspect(byKey.get(focus)), "primary"));
-        const picker = select(view.nodes.map(n => [n.key, n.title]), focus);
+        head.append(el("h2", byKey.get(lineageFocus).title), button(t("打开节点检查器", "Open Inspector"), () => inspect(byKey.get(lineageFocus)), "primary"));
+        const picker = select(view.nodes.map(n => [n.key, n.title]), lineageFocus);
         picker.addEventListener("change", () => setFocus(picker.value));
         panel.append(head, field(t("中心节点", "Center node"), picker));
 
@@ -1105,7 +1296,7 @@ export function mountGraph(parent, data, ui, state, inspect) {
         ]) {
             const col = el("div", "", "card");
             col.append(el("h3", label));
-            const branches = lineageBranches(edges, focus, hops, dir);
+            const branches = lineageBranches(edges, lineageFocus, hops, dir);
             function renderTree(items) {
                 const list = el("ul", "", "tree-list");
                 for (const branch of items) {
@@ -1128,18 +1319,43 @@ export function mountGraph(parent, data, ui, state, inspect) {
         body.append(panel);
     }
 
-    let updateSearchHits = () => {};
+    function updateSearchHits() {
+        hitsBox.replaceChildren();
+        const q = search.value.trim().toLocaleLowerCase();
+        state.search = search.value;
+        if (!q || mode !== "network") return [];
+        const title = node => String(node.title ?? "").toLocaleLowerCase();
+        const matches = graphSelection(true).nodes
+            .filter(n => [n.title, n.id, n.path].some(v => String(v ?? "").toLocaleLowerCase().includes(q)))
+            .sort((a, b) => Number(title(b) === q) - Number(title(a) === q)
+                || Number(b.layer === "entity") - Number(a.layer === "entity")).slice(0, 8);
+        for (const n of matches) hitsBox.append(button(n.title, event => setFocus(n.key, event.currentTarget)));
+        if (!matches.length) empty(hitsBox, tGraph("没有匹配的节点。", "No matching nodes."));
+        return matches;
+    }
+
+    function renderNetwork() {
+        if (!canvasGraph) return;
+        const scoped = graphSelection();
+        const isolated = focus ? focusGraph(graphSelection(true), focus, selected.types.has("evidence")) : null;
+        if (focus && !isolated.nodes.length) focus = state.focus = null;
+        exitFocus.hidden = !focus;
+        overviewBtn.setAttribute("aria-pressed", String(!full));
+        fullBtn.setAttribute("aria-pressed", String(full));
+        updateEntityPicker(scoped);
+        canvasGraph.isOverview = !focus && !full;
+        canvasGraph.filteredTotal = scoped.nodes.length;
+        canvasGraph.setGraph(focus ? isolated : full ? scoped : overviewGraph(scoped), focus ?? null);
+    }
 
     function refresh() {
         updateSearchHits();
-        if (mode === "network") {
-            const view = graphSelection();
-            updateEntityPicker(view);
-            canvasGraph?.setGraph(view);
-        } else drawLineage();
+        if (mode === "network") renderNetwork();
+        else drawLineage();
     }
 
     function changeMode(next) {
+        if (next === "lineage" && mode === "network") lineageFocus = focus ?? lineageFocus;
         mode = state.mode = next;
         if (mode === "lineage" && layer.value === "semantic") layer.value = state.layer = "memory";
         canvasGraph?.destroy();
@@ -1147,73 +1363,36 @@ export function mountGraph(parent, data, ui, state, inspect) {
         body.replaceChildren();
         forceBtn.setAttribute("aria-pressed", String(mode === "network"));
         lineageBtn.setAttribute("aria-pressed", String(mode === "lineage"));
-        forceBtn.classList.toggle("selected", mode === "network");
-        lineageBtn.classList.toggle("selected", mode === "lineage");
-
-        if (mode !== "network") {
+        const network = mode === "network";
+        display.hidden = search.hidden = !network;
+        hop.hidden = network;
+        if (!network) {
+            entities.hidden = exitFocus.hidden = true;
+            updateSearchHits();
             drawLineage();
             return;
         }
 
-        // Immersive Obsidian-style Canvas Stage + Floating Glass Dock + Bottom HUD
         const stage = el("div", "", "graph-stage");
         const canvas = el("canvas");
         canvas.tabIndex = 0;
-        canvas.setAttribute("aria-label", t("交互式知识图谱（支持拖拽、缩放与演化回放）", "Interactive knowledge graph"));
+        canvas.setAttribute("aria-label", tGraph("知识关系图。可搜索节点，按 Esc 退出聚焦。",
+            "Knowledge graph. Search for nodes, or press Escape to exit focus."));
+        stage.append(canvas);
 
-        // Top-right floating glass control dock
-        const dock = el("aside", "", "graph-dock");
-        dock.dataset.collapsed = state.dockCollapsed ? "true" : "false";
-        const dockHead = el("div", "", "graph-dock-head");
-        const collapseBtn = button(
-            state.dockCollapsed ? t("展开控制面板", "Expand") : t("收起", "Hide"),
-            () => {
-                state.dockCollapsed = !state.dockCollapsed;
-                dock.dataset.collapsed = String(state.dockCollapsed);
-                collapseBtn.textContent = state.dockCollapsed ? t("展开面板", "Controls") : t("收起", "Hide");
-            },
-            "ghost-btn",
-        );
-        dockHead.append(el("span", t("图谱引擎与过滤", "Graph Controls")), collapseBtn);
-
-        const dockBody = el("div", "", "graph-dock-body");
-        const search = input("search", state.search ?? "");
-        search.placeholder = t("搜索节点标题或路径…", "Find node…");
-        const hitsBox = el("div", "", "graph-search-hits");
-
-        updateSearchHits = () => {
-            hitsBox.replaceChildren();
-            const q = search.value.trim().toLocaleLowerCase();
-            state.search = search.value;
-            if (!q) return [];
-            const matches = graphSelection().nodes
-                .filter(n => [n.title, n.id, n.path].some(v => String(v ?? "").toLocaleLowerCase().includes(q)))
-                .slice(0, 8);
-            for (const n of matches) {
-                hitsBox.append(button(n.title, event => setFocus(n.key, event.currentTarget)));
-            }
-            return matches;
-        };
-
-        search.addEventListener("input", () => {
-            const first = updateSearchHits()[0];
-            if (first) setFocus(first.key);
-            else if (canvasGraph) {
-                canvasGraph.selected = null;
-                canvasGraph.updateSpotlight();
-            }
-        });
-        search.addEventListener("keydown", event => {
-            if (event.key === "Enter" && focus && search.value.trim()) setFocus(focus, search);
-        });
+        const dock = el("details", "", "graph-settings");
+        dock.open = state.settingsOpen ?? false;
+        dock.addEventListener("toggle", () => { state.settingsOpen = dock.open; });
+        dock.append(el("summary", tGraph("图谱设置", "Graph settings")));
+        const dockBody = el("div", "", "graph-settings-body");
 
         const slidersBox = el("div", "", "stack");
         slidersBox.append(
-            makeSlider("节点斥力", "Repulsion", 400, 4200, 50, physicsParams.repulsion, val => {
+            makeSlider("节点斥力", "Repulsion", 400, 5400, 50, physicsParams.repulsion, val => {
                 physicsParams.repulsion = val;
                 canvasGraph?.wake(0.65);
             }),
-            makeSlider("连线距离", "Link distance", 35, 160, 5, physicsParams.linkDistance, val => {
+            makeSlider("连线距离", "Link distance", 35, 200, 5, physicsParams.linkDistance, val => {
                 physicsParams.linkDistance = val;
                 canvasGraph?.wake(0.65);
             }),
@@ -1224,56 +1403,91 @@ export function mountGraph(parent, data, ui, state, inspect) {
         );
 
         dockBody.append(
-            search,
-            hitsBox,
             makeChips(Object.keys(graph.color_legend), selected.colors, COLOR_NAMES, graph.color_legend),
             makeChips(Object.keys(EDGE_NAMES), selected.types, EDGE_NAMES, EDGE_COLORS),
             slidersBox,
         );
-        dock.append(dockHead, dockBody);
+        dock.append(dockBody);
 
-        // Bottom HUD: status pill + Zoom / Reheat / Obsidian Timelapse Animate bar!
-        const hudBottom = el("div", "", "graph-hud-bottom");
         const status = el("span", "", "graph-status");
         status.setAttribute("role", "status");
-        const zoomBar = el("div", "", "graph-zoom-bar");
-        const timelapseBtn = button(t("✦ 演化回放", "✦ Animate"), () => {
-            canvasGraph?.startTimelapse(active => {
-                timelapseBtn.classList.toggle("active-anim", active);
-                timelapseBtn.textContent = active ? t("⏹ 停止回放", "⏹ Stop") : t("✦ 演化回放", "✦ Animate");
-            });
-        });
-        zoomBar.append(
-            timelapseBtn,
-            button(t("⚡ 重新弹射", "⚡ Reheat"), () => canvasGraph?.reheat()),
-            button("＋", () => canvasGraph?.zoomBy(1.28)),
-            button("－", () => canvasGraph?.zoomBy(0.78)),
-            button(t("自适应全图", "Fit"), () => {
-                if (!canvasGraph) return;
-                clearFocus();
-                canvasGraph.fitView(true);
-            }),
-            button(t("固定/释放", "Pin"), () => canvasGraph?.togglePin()),
+        const actions = el("div", "", "graph-control-row graph-actions");
+        actions.setAttribute("role", "group");
+        actions.setAttribute("aria-label", tGraph("画布操作", "Canvas controls"));
+        actions.append(
+            button(tGraph("重新布局", "Relayout"), () => canvasGraph?.reheat()),
+            button(tGraph("放大", "Zoom in"), () => canvasGraph?.zoomBy(1.28)),
+            button(tGraph("缩小", "Zoom out"), () => canvasGraph?.zoomBy(0.78)),
+            button(tGraph("适应画布", "Fit canvas"), () => canvasGraph?.fitView(true)),
+            button(tGraph("切换固定", "Toggle pin"), () => canvasGraph?.togglePin()),
+            status,
         );
-        hudBottom.append(status, zoomBar);
+
+        const playback = el("div", "", "graph-control-row graph-playback");
+        playback.setAttribute("role", "group");
+        playback.setAttribute("aria-label", tGraph("演化回放", "Evolution playback"));
+        const play = button(tGraph("播放", "Play"), () => canvasGraph?.togglePlayback(performance.now()));
+        const speed = select(PLAYBACK_SPEEDS.map(value => [String(value), `${value}×`]),
+            String(state.speed ?? DEFAULT_PLAYBACK_SPEED));
+        speed.setAttribute("aria-label", tGraph("速度", "Speed"));
+        speed.addEventListener("change", () => {
+            state.speed = Number(speed.value);
+            canvasGraph?.setPlaybackSpeed(state.speed, performance.now());
+        });
+        const range = input("range", "0");
+        range.min = "0";
+        range.step = "1";
+        range.setAttribute("aria-label", tGraph("回放进度", "Playback progress"));
+        range.addEventListener("input", () => canvasGraph?.seekPlayback(Number(range.value)));
+        const progress = el("span", "", "graph-playback-count");
+        progress.setAttribute("aria-hidden", "true");
+        const rewind = button(tGraph("返回当前图", "Return to current graph"), () => {
+            canvasGraph?.stopTimelapse();
+            play.focus();
+        });
+        playback.append(el("strong", tGraph("演化回放", "Evolution playback")), play,
+            field(tGraph("速度", "Speed"), speed), range, progress, rewind);
+
+        function updatePlayback(clock, total) {
+            const active = clock ?? new GraphPlayback(total);
+            range.max = String(active.steps);
+            range.value = String(clock?.step ?? active.steps);
+            const count = clock?.count ?? total;
+            progress.textContent = `${count} / ${total}`;
+            range.setAttribute("aria-valuetext", tGraph(`${count} / ${total} 个节点`, `${count} / ${total} nodes`));
+            play.disabled = range.disabled = !total;
+            rewind.disabled = !clock;
+            play.textContent = clock?.playing ? tGraph("暂停", "Pause") : tGraph("播放", "Play");
+            // Avoid announcing every animation frame through the graph's live status.
+            status.setAttribute("aria-live", clock?.playing ? "off" : "polite");
+        }
 
         const card = el("aside", "", "graph-node-card");
         card.setAttribute("aria-label", "当前节点");
         card.hidden = true;
+        let describedNode;
+        let describedEdges = [];
+        let describedPinned;
         function describe(node, connections) {
-            if (card.contains(document.activeElement) && node?.key === card.dataset.nodeKey) return;
-            card.dataset.nodeKey = node?.key ?? "";
+            if (node === describedNode && connections.every((edge, index) => edge === describedEdges[index])
+                && connections.length === describedEdges.length && node?.pinned === describedPinned) return;
+            describedNode = node;
+            describedEdges = connections;
+            describedPinned = node?.pinned;
             card.hidden = !node;
             card.replaceChildren();
             if (!node) return;
             const category = {capture: "采集项", episode: "情景事件", evidence: "来源证据",
                 entity: "语义实体", memory: "正式记忆"};
-            card.append(el("strong", node.title), el("div", [
+            const heading = el("div", "", "graph-control-row");
+            heading.append(el("strong", node.title));
+            if (node.layer !== "entity") heading.append(button(tGraph("查看内容", "Inspect content"),
+                event => inspect(byKey.get(node.key), event.currentTarget)));
+            card.append(heading, el("div", [
                 category[node.layer], node.entity_type ?? ui.labelFor?.("type", node.type) ?? node.type,
                 node.layer === "entity" ? `${node.evidence_count ?? 0} 张证据卡片` : (node.raw_id ?? node.id),
             ].filter(Boolean).join(" · "), "muted"));
             const list = el("ul");
-            const evidenceKeys = new Set();
             for (const edge of connections) {
                 const outgoing = edge.a === node;
                 const peer = outgoing ? edge.b : edge.a;
@@ -1285,36 +1499,28 @@ export function mountGraph(parent, data, ui, state, inspect) {
                     item.append(el("br"), el("small", (edge.inferred ? "推断 · 依据 " : "依据 ") + refs.slice(0, 2).join(" · ")
                         + (refs.length > 2 ? ` 等 ${refs.length} 条锚点` : ""), "muted"));
                 }
-                for (const key of edge.evidence_keys ?? []) evidenceKeys.add(key);
                 list.append(item);
             }
             if (connections.length) card.append(list);
-            if (node.layer === "entity") {
-                const visible = new Set(canvasGraph?.allFiltered.nodes.map(item => item.key));
-                const evidence = el("ul");
-                for (const key of evidenceKeys) {
-                    if (!visible.has(key)) continue;
-                    const note = byKey.get(key);
-                    const item = el("li");
-                    item.append(button(note.title, event => inspect(note, event.currentTarget), "note-link"));
-                    evidence.append(item);
-                }
-                if (evidence.childElementCount) card.append(el("strong", "证据卡片"), evidence);
-            }
         }
-        stage.append(canvas, hudBottom, dock, card);
-        body.append(stage);
+        const workspace = el("div", "", "graph-workspace");
+        workspace.append(playback, stage, actions, card, dock);
+        body.append(workspace);
 
         canvasGraph = new ObsidianPhysicsGraph(canvas, graph, status, {
             positions: state.positions,
             savedView: state.savedView,
             params: physicsParams,
-            hops: () => hops,
+            speed: () => state.speed ?? DEFAULT_PLAYBACK_SPEED,
+            onPlayback: updatePlayback,
             pinnedText: t("已固定", "Pinned"),
             reduceMotion: matchMedia("(prefers-reduced-motion: reduce)").matches,
-            counts: (n, e) => t(`${n} 节点 · ${e} 关系 · 拖拽拉动蛛网 / 右键固定`, `${n} nodes · ${e} edges · Drag web / Right-click pin`),
-            connections: c => t(`${c} 个关联邻居`, `${c} neighbors`),
-            timelapseText: (cur, tot) => t(`演化生长中 ${cur} / ${tot}…`, `Growing ${cur} / ${tot}…`),
+            counts: (n, e) => {
+                const total = canvasGraph?.filteredTotal ?? n;
+                return canvasGraph?.isOverview && n < total && !canvasGraph?.timelapse
+                    ? tGraph(`${n} / ${total} 个节点 · ${e} 条关系`, `${n} / ${total} nodes · ${e} edges`)
+                    : tGraph(`${n} 个节点 · ${e} 条关系`, `${n} nodes · ${e} edges`);
+            },
             inspect: node => setFocus(node.key, canvas),
             clearFocus,
             describe,
@@ -1322,15 +1528,28 @@ export function mountGraph(parent, data, ui, state, inspect) {
         });
         state.positions = canvasGraph.positions;
         refresh();
-        if (focus) canvasGraph.locate(focus);
     }
 
+    search.addEventListener("input", updateSearchHits);
+    search.addEventListener("keydown", event => {
+        if (event.key !== "Enter" || event.isComposing) return;
+        event.preventDefault();
+        const match = updateSearchHits()[0];
+        if (match) setFocus(match.key);
+    });
+    shell.addEventListener("keydown", event => {
+        if (event.key !== "Escape" || !focus || mode !== "network" || event.isComposing) return;
+        event.preventDefault();
+        if (event.target === exitFocus || event.target.closest(".graph-node-card")) {
+            canvasGraph?.canvas.focus({preventScroll: true});
+        }
+        clearFocus();
+    });
     entities.addEventListener("change", () => entities.value ? setFocus(entities.value) : clearFocus());
     layer.addEventListener("change", () => {
         state.layer = layer.value;
         if (layer.value === "semantic" && mode !== "network") changeMode("network");
         else refresh();
-        canvasGraph?.fitView(true);
     });
     project.addEventListener("change", () => {
         state.project = project.value;
@@ -1342,8 +1561,7 @@ export function mountGraph(parent, data, ui, state, inspect) {
     });
     hop.addEventListener("change", () => {
         hops = state.hops = Number(hop.value);
-        if (mode === "network") canvasGraph?.updateSpotlight();
-        else drawLineage();
+        if (mode === "lineage") drawLineage();
     });
 
     changeMode(mode);
