@@ -6,6 +6,7 @@ indexes/*.sqlite-*
 indexes/*.key
 indexes/source-index.json
 indexes/vectors/*
+/.memory_index/
 !indexes/vectors/.gitkeep
 
 # Audit logs may contain sensitive queries or returned memory IDs.

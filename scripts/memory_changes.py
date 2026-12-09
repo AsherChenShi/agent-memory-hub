@@ -386,11 +386,6 @@ def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=Fal
                   approved_at=today,updated_at=today)
     approved.pop("revision_sha256", None)
     approved["approved_revision_sha256"] = security.revision_sha256(current)
-    if security.from_external(meta):
-        approved["derived_trust_tier"] = meta.get("trust_tier") or security.T2
-    approved["trust_tier"] = security.T1
-    if operation != "retract":
-        approved["trust_tier"] = security.trust_tier(dict(approved, path=destination, access="allow"))
     approved.setdefault('last_validated_at',None)
     approved.setdefault('verification_kind','legacy_unchecked')
     if targets:
@@ -399,6 +394,11 @@ def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=Fal
     if operation in ("merge", "supersede"):
         approved["derived_from"] = list(dict.fromkeys([*references(meta.get("derived_from")), *targets]))
         approved["evidence_refs"] = sorted(set(references(meta.get("evidence_refs"))) | inherited_refs)
+    if security.from_external(approved):
+        approved["derived_trust_tier"] = security.T2
+    approved["trust_tier"] = security.T1
+    if operation != "retract":
+        approved["trust_tier"] = security.trust_tier(dict(approved, path=destination, access="allow"))
     source=proposal.relative_to(Path(root).resolve()).as_posix()
     if not retained:
         semantics = memory_semantics.extract(approved, approved.get("title", ""), body, Path(destination), meta["id"])

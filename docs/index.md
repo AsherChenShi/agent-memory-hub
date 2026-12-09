@@ -16,7 +16,7 @@ developer/reference docs and is the in-repo home for the directory layout.
 | `usage.md` | full command reference (index/query, WorkBuddy setup and episode import, gateway, capture) | verified |
 | [`phone-gateway.md`](phone-gateway.md) | Telegram, Feishu and personal WeChat ClawBot setup, commands and troubleshooting | verified |
 | [`im-gateway-implementation.md`](im-gateway-implementation.md) | Transport adapters, capture lifecycle, local state and verification | implemented |
-| [`security-architecture.md`](security-architecture.md) | v2 trust tiers, governed writes, and prompt isolation | Phase 1 implemented |
+| [`security-architecture.md`](security-architecture.md) | v2 trust tiers, provenance, prompt isolation, and recall feedback | Phase 1 & Phase 2 implemented |
 | `security-hardening.md` | secret scanning, fail-closed, staleness, rate limits | verified |
 | `secret-manager-recipes.md` | SecretRef backends and setup | verified |
 

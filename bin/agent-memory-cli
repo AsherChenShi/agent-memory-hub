@@ -852,6 +852,7 @@ def hygiene_feedback(args: argparse.Namespace) -> int:
     from memory_episodes import vault_lock
 
     mcp = _mcp()
+    review = {}
     try:
         if args.actor_kind == "agent":
             if args.note is not None:
@@ -859,6 +860,8 @@ def hygiene_feedback(args: argparse.Namespace) -> int:
             result = mcp.submit_feedback({**vars(args), "verdict": args.signal})
             counts = result["feedback"]
             demoted = result["demoted"]
+            if result.get("review_required"):
+                review = {key: result[key] for key in ("review_required", "feedback_warning")}
         else:
             if args.note and any(finding["rule"] != "high_entropy"
                                  for finding in mcp.secret_scan_text(args.note)):
@@ -869,10 +872,15 @@ def hygiene_feedback(args: argparse.Namespace) -> int:
             with vault_lock(ROOT):
                 mcp.refresh_index()
                 with closing(mcp.connect_db()) as conn, conn:
-                    if not conn.execute("SELECT 1 FROM memories WHERE id = ?", (args.id,)).fetchone():
+                    target = conn.execute("SELECT * FROM memories WHERE id = ?", (args.id,)).fetchone()
+                    if target is None:
                         raise ValueError(f"Unknown memory ID: {args.id}")
+                    agent = mcp.canonical_agent_id(args.agent or "codex")
+                    project = mcp.feedback_project(vars(args), target)
+                    auth = memory_feedback.authorize_ticket(
+                        ROOT, vars(args), agent, args.id, project, session, args.signal, rate_actor="human")
                     entry = memory_feedback.event(
-                        args.id, args.signal, "human", "human", session_key=session, evidence=evidence,
+                        args.id, args.signal, "human", "human", evidence=evidence, **auth,
                         created_at=mcp.now_iso(), **({"note": args.note} if args.note is not None else {}),
                     )
                     memory_feedback.record(ROOT, [entry], memory_feedback.LEGACY_LOG)
@@ -882,16 +890,23 @@ def hygiene_feedback(args: argparse.Namespace) -> int:
                     buckets = memory_feedback.buckets(row)
                     counts = {"helpful": buckets["human_helpful"] + buckets["agent_helpful"],
                               "misleading": buckets["human_misleading"] + buckets["agent_misleading"]}
-                    demoted = memory_feedback.demoted(buckets)
+                    protected = security.trust_tier(dict(target) | json.loads(target["evidence_meta"] or "{}")
+                                                    | {"access": "allow"}) == security.T0
+                    demoted = not protected and memory_feedback.demoted(buckets)
+                    if protected and counts["misleading"]:
+                        warning = mcp.feedback_metadata(**counts, buckets=buckets, protected_rule=True)
+                        review = {key: warning[key] for key in ("review_required", "feedback_warning")}
     except (ValueError, PermissionError) as exc:
         return hygiene_error(args, str(exc))
 
     refresh_feedback_views(mcp)
     helpful, misleading = counts["helpful"], counts["misleading"]
     if args.json:
-        _print({"ok": True, "id": args.id, "helpful": helpful, "misleading": misleading, "demoted": demoted})
+        _print({"ok": True, "id": args.id, "helpful": helpful, "misleading": misleading, "demoted": demoted, **review})
     else:
         print(f"Feedback recorded for {args.id} (helpful: {helpful}, misleading: {misleading}).")
+        if review:
+            print(review["feedback_warning"]["message"])
     return 0
 
 
@@ -1188,6 +1203,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_feedback.add_argument("--evidence")
     p_feedback.add_argument("--session-key")
     p_feedback.add_argument("--agent")
+    p_feedback.add_argument("--project")
+    p_feedback.add_argument("--cwd")
+    p_feedback.add_argument("--recall-id", default=argparse.SUPPRESS)
+    p_feedback.add_argument("--strict-recall", action="store_true")
     p_auto = hsub.add_parser("auto-feedback", help="Preview or apply verified episode feedback")
     p_auto.add_argument("--project")
     p_auto.add_argument("--apply", action="store_true")

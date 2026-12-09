@@ -15,7 +15,7 @@ MAX_TITLE = 240
 MAX_BODY_BYTES = 1_000_000
 MAX_CAPTURE_BYTES = 2_000_000
 SECURITY_FIELDS = ("risk_flags", "trust_tier", "derived_trust_tier", "requires_human_approval",
-                   "approved_by", "quarantined")
+                   "approved_by", "quarantined", "tainted_by", "cross_project", "untrusted_data")
 
 GENERATED_PROVENANCE = "\n## Provenance\n- Proposed by "
 GENERATED_REVIEW = "\n## Review\n- Proposed durable memory; requires human approval to become canonical."
@@ -130,14 +130,25 @@ def high_authority(item):
             or item.get("authority") in {"hard_rule", "project_rule"})
 
 
+def external_ref(ref):
+    return str(ref).strip().lower().startswith(("sources/", "src_", "http://", "https://"))
+
+
 def from_external(item):
+    refs = item.get("evidence_refs") or ()
     return (item.get("trust_tier") in {T2, T3}
             or item.get("derived_trust_tier") in {T2, T3}
             or item.get("source_trust") in {"external", "untrusted", "tainted"}
             or item.get("authority_level") == "external_source"
+            or bool(item.get("untrusted_data"))
             or bool(item.get("captured_from"))
-            or any(str(ref).startswith(("sources/", "src_", "http://", "https://"))
-                   for ref in (item.get("evidence_refs") or ())))
+            or bool(item.get("tainted_by"))
+            or any(external_ref(ref) for ref in ([refs] if isinstance(refs, str) else refs)))
+
+
+def requires_taint(item):
+    return (raw_source(item) or item.get("trust_tier") == T2
+            or item.get("untrusted_data") or item.get("risk_flags"))
 
 
 def evaluate_auto_approve_policy(proposal):

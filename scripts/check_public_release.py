@@ -8,7 +8,7 @@ import re
 import subprocess
 
 PRIVATE_ROOTS = {
-    '.agents', 'DESIGN.md', 'captures', 'dist', 'inbox', 'indexes',
+    '.agents', '.memory_index', 'DESIGN.md', 'captures', 'dist', 'inbox', 'indexes',
     'logs', 'reports', 'sources', 'wiki', 'writing',
 }
 HOME_PATH = re.compile(r'/(?:Users|home)/[^/\s\x22\x27`]+')

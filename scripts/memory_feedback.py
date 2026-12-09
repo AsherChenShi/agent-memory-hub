@@ -3,11 +3,14 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
+import os
 import re
 import unicodedata
 from uuid import uuid4
 
 from memory_episodes import HARVEST_ORIGIN, digest, identifier, local_path, private_write, read_events, vault_lock
+import memory_security
+import memory_security_state
 from memory_semantics import PROCEDURAL_TYPES, procedure_metadata
 from memory_trace import append_pack, pack_records, references
 from memory_trajectories import command, evidence_ref, trace_cases
@@ -35,8 +38,7 @@ def pack_threshold(config):
 
 
 def pack_rule(item):
-    return (item.get("type") in {"project_rule", "preference"}
-            or item.get("authority_level") in {"hard_rule", "project_rule"})
+    return item.get("type") == "preference" or memory_security.high_authority(item)
 
 
 def stamp(value):
@@ -82,14 +84,16 @@ def event_keys(entry):
     ident, verdict, actor = (entry[key] for key in ("memory_id", "verdict", "actor_kind"))
     if actor == "telemetry":
         return [(ident, actor, entry.get("agent"), entry.get("session_key"))]
+    keys = []
+    if isinstance(entry.get("recall_handle"), str):
+        keys.append((ident, "recall_ticket", entry["recall_handle"]))
     if actor == "agent":
         session = entry.get("session_key")
         day = stamp(entry["created_at"]).astimezone(timezone.utc).date().isoformat()
-        keys = [(ident, actor, session or day, verdict)]
+        keys.append((ident, actor, session or day, verdict))
         if entry.get("transition"):
             keys.append((ident, entry["signal_source"], entry["transition"]))
-        return keys
-    return []
+    return keys
 
 
 def feedback_events(root):
@@ -277,6 +281,17 @@ def authorization(mcp, agent):
     return agent in AGENTS and mcp.agent_policy(agent, allow_fallback=False).get("write_mode") == "proposal_only"
 
 
+def authorize_ticket(root, args, agent, ident, project, session, verdict, *, rate_actor=None):
+    memory_security_state.limit_feedback(root, rate_actor or agent, session, ident, verdict)
+    if "recall_id" in args:
+        handle, ticket_session = memory_security_state.check_ticket(
+            root, args["recall_id"], agent=agent, project=project, session=session, target=ident)
+        return {"recall_handle": handle, "session_key": ticket_session}
+    if args.get("strict_recall") or os.environ.get("AGENT_MEMORY_STRICT_RECALL", "").lower() in {"1", "true", "yes"}:
+        raise ValueError("A valid recall_id is required in strict recall mode")
+    return {"session_key": session}
+
+
 def verified(mcp, conn, args):
     agent = mcp.canonical_agent_id(args.get("agent") or "codex")
     if not authorization(mcp, agent):
@@ -293,8 +308,10 @@ def verified(mcp, conn, args):
     row = conn.execute("SELECT * FROM memories WHERE id = ?", (ident,)).fetchone()
     if not canonical(row, mcp.ROOT) or row["status"] != "active" or mcp.authorize(row, agent) != "allow":
         raise PermissionError("Feedback target is unavailable")
+    project = mcp.feedback_project(args, row)
+    authorization_fields = authorize_ticket(mcp.ROOT, args, agent, ident, project, session, verdict)
     return event(ident, verdict, "agent", "agent_verified", agent=agent, evidence=evidence,
-                 session_key=session, task=task)
+                 task=task, **authorization_fields)
 
 
 def followup(root, row, agent, args, *, from_pack_history=False):
@@ -397,7 +414,7 @@ def effective_score(counts):
         positive = (min(MAX_AGENT_BOOST, 0.35 * counts["agent_helpful"])
                     + min(0.6, 0.15 * counts["followup_gets"]))
     return round(counts["human_helpful"] - counts["human_misleading"]
-                 + positive - 0.35 * counts["agent_misleading"], 6)
+                 + positive - min(MAX_AGENT_BOOST, 0.35 * counts["agent_misleading"]), 6)
 
 
 def corrections(root, targets, operation, transition):

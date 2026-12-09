@@ -252,6 +252,12 @@ The normalized `revision_sha256` comes from `propose-write` or `proposals list`.
 rule, tainted, and flagged proposals require human approval.
 See [Security Architecture v2](security-architecture.md).
 
+Pass the same `session_key` and project or `cwd` to `memory.get` and
+`memory.propose_write`. For external reads, the server links the sources for two
+hours. Explicit external `evidence_refs` or `captured_from` also produce a T2
+candidate. Human approval promotes the distilled summary to T1 and retains its
+lineage. A supplied `cwd` must resolve to the claimed project for auto-approval.
+
 `--by` records the approver identity in `approved_by` (default `user`). An agent
 that auto-approves under **Constrained Auto-Approve** (see `AGENTS.md`) MUST pass
 `<agent>:auto` so the audit trail does not falsely read as a human approval.
@@ -270,10 +276,23 @@ agent-memory-cli hygiene stale --status all --json
 
 ### Recall feedback
 
-`memory.feedback` accepts one execution-verified vote per memory, session and verdict from a registered proposal-only agent with full read access. Pass a session key when available, or votes are deduplicated by UTC day. Pass the same session key to recall and get calls when taking a follow-up read.
+`context_pack` returns `recall_id` in its JSON metadata. Auto-recall also shows it
+in the injected metadata line. Pass it to `memory.feedback` with the memory ID,
+verdict and execution evidence. A ticket is valid for 24 hours and binds the
+agent, project and eligible returned items. Supply the pack's project explicitly
+when voting on a global item from a project pack. Pass the same session key
+across recall and get when you have one.
+
+Legacy votes remain rate-limited and deduplicated by session or UTC day. Set
+`strict_recall: true`, use `--strict-recall`, or configure
+`AGENT_MEMORY_STRICT_RECALL=1` to require a ticket. Invalid supplied tickets
+always fail. Negative feedback on T0 rules raises `review_required` without
+changing ranking or automatic rule inclusion.
 
 ```sh
 agent-memory-cli hygiene feedback MEMORY_ID --misleading
+agent-memory-mcp feedback MEMORY_ID helpful --evidence "Verified in the test run" \
+  --project PROJECT --recall-id RECALL_ID
 agent-memory-cli hygiene metrics --json
 agent-memory-cli hygiene auto-feedback --project PROJECT --json
 agent-memory-cli hygiene auto-feedback --project PROJECT --apply --if-preview PREVIEW_REVISION
