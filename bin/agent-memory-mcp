@@ -59,6 +59,7 @@ import memory_delegation
 import memory_feedback
 import memory_semantics
 import memory_embeddings
+import memory_security as security
 from memory_trace import references
 
 try:
@@ -106,7 +107,7 @@ EXCLUDED_DIRS = OBSIDIAN_DIRS | {
 NESTED_EXCLUDED_DIRS = EXCLUDED_DIRS - {"packs"}
 
 INDEX_EXTENSIONS = {".md", ".yaml", ".yml"}
-EVIDENCE_INDEX_VERSION = 13
+EVIDENCE_INDEX_VERSION = 14
 STEM_INDEX_VERSION = 5
 MISLEADING_THRESHOLD = 2
 
@@ -774,6 +775,9 @@ def fetch_wechat_article_content(url: str, timeout: int = 90) -> Optional[Dict[s
 
 def fetch_web_content(url: str, allow_private_fetch: bool = False, timeout: int = 12, max_bytes: int = 1_500_000) -> Dict[str, Any]:
     validate_fetch_url(url, allow_private_fetch)
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    max_bytes = min(max_bytes, security.MAX_CAPTURE_BYTES)
     wechat_helper_error = ""
     if is_wechat_article_url(url):
         try:
@@ -802,6 +806,9 @@ def fetch_web_content(url: str, allow_private_fetch: bool = False, timeout: int 
     truncated = len(raw) > max_bytes
     raw = raw[:max_bytes]
     text = decode_response_body(raw, content_type)
+    security.validate_input("", text, max_body_bytes=security.MAX_CAPTURE_BYTES)
+    if "&" in text:
+        security.validate_input("", html.unescape(text), max_body_bytes=security.MAX_CAPTURE_BYTES)
     if "html" in content_type.lower() or re.search(r"<html|<article|<body", text, flags=re.IGNORECASE):
         converted = html_to_markdown(text)
         markdown = converted["markdown"]
@@ -826,6 +833,7 @@ def fetch_web_content(url: str, allow_private_fetch: bool = False, timeout: int 
         "truncated": truncated,
         "fetched_at": now_iso(),
         "parser": "phase2_5_html_fetch_clean",
+        "risk_flags": security.risk_flags(text),
     }
 
 
@@ -923,10 +931,14 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
     fetch_metadata: Dict[str, Any] = {}
     summary = ""
     key_points: List[str] = []
+    fetch_flags = []
     warnings = [
         "Captured content is proposed source/evidence only.",
         "External or user-provided content must not become hard_rule or project_rule without human review.",
     ]
+
+    raw_title = str(args.get("title") or "")
+    security.validate_input(raw_title, "")
 
     if kind == "link":
         url = str(args.get("url") or "").strip()
@@ -935,6 +947,7 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
         original_url = url
         stored_url = redact_url_secrets(original_url)
         note = str(args.get("note") or args.get("text") or "").strip()
+        security.validate_input(raw_title, "\n".join((original_url, note)))
         stored_note = redact_urls_in_text(note)
         fetch_enabled = not truthy(args.get("no_fetch"))
         allow_private_fetch = truthy(args.get("allow_private_fetch")) or truthy(os.environ.get("AGENT_MEMORY_ALLOW_PRIVATE_FETCH"))
@@ -953,8 +966,10 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
                     timeout=timeout,
                     max_bytes=max_bytes,
                 )
-                fetched_markdown = fetched["markdown"]
+                security.validate_input(fetched["title"], fetched["markdown"], max_body_bytes=security.MAX_CAPTURE_BYTES)
                 fetched_title = fetched["title"]
+                fetched_markdown = fetched["markdown"]
+                fetch_flags = fetched.get("risk_flags", [])
                 fetched_parser = fetched.get("parser") or "phase2_5_html_fetch_clean"
                 fetch_status = "fetched"
                 fetch_metadata = {
@@ -993,6 +1008,7 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
         text = str(args.get("text") or "")
         if not text.strip():
             raise ValueError("text is required")
+        security.validate_input(raw_title, text, max_body_bytes=security.MAX_CAPTURE_BYTES)
         knowledge_text = args.get("knowledge_text") is True
         if not knowledge_text:
             text = text.strip()
@@ -1010,6 +1026,8 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
         fetch_status = "not_applicable"
         fetch_error = ""
 
+    security.validate_input(title, content, max_body_bytes=security.MAX_CAPTURE_BYTES)
+    flags = sorted(set(fetch_flags) | set(security.risk_flags(title + "\n" + content)))
     content_hash = text_hash(content)
     source_id = capture_source_id or f"src_{now_stamp()}_{short_hash(content, 8)}"
     node_id = f"node_{source_id}_01"
@@ -1027,6 +1045,7 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
         "sensitivity": sensitivity,
         "authority_level": "external_source",
         "source_trust": source_trust,
+        "risk_flags": flags,
         "captured_at": captured_at,
         "updated_at": captured_at,
         "captured_by": agent,
@@ -1040,7 +1059,10 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
     source_metadata = {
         "id": source_id,
         "title": title,
+        "reference_title": readable_title(raw_title, fetched_title if kind == "link" else "",
+                                          fallback="Captured Link" if kind == "link" else "Captured Text"),
         "type": "source",
+        "trust_tier": security.T3,
         "source_kind": source_kind,
         "source_url": redact_url_secrets(url),
         **common,
@@ -1071,6 +1093,7 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
         "title": f"Knowledge Node: {title}",
         "type": "knowledge_node",
         "source_id": source_id,
+        "trust_tier": security.T2,
         "source_url": redact_url_secrets(url),
         **common,
     }
@@ -1113,6 +1136,8 @@ def write_capture_source(kind: str, args: Dict[str, Any], *, capture_source_id: 
         "fetch_error": fetch_error,
         "source_id": source_id,
         "source_path": ensure_relative(source_path),
+        "trust_tier": security.T3,
+        "risk_flags": flags,
         "node_ids": [node_id],
         "node_paths": [ensure_relative(node_path)],
         "content_hash": content_hash,
@@ -1384,9 +1409,11 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
     evidence_fields = (
         "verification_kind", "evidence_refs", "applicability", "created_at", "captured_at", "observed_at", "review_scope",
         "tags", "last_recalled_helpful", "pack_pin",
-        *memory_conflicts.HISTORY_FIELDS,
+        *memory_conflicts.HISTORY_FIELDS, *security.SECURITY_FIELDS, "reference_title",
     )
     evidence = {key: metadata[key] for key in evidence_fields if key in metadata}
+    if metadata.get("type") == "source" or relative_path.startswith("sources/"):
+        evidence["trust_tier"] = security.T3
     evidence.update(anchor_metadata(metadata))
     evidence.update(topic)
     if metadata.get("sensitivity") != "secret":
@@ -1406,7 +1433,7 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
         row = conn.execute("SELECT evidence_meta FROM memories WHERE path = ?", (relative_path,)).fetchone()
         if row and not isinstance(supplied_summary, str):
             prior = json.loads(row["evidence_meta"] or "{}")
-            for field in memory_semantics.SEMANTIC_FIELDS:
+            for field in (*memory_semantics.SEMANTIC_FIELDS, *security.SECURITY_FIELDS):
                 prior.pop(field, None)
             evidence = prior | evidence
             conn.execute("UPDATE memories SET evidence_meta = ? WHERE path = ?",
@@ -2025,6 +2052,10 @@ def row_to_item(row: sqlite3.Row, agent: str, include_body: bool = False,
     }
 
     evidence = json.loads(row["evidence_meta"] or "{}")
+    fields = security.SECURITY_FIELDS if decision == "allow" else ("trust_tier",)
+    item.update({key: evidence[key] for key in fields if key in evidence})
+    if security.raw_source(item) and "reference_title" in evidence:
+        item["reference_title"] = evidence["reference_title"]
     if "topic_key" in evidence:
         item["topic_key"] = evidence["topic_key"]
     if decision == "allow":
@@ -2280,6 +2311,12 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
         where.append("m.status IN ('active', 'superseded', 'recalled')")
     elif include_superseded:
         where.append("m.status IN ('active', 'superseded')")
+    if args.get("_auto_pack"):
+        raw = "coalesce(json_extract(m.evidence_meta, '$.trust_tier') = ?, 0)"
+        where.append(raw if args["_auto_pack"] == "sources" else f"m.type <> 'source' AND NOT {raw}")
+        params.append(security.T3)
+        if args["_auto_pack"] == "sources":
+            where.append("m.status IN ('active', 'proposed') AND m.path NOT GLOB 'inbox/*'")
     vector_where, vector_params = where.copy(), params.copy()
     terms = fts_terms(query, expand_stems=expand_stems)
     fts_query = " OR ".join(f'"{term}"' for term in terms)
@@ -2498,7 +2535,7 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
             if shared is not None:
                 item = row_to_item(shared, agent, include_body=True)
                 if item is not None:
-                    return {"agent": agent, "item": dict(item, layer="team")}
+                    return {"agent": agent, "item": protect_memory_get(dict(item, layer="team"))}
     with closing(connect_db()) as conn:
         row = conn.execute(
             f"SELECT m.*, fb.helpful, fb.misleading, {feedback_projection()} FROM memories m "
@@ -2538,7 +2575,17 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
                 aggregate = conn.execute("SELECT helpful, misleading FROM memory_feedback WHERE memory_id = ?",
                                          (row["id"],)).fetchone()
                 item.update(feedback_metadata(*(aggregate or (0, 0)), buckets=memory_feedback.buckets(stats)))
-    return {"agent": agent, "item": item}
+    return {"agent": agent, "item": protect_memory_get(item)}
+
+
+def protect_memory_get(item):
+    tier = security.trust_tier(item)
+    flags = item.get("risk_flags") or []
+    if tier in {security.T2, security.T3} or flags:
+        flags = flags or security.risk_flags(security.metadata_text(item))
+        item.update(trust_tier=tier, untrusted_data=True, risk_flags=flags)
+        item = security.escape_payload(item)
+    return item
 
 
 @memory_delegation.guarded(lambda: ROOT, read=False)
@@ -2638,6 +2685,8 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
     cwd = str(args.get("cwd") or "")
     explain = truthy(args.get("explain"))
     record_log = truthy(args.get("record_log", True))
+    auto_recall = args.get("mode") == "auto_recall"
+    nonce = security.new_nonce() if auto_recall else ""
     trace = explain or record_log
     budget_tokens = int(args.get("budget_tokens") or args.get("budget") or 6000)
     budget_tokens = max(1, min(budget_tokens, 12000))
@@ -2670,13 +2719,17 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         })
 
     def add_section(title: str, query: str, filters: Dict[str, Any], limit: int = 5) -> None:
-        # Recall only canonical (active) memory; proposed candidates in
+        # Body recall uses active memory; proposed candidates in
         # inbox/proposals stay out of the high-trust context pack until approved.
         payload = {"agent": agent, "query": query, "limit": limit, "status": "active", "cwd": cwd,
                    "explain": trace}
         payload.update({k: v for k, v in filters.items() if v})
         payload.pop("project", None)  # scoped union includes global rules as well as this project
         payload["_context_project"] = project or ""
+        if auto_recall:
+            payload["_auto_pack"] = "sources" if title == "External References" else "canonical"
+            if payload["_auto_pack"] == "sources":
+                payload.pop("status")
         requests.append((title, payload))
 
     add_section(
@@ -2685,6 +2738,8 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         {"project": project, "type": "project_rule"},
         limit=limit_for("hard_rules", 4),
     )
+    if auto_recall and task.strip():
+        add_section("External References", task, {}, limit=3)
     # Agent/profile/preference are infrastructure context, not part of the
     # task-type budget; keep them small and fixed.
     add_section(
@@ -2726,6 +2781,11 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
     for title, query, key, fallback in budgeted_sections:
         add_section(title, query, {"project": project}, limit=limit_for(key, fallback))
 
+    if auto_recall:
+        # Task matches and raw pointers share the limited hook budget with rules.
+        # Put broad, static project context last so it cannot crowd them out.
+        requests.sort(key=lambda entry: entry[0] == "Project Context")
+
     # Simulations build a fresh ephemeral index and leave runtime state untouched.
     if record_log:
         refresh_index()
@@ -2753,13 +2813,15 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         result["items"] = [item for item in result["items"]
                            if item["layer"] == "team" or item["id"] not in shared_ids]
     unique_items = {item["id"]: item for result in matches for item in result["items"]}
-    overrides, conflicts = adjudicate_layers(unique_items.values(), rules)
+    governed = (item for item in unique_items.values() if not (auto_recall and security.raw_source(item)))
+    overrides, conflicts = adjudicate_layers(governed, rules)
     suppressed = set()
     if not claims and not truthy(args.get("include_demoted")):
         activity = pack_activity()
         canonical_agent = canonical_agent_id(agent)
         for ident, item in unique_items.items():
             if (ident not in overrides and item["layer"] == "personal"
+                    and not (auto_recall and security.raw_source(item))
                     and activity.reason(dict(item, pack_pin=item.get("_pack_pin")), canonical_agent)
                     and (ROOT / item["path"]).resolve() == ROOT / item["path"]):
                 suppressed.add(ident)
@@ -2772,16 +2834,38 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         redacted_total += sum(item["access"] == "reference" for item in result["items"])
         sections.append((title, result["items"], result.get("source_hashes", {})))
 
-    lines = [
-        f"# Agent Memory Context Pack",
-        "",
-        f"- Agent: `{agent}`",
-        f"- Project: `{project or 'unknown'}`",
-        f"- Task: {task or '(not provided)'}",
-        "- Source IDs: 0",
-        "- Browse topics with memory.navigation(project=PROJECT); retrieve details with memory.get." if budget_tokens >= 2000 and not claims else "",
-        "",
+    def inline(value, limit=180):
+        return security.single_line(value, limit, nonce) if auto_recall else value
+
+    def escape(value):
+        return security.prompt_text(value, nonce) if auto_recall else value
+
+    header = ["# Agent Memory Context Pack", ""]
+    metadata_lines = [
+        f"- Agent: `{inline(agent)}`",
+        f"- Project: `{inline(project or 'unknown')}`",
+        f"- Task: {inline(task or '(not provided)', 240)}",
     ]
+    browse = ("- Browse topics with memory.navigation(project=PROJECT); retrieve details with memory.get."
+              if budget_tokens >= 2000 and not claims else "")
+    rule_lines = []
+    reference_lines = []
+
+    def render(extra=(), *, rule=False, count=0):
+        summary_lines = [f"- Source IDs: {count}", browse, ""]
+        if not auto_recall:
+            return "\n".join([*header, *metadata_lines, *summary_lines, *reference_lines, *extra])
+        return "\n".join([
+            *header, *summary_lines, security.DECLARATION, "",
+            f'<verified-user-rules nonce="{nonce}">',
+            *rule_lines, *(extra if rule else ()),
+            "</verified-user-rules>",
+            f'<recalled-reference-data nonce="{nonce}">',
+            *metadata_lines, "",
+            *reference_lines, *(extra if not rule else ()),
+            "</recalled-reference-data>",
+        ])
+
     seen = set()
     warned_pairs = set()
     included_ids = []
@@ -2794,34 +2878,47 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         for item in items:
             if item["id"] in seen:
                 continue
-            layer = f", {item['layer']}" if team[0] is not None else ""
-            block = [heading, f"- `{item['id']}` ({item.get('type')}, {item.get('sensitivity')}{layer}): {item.get('title')}"]
+            rule = False
             pair = None
-            for peer in item.get("conflict_with", ()):
-                pair = tuple(sorted((item["id"], peer)))
-                if pair not in warned_pairs:
-                    block.append(f"  [CONFLICT: {pair[0]} vs {pair[1]} on topic '{item['topic_key']}' — 同级记忆冲突，请人工裁决]")
-                    break
-            if item.get("access") == "allow":
-                block.append(f"  verification: {item.get('verification_kind', 'legacy_unchecked')}; last_validated_at: {item.get('last_validated_at') or 'unknown'}")
-                if item.get("applicability"):
-                    block.append(f"  applicability: {item['applicability']}")
-                if item.get("applies_when"):
-                    block.append(f"  applies_when: {item['applies_when']}")
-                if item.get("stale_warning"):
-                    block.append(f"  [stale: {item['stale_warning']['days_since']} days; re-check before relying]")
-                if item.get("anchor_missing"):
-                    missing = ", ".join(item["anchor_missing"])
-                    block.append(f"  [ANCHOR_MISSING: {missing} 请核实后再采信]")
-                if item.get("anchor_invalid"):
-                    block.append("  [ANCHOR_INVALID: 请核实后再采信]")
-                if warning := item.get("feedback_warning"):
-                    block.append(f"  [FEEDBACK_WARNING: {warning['message']}（{warning['misleading']} 次）]")
-            if item.get("summary"):
-                block.append("  " + item["summary"].replace("\n", "\n  "))
-            candidate = "\n".join(lines + block + [""])
-            if fits(candidate):
-                lines.extend(block + [""])
+            if auto_recall and security.raw_source(item):
+                block = [heading, security.reference_stub(item, nonce)]
+            else:
+                summary = item.get("summary") or ""
+                if auto_recall and security.trust_tier(item) == security.T0:
+                    excerpt = security.rule_excerpt(summary)
+                    rule_fields = [item.get(key) or "" for key in ("title", "applicability", "applies_when")]
+                    rule = not security.risk_flags(security.metadata_text([*rule_fields, excerpt]))
+                    if rule:
+                        summary = excerpt
+                layer = f", {inline(item['layer'])}" if team[0] is not None else ""
+                block = [heading, f"- `{inline(item['id'])}` ({inline(item.get('type'))}, "
+                         f"{inline(item.get('sensitivity'))}{layer}): {inline(item.get('title'))}"]
+                for peer in item.get("conflict_with", ()):
+                    pair = tuple(sorted((item["id"], peer)))
+                    if pair not in warned_pairs:
+                        block.append(f"  [CONFLICT: {inline(pair[0])} vs {inline(pair[1])} on topic "
+                                     f"'{inline(item['topic_key'])}' — 同级记忆冲突，请人工裁决]")
+                        break
+                if item.get("access") == "allow":
+                    block.append(f"  verification: {inline(item.get('verification_kind', 'legacy_unchecked'))}; "
+                                 f"last_validated_at: {inline(item.get('last_validated_at') or 'unknown')}")
+                    for field in ("applicability", "applies_when"):
+                        if item.get(field):
+                            block.append(f"  {field}: {inline(item[field])}")
+                    if item.get("stale_warning"):
+                        block.append(f"  [stale: {inline(item['stale_warning']['days_since'])} days; re-check before relying]")
+                    if item.get("anchor_missing"):
+                        missing = ", ".join(item["anchor_missing"])
+                        block.append(f"  [ANCHOR_MISSING: {inline(missing)} 请核实后再采信]")
+                    if item.get("anchor_invalid"):
+                        block.append("  [ANCHOR_INVALID: 请核实后再采信]")
+                    if warning := item.get("feedback_warning"):
+                        block.append(f"  [FEEDBACK_WARNING: {inline(warning['message'])}（{inline(warning['misleading'])} 次）]")
+                if summary:
+                    block.append("  " + escape(summary).replace("\n", "\n  "))
+            block.append("")
+            if fits(render(block, rule=rule, count=len(included_ids) + 1)):
+                (rule_lines if rule else reference_lines).extend(block)
                 if pair:
                     warned_pairs.add(pair)
                 seen.add(item["id"])
@@ -2841,15 +2938,14 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
             if entry["access"] == "reference":
                 redacted_total += 1
                 workboard_redacted += 1
-                bullet = "- " + entry["summary"]
+                bullet = "- " + inline(entry["summary"])
             else:
-                note = "\n  ".join(entry["note"].strip().splitlines())
-                bullet = f"- **{entry['author_agent']}**: {note}"
-            if fits("\n".join(lines + heading + [bullet, ""])):
-                lines.extend(heading + [bullet, ""])
+                note = "\n  ".join(escape(entry["note"]).strip().splitlines())
+                bullet = f"- **{inline(entry['author_agent'])}**: {note}"
+            if fits(render(heading + [bullet, ""], count=len(included_ids))):
+                reference_lines.extend(heading + [bullet, ""])
                 heading = []
-    content = "\n".join(lines)
-    content = re.sub(r"- Source IDs: \d+", f"- Source IDs: {len(included_ids)}", content, count=1)
+    content = render(count=len(included_ids))
     if not fits(content):
         content = ""  # even the header does not fit a very small budget
         included_ids = []
@@ -2876,6 +2972,8 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         "denied_count": denied_total,
         "redacted_count": redacted_total,
     }
+    if auto_recall:
+        pack.update(mode="auto_recall", nonce=nonce)
     if team[0] is not None:
         pack["team_firewall_blocked"] = team[1]
     if trace:
@@ -2994,7 +3092,7 @@ def capture_text(args: Dict[str, Any]) -> Dict[str, Any]:
 # Zone-A durable memory types an agent may propose. (Raw sources/nodes use the
 # capture_* path, not this one.)
 PROPOSAL_TYPES = {
-    "preference", "project_rule", "decision", "pitfall",
+    "preference", "project_rule", "rule", "decision", "pitfall",
     "profile", "procedural", "runbook", "knowledge_node",
 }
 # Authority an agent-proposed memory may claim. Agents can never self-assign
@@ -3026,9 +3124,12 @@ def _existing_workboard_proposal(path, proposal_id, agent, refs):
         metadata, _ = split_frontmatter(text)
         if (metadata.get("id") == proposal_id and metadata.get("source") == "workboard"
                 and metadata.get("proposed_by") == agent and metadata.get("evidence_refs") == refs):
-            return True
+            return {
+                "revision_sha256": security.revision_sha256(text),
+                **{key: metadata[key] for key in ("risk_flags", "requires_human_approval", "trust_tier") if key in metadata},
+            }
         raise ValueError("workboard proposal ID conflicts with an existing proposal")
-    return False
+    return None
 
 
 @memory_delegation.guarded(lambda: ROOT, read=False)
@@ -3051,13 +3152,16 @@ def propose_write(args: Dict[str, Any], *, workboard_entry_id: Optional[str] = N
     topic = memory_conflicts.topic_metadata(args)
     boundaries = memory_conflicts.boundary_metadata(args)
     boundary_section = memory_conflicts.render_boundaries(boundaries)
-    title = clean_title(str(args.get("title") or ""), fallback="Proposed Memory")
+    raw_title = str(args.get("title") or "")
+    raw_body = str(args.get("body") or args.get("summary") or "")
+    security.validate_input(raw_title, raw_body)
+    title = clean_title(raw_title, fallback="Proposed Memory")
     mem_type = str(args.get("type") or "decision").strip()
     if mem_type not in PROPOSAL_TYPES:
         raise ValueError(
             f"type must be one of {sorted(PROPOSAL_TYPES)}; got {mem_type!r}"
         )
-    body = str(args.get("body") or args.get("summary") or "").strip()
+    body = raw_body.strip()
     if not body:
         raise ValueError("body is required")
     semantics = memory_semantics.semantic_metadata(args, strict=True)
@@ -3083,7 +3187,8 @@ def propose_write(args: Dict[str, Any], *, workboard_entry_id: Optional[str] = N
             f"refused: agent {agent!r} has write_mode=none and cannot propose memories"
         )
     project = args.get("project")
-    task = str(args.get("task") or "").strip()
+    cwd = str(args.get("cwd") or "")
+    task = str(args.get("task") or "")
     sensitivity = str(args.get("sensitivity") or "local-private")
     authority_level = str(args.get("authority_level") or "inferred")
     if authority_level not in PROPOSAL_ALLOWED_AUTHORITY:
@@ -3130,6 +3235,11 @@ def propose_write(args: Dict[str, Any], *, workboard_entry_id: Optional[str] = N
         metadata.update(reviewed_change)
     if review_scope:
         metadata["review_scope"] = review_scope
+    if cwd and project and detect_project(cwd) != project:
+        metadata["cross_project"] = True
+    if args.get("trust_tier") in {security.T2, security.T3} or security.from_external(metadata):
+        metadata["trust_tier"] = security.T2
+    security.scan_proposal(metadata, raw_title + "\n" + raw_body + "\n" + boundary_section)
     project_link = obsidian_project_link(metadata["project"])
     body_md = "\n".join([
         f"# {title}",
@@ -3151,6 +3261,7 @@ def propose_write(args: Dict[str, Any], *, workboard_entry_id: Optional[str] = N
         f"- Approve: `agent-memory-cli proposals approve {proposal_id}`",
         f"- Reject:  `agent-memory-cli proposals reject {proposal_id} --reason ...`",
     ])
+    security.validate_input(title, body_md)
     metadata.update(memory_semantics.extract(metadata, title, body_md, Path(rel_path(proposal_path)), proposal_id))
     result = {
         "proposal_id": proposal_id,
@@ -3159,6 +3270,7 @@ def propose_write(args: Dict[str, Any], *, workboard_entry_id: Optional[str] = N
         "status": "proposed",
         "project": project,
         "next": f"agent-memory-cli proposals approve {proposal_id}",
+        **{key: metadata[key] for key in ("risk_flags", "requires_human_approval", "trust_tier") if key in metadata},
     }
     warnings = []
     if mem_type in {"decision", "project_rule", "pitfall"} and not (
@@ -3178,14 +3290,18 @@ def propose_write(args: Dict[str, Any], *, workboard_entry_id: Optional[str] = N
             with closing(connect_db()) as conn:
                 conflicts = memory_conflicts.topic_conflicts(metadata, memory_conflicts.active_canonical(conn))
             result["topic_conflicts"] = [item["id"] for item in conflicts if authorize(item, agent) != "deny"]
+        metadata["revision_sha256"] = security.revision_sha256(markdown_with_frontmatter(metadata, body_md))
+        result["revision_sha256"] = metadata["revision_sha256"]
         markdown = markdown_with_frontmatter(metadata, body_md)
         require_agent_access(write=True)
         if safe_path(ROOT, rel_path(proposal_path)) != proposal_path:
             raise ValueError("proposal path must not be symbolic")
-        if workboard_entry_id is not None and _existing_workboard_proposal(
-            proposal_path, proposal_id, agent, metadata["evidence_refs"],
-        ):
-            return result
+        if workboard_entry_id is not None:
+            existing = _existing_workboard_proposal(proposal_path, proposal_id, agent, metadata["evidence_refs"])
+            if existing:
+                for key in ("risk_flags", "requires_human_approval", "trust_tier"):
+                    result.pop(key, None)
+                return result | existing
         operation = json.loads((reviewed_change or {}).get("change_plan") or "{}").get("operation")
         if operation != "retract":
             check_tombstones(ROOT, split_frontmatter, metadata, body_md, override=override_tombstone)
@@ -3541,6 +3657,7 @@ def tool_schemas() -> List[Dict[str, Any]]:
                     "retrieval": {"type": "string", "enum": ["hybrid", "lexical"]},
                     "session_key": {"type": "string"},
                     "task": {"type": "string"},
+                    "mode": {"type": "string", "enum": ["auto_recall"]},
                     "cwd": {"type": "string"},
                     "agent": {"type": "string", "default": "codex"},
                     "project": {"type": "string"},
@@ -3682,12 +3799,15 @@ def tool_schemas() -> List[Dict[str, Any]]:
                     "type": {
                         "type": "string",
                         "enum": [
-                            "preference", "project_rule", "decision", "pitfall",
+                            "preference", "project_rule", "rule", "decision", "pitfall",
                             "profile", "procedural", "runbook", "knowledge_node",
                         ],
                     },
                     "body": {"type": "string", "description": "The durable learning in Markdown. Reference Keychain for any secret; never inline a secret value."},
                     "project": {"type": "string"},
+                    "cwd": {"type": "string"},
+                    "scope": {"type": "string", "enum": ["project", "global"]},
+                    "trust_tier": {"type": "string", "enum": [security.T2, security.T3]},
                     "evidence_refs": {"type": "array", "items": {"type": "string"}},
                     "entities": {"type": "array", "maxItems": 64, "items": {"anyOf": [
                         {"type": "string"}, {"type": "object", "properties": {
@@ -4021,6 +4141,7 @@ def main() -> int:
 
     pack_parser = subparsers.add_parser("context-pack", help="Build a context pack")
     pack_parser.add_argument("--task", required=True)
+    pack_parser.add_argument("--mode", choices=("auto_recall",))
     pack_parser.add_argument("--session-key")
     pack_parser.add_argument("--cwd", default="")
     pack_parser.add_argument("--agent", default="codex")
@@ -4075,6 +4196,8 @@ def main() -> int:
     propose_parser.add_argument("--type", required=True)
     propose_parser.add_argument("--body", required=True)
     propose_parser.add_argument("--project")
+    propose_parser.add_argument("--cwd")
+    propose_parser.add_argument("--scope", choices=("project", "global"))
     propose_parser.add_argument("--task", default="")
     propose_parser.add_argument("--tags", default="")
     propose_parser.add_argument("--sensitivity", default="local-private")

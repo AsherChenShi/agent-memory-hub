@@ -8,6 +8,7 @@ import datetime as dt
 import memory_runtime_lock as fcntl
 import hashlib
 import json
+import memory_security as security
 import os
 from pathlib import Path
 import re
@@ -98,6 +99,7 @@ def identifier(value):
 def clean_content(value):
     if not isinstance(value,str) or len(value.encode())>1_000_000:
         raise ValueError('event content must be a string of at most 1 MB')
+    security.validate_input("", value)
     # A conservative block, not a promise of general personal-data redaction.
     if scan_text(value,source='episode'):
         raise ValueError('sensitive-looking content refused; sanitize the source locally first')
@@ -187,9 +189,12 @@ def _normalize(rows,project,sensitivity,*,harvested=False,prior_calls=(),check_c
         content = (harvest_content(row['content']) if check_credentials else row['content']) if harvested else clean_content(row['content'])
         if not isinstance(content, str):
             raise ValueError('event content must be text')
+        if harvested:
+            security.validate_input("", content)
         event=dict(session_id=sid,event_id=eid,timestamp=timestamp,project=project,
                    kind=row['kind'],content=content,content_hash=digest(content),
                    sensitivity=sensitivity,scope='project')
+        event['trust_tier'] = security.T3
         if harvested:
             event['origin'] = HARVEST_ORIGIN
         if row['kind'] == 'system_prompt':
@@ -203,6 +208,7 @@ def _normalize(rows,project,sensitivity,*,harvested=False,prior_calls=(),check_c
             if row['kind']!='tool_result' or type(row['exit_code']) is not int:
                 raise ValueError('exit_code belongs to a tool_result and must be integer')
             event['exit_code']=row['exit_code']
+        event['risk_flags'] = security.risk_flags(security.metadata_text(event))
         normalized.append(event)
     if not normalized:
         raise ValueError('empty episode')
@@ -451,7 +457,13 @@ def import_episode(root,file,project,sensitivity='local-private',*,input_format=
         raise ValueError('normalized episode exceeds 8 MB')
     with vault_lock(root):
         if target.exists():
-            if target.read_text(encoding="utf-8")!=text:
+            existing = [json.loads(line) for line in target.read_text(encoding="utf-8").split('\n') if line]
+            # Before Phase 1, immutable imports did not have derived security metadata.
+            for prior in existing:
+                if 'trust_tier' not in prior:
+                    prior['risk_flags'] = security.risk_flags(security.metadata_text(prior))
+                    prior['trust_tier'] = security.T3
+            if existing != events:
                 raise ValueError('immutable session already exists with different content')
             return {'session_id':session,'events':len(events),'duplicate':True,'path':relative}
         private_write(target,text,overwrite=False)

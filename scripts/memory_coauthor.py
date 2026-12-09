@@ -13,6 +13,7 @@ import tempfile
 import urllib.request
 
 import memory_changes
+import memory_security as security
 import memory_conflicts
 import memory_inference
 import memory_tiers
@@ -646,8 +647,11 @@ def _proposal_result(root, mcp, proposal_id):
     path, meta, body = memory_tiers.read_pending(root, mcp, proposal_id)
     with closing(mcp.connect_db()) as conn:
         summary = _proposal_summary(conn, mcp, path, meta, body)
+    raw = path.read_bytes()
     return {"ok": True, "id": proposal_id, "proposal_id": proposal_id,
-            "path": path.relative_to(root).as_posix(), "revision": compute_revision(path.read_bytes()),
+            "path": path.relative_to(root).as_posix(), "revision": compute_revision(raw),
+            "revision_sha256": security.revision_sha256(raw.decode("utf-8")),
+            **{key: meta[key] for key in ("risk_flags", "requires_human_approval") if key in meta},
             **{key: meta.get(key) for key in ("title", "type", "project", "sensitivity", "status")},
             **summary, "draft": extract_editable_draft("proposal", meta, body)["draft"]}
 
@@ -679,9 +683,12 @@ def update_proposal(root, mcp, proposal_id, draft, *, if_revision):
             updated["summary"] = mcp.build_summary(validated["body"], limit=700)
         rendered = render_proposal_markdown(updated, validated["body"], body)
         _block_secrets(rendered)
+        security.scan_proposal(updated, validated["body"], preserve_flags=True)
+        # Keep the original bytes and revision for a no-op edit.
         markdown = mcp.markdown_with_frontmatter(updated, rendered)
         if markdown.encode("utf-8") != raw:
             updated["updated_at"] = mcp.now_iso()
+            updated["revision_sha256"] = security.revision_sha256(mcp.markdown_with_frontmatter(updated, rendered))
             markdown = mcp.markdown_with_frontmatter(updated, rendered)
         # Existing transaction machinery keeps the Markdown and derived index
         # recoverable if indexing fails after replacement.
@@ -715,6 +722,7 @@ def promote_capture(root, mcp, capture_id, draft, *, if_revision):
         if frontmatter is None:
             raise ValueError("capture requires existing Markdown frontmatter")
         arguments.update(source_trust=meta.get("source_trust") or "external", evidence_refs=[source_path],
+                         trust_tier=security.T2,
                          authority_level="external_source")
         # If interrupted before the link transaction began, reuse the pending
         # proposal produced for these exact capture bytes.

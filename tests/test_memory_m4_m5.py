@@ -34,6 +34,8 @@ class StalenessAndHealthTests(unittest.TestCase):
             shutil.copy2(ROOT / filename, self.root / filename)
         for path in (ROOT / 'scripts').glob('*.py'):
             shutil.copy2(path, self.root / 'scripts' / path.name)
+        hook = self.root / startup.ANTIGRAVITY_HOOK_SOURCE
+        shutil.copy2(ROOT / startup.ANTIGRAVITY_HOOK_SOURCE, hook)
         self.mcp = load('mcp_m4_m5', self.root / 'bin/agent-memory-mcp')
         self.today = dt.date.today().isoformat()
 

@@ -18,6 +18,7 @@ TYPE_TARGET_DIR = {
     "profile": "wiki/profiles",
     "pitfall": "wiki/pitfalls",
     "project_rule": "wiki/project-rules",
+    "rule": "wiki/project-rules",
 }
 
 

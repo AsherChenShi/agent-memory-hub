@@ -242,9 +242,15 @@ it never blocks or changes the write. Use `--no-similar` to skip it.
 ```bash
 agent-memory-cli proposals list                  # each item carries similar[]
 agent-memory-cli proposals approve <id>           # human approve; stamps approved_by=user
-agent-memory-cli proposals approve <id> --by codex:auto   # agent self-approve (Constrained Auto-Approve)
+agent-memory-cli proposals approve <id> --by codex:auto --expected-sha256 <hash>
 agent-memory-cli proposals reject <id> --reason "duplicate of wiki/..."
 ```
+
+The normalized `revision_sha256` comes from `propose-write` or `proposals list`.
+`--expected-sha256` optionally pins the reviewed revision. Existing
+`--if-revision` callers still pin the exact file bytes. Global, cross-project,
+rule, tainted, and flagged proposals require human approval.
+See [Security Architecture v2](security-architecture.md).
 
 `--by` records the approver identity in `approved_by` (default `user`). An agent
 that auto-approves under **Constrained Auto-Approve** (see `AGENTS.md`) MUST pass

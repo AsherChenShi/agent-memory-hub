@@ -39,6 +39,7 @@ ROTATION_LOG = ROOT / "logs" / "secret-rotation.ndjson"
 sys.path.insert(0, str(ROOT / "scripts"))
 import secret_backend as sb  # noqa: E402
 import memory_changes
+import memory_security as security
 import memory_feedback
 import memory_coauthor
 import memory_conflicts
@@ -344,6 +345,8 @@ def proposals_list(args: argparse.Namespace) -> int:
                     "proposed_by": meta.get("proposed_by"),
                     "created_at": meta.get("created_at"),
                     "age_days": _age_days(meta),
+                    "revision_sha256": security.revision_sha256(path.read_text(encoding="utf-8")),
+                    **{key: meta[key] for key in ("risk_flags", "requires_human_approval") if key in meta},
                     "tier": memory_tiers.proposal_tier(conn, mcp, meta, body, governance_pool, conflicts=conflicts),
                     "distinct_root_evidence_count": len(provenance.resolve(meta)),
                 }
@@ -376,8 +379,12 @@ def proposals_approve(args: argparse.Namespace) -> int:
     except TombstoneBlocked as exc:
         _print({"error": exc.details["code"], **exc.details})
         return 1
+    except security.ApprovalError as exc:
+        _print({"error": str(exc)})
+        return 1
     except ValueError as exc:
-        if getattr(args, "if_revision", None) is None:
+        if (getattr(args, "if_revision", None) is None and getattr(args, "expected_sha256", None) is None
+                and not security.is_auto(getattr(args, "by", None))):
             raise
         _print({"error": str(exc)})
         return 1
@@ -386,7 +393,8 @@ def proposals_approve(args: argparse.Namespace) -> int:
 def _proposals_approve(args: argparse.Namespace) -> int:
     mcp = _mcp()
     revision = getattr(args, "if_revision", None)
-    path = _find_proposal(args.id, getattr(args, "exact", False) or revision is not None)
+    expected = getattr(args, "expected_sha256", None)
+    path = _find_proposal(args.id, getattr(args, "exact", False) or revision is not None or expected is not None)
     if not path:
         _print({"error": "not_found", "id": args.id})
         return 1
@@ -396,7 +404,10 @@ def _proposals_approve(args: argparse.Namespace) -> int:
         memory_coauthor.check_revision(raw, revision)
         meta, body = mcp.split_frontmatter(raw.decode("utf-8").replace("\r\n", "\n"))
     else:
-        meta, body = mcp.split_frontmatter(path.read_text(encoding="utf-8"))
+        raw = path.read_text(encoding="utf-8")
+        if expected is not None:
+            security.check_revision(raw, expected)
+        meta, body = mcp.split_frontmatter(raw)
     if getattr(args, "exact", False) and meta.get("status") != "proposed":
         _print({"error": "not_pending", "id": args.id})
         return 1
@@ -421,7 +432,7 @@ def _proposals_approve(args: argparse.Namespace) -> int:
         memory_coauthor.check_revision(path.read_bytes(), revision)
     result = memory_changes.approve(
         ROOT, mcp, path, meta, body, target_dir, getattr(args, "by", None) or "user",
-        override_tombstone=getattr(args, "override_tombstone", False),
+        override_tombstone=getattr(args, "override_tombstone", False), expected_sha256=expected,
     )
     result["similar"] = similar
     _print(result)
@@ -1040,6 +1051,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_app = psub.add_parser("approve", help="Approve a proposal into the canonical wiki")
     p_app.add_argument("id")
     p_app.add_argument("--if-revision", help="Approve only the exact saved proposal revision")
+    p_app.add_argument("--expected-sha256", help="Require the current normalized revision_sha256")
     p_app.add_argument("--override-tombstone", action="store_true", help="Explicitly override a rejection or recall")
     p_app.add_argument("--target", help="Target dir relative to repo root (default: by type)")
     p_app.add_argument("--by", default="user",

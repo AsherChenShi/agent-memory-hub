@@ -132,8 +132,8 @@ from pathlib import Path
 
 assert sys.argv[1] == 'context-pack'
 assert sys.argv[2].startswith('--task=')
-assert sys.argv[3:8] == ['--agent', 'workbuddy', '--budget-tokens', '2500', '--no-record-log']
-assert not sys.argv[8:] or sys.argv[8].startswith('--cwd=')
+assert sys.argv[3:10] == ['--agent', 'workbuddy', '--budget-tokens', '2500', '--no-record-log', '--mode', 'auto_recall']
+assert not sys.argv[10:] or sys.argv[10].startswith('--cwd=')
 with Path(os.environ['BUDDY_TEST_CALLS']).open('a') as calls:
     calls.write('called\\n')
 if os.environ.get('BUDDY_TEST_TIMEOUT'):
@@ -151,7 +151,7 @@ print(os.environ["BUDDY_TEST_PACK"])
     def hook(self, prompt='example', source_ids=None, content='A memory pack', **overrides):
         payload = {'session_id': 'sample-session', 'cwd': str(self.home), 'prompt': prompt,
                    'hook_event_name': 'UserPromptSubmit', **overrides}
-        env = dict(self.env, BUDDY_TEST_PACK=json.dumps({'content': content, 'source_ids': source_ids or []}))
+        env = dict(self.env, BUDDY_TEST_PACK=json.dumps({'mode': 'auto_recall', 'content': content, 'source_ids': source_ids or []}))
         return self.invoke(json.dumps(payload), env)
 
     def invoke(self, payload, env=None):

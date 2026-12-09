@@ -32,7 +32,7 @@ class MemoryInitTests(unittest.TestCase):
             (self.root / directory).mkdir(parents=True)
         for relative in ('.gitignore', 'agents/registry.md', 'profile/preferences.md',
                          'bin/agent-memory-cli', 'bin/agent-memory-mcp', 'scripts/hooks/pre-commit',
-                         startup.WORKBUDDY_HOOK_SOURCE, 'secrets/refs.yaml'):
+                         startup.WORKBUDDY_HOOK_SOURCE, startup.ANTIGRAVITY_HOOK_SOURCE, 'secrets/refs.yaml'):
             dest = self.root / relative
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(foundation.ROOT / relative, dest)

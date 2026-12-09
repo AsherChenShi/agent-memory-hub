@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    .node-box {
+      cursor: pointer;
+      transition: opacity 0.15s ease, stroke-width 0.15s ease;
+    }
+    .node-box:hover rect {
+      stroke-width: 2;
+    }
+    .node-selected rect {
+      stroke-width: 2.2;
+    }
+    @keyframes dashFlow {
+      to { stroke-dashoffset: -16; }
+    }
+    .flow-animated {
+      stroke-dasharray: 5 3;
+      animation: dashFlow 0.9s linear infinite;
+    }
+  </style>
+</head>
+<body class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0">
+  <div class="py-1 space-y-2.5">
+    <!-- Top Controls Bar -->
+    <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)] text-xs">
+      <div class="flex items-center gap-1" role="tablist">
+        <button id="tab-flow" type="button"
+          class="px-2.5 py-1 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)] transition-colors">
+          数据流与攻防路径 (v2)
+        </button>
+        <button id="tab-arch" type="button"
+          class="px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--card)] transition-colors">
+          四层防御架构 (分舱版)
+        </button>
+      </div>
+      <div id="mode-controls" class="flex items-center gap-1.5">
+        <span class="text-[var(--muted-foreground)]">视图：</span>
+        <button id="mode-normal" type="button"
+          class="px-2 py-0.5 rounded border border-[var(--primary)] text-[var(--primary)] font-medium transition-colors">
+          正常流转 + 蒸馏
+        </button>
+        <button id="mode-attack" type="button"
+          class="px-2 py-0.5 rounded border border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors">
+          模拟：网页注入拦截
+        </button>
+      </div>
+    </div>
+
+    <!-- View 1: Data Flow SVG -->
+    <div id="view-flow" class="w-full">
+      <svg id="svg-flow" viewBox="0 0 880 262" class="w-full h-auto block select-none" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--muted-foreground)" />
+          </marker>
+          <marker id="arr-primary" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--primary)" />
+          </marker>
+          <marker id="arr-error" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--error)" />
+          </marker>
+          <marker id="arr-success" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--success)" />
+          </marker>
+          <marker id="arr-warning" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--warning)" />
+          </marker>
+        </defs>
+
+        <!-- Zone Background Panels -->
+        <rect x="6" y="6" width="140" height="184" rx="8" fill="var(--card)" fill-opacity="0.35" stroke="var(--card-border)" stroke-dasharray="3 3" />
+        <text x="15" y="21" font-size="11" fill="var(--muted-foreground)" font-weight="600">输入面 (Untrusted)</text>
+
+        <rect x="158" y="6" width="368" height="184" rx="8" fill="var(--card)" fill-opacity="0.35" stroke="var(--card-border)" stroke-dasharray="3 3" />
+        <text x="168" y="21" font-size="11" fill="var(--muted-foreground)" font-weight="600">服务端治理与信任边界 (~/agent-memory)</text>
+
+        <rect x="538" y="6" width="336" height="184" rx="8" fill="var(--card)" fill-opacity="0.35" stroke="var(--card-border)" stroke-dasharray="3 3" />
+        <text x="548" y="21" font-size="11" fill="var(--muted-foreground)" font-weight="600">召回分舱与模型上下文</text>
+
+        <!-- Edges -->
+        <!-- Local propose -> Gate 1 -->
+        <path id="edge-local-g1" d="M 136 58 L 166 68" fill="none" stroke="var(--primary)" stroke-width="1.6" marker-end="url(#arr-primary)" />
+        <!-- Zone B -> Gate 1 -->
+        <path id="edge-ext-g1" d="M 136 128 L 166 98" fill="none" stroke="var(--muted-foreground)" stroke-width="1.6" marker-end="url(#arr-muted)" />
+
+        <!-- Gate 1 -> Quarantine -->
+        <path id="edge-g1-quarantine" d="M 241 120 L 241 142" fill="none" stroke="var(--warning)" stroke-width="1.5" marker-end="url(#arr-warning)" />
+        <!-- Gate 1 -> Gate 2 -->
+        <path id="edge-g1-g2" d="M 314 79 L 346 79" fill="none" stroke="var(--primary)" stroke-width="1.6" marker-end="url(#arr-primary)" />
+
+        <!-- Gate 2 -> wiki/ -->
+        <path id="edge-g2-store" d="M 430 120 L 430 142" fill="none" stroke="var(--success)" stroke-width="1.5" marker-end="url(#arr-success)" />
+        <!-- Gate 2 -> Gate 3 (T0/T1 body recall) -->
+        <path id="edge-g2-g3" d="M 512 79 L 546 79" fill="none" stroke="var(--primary)" stroke-width="1.6" marker-end="url(#arr-primary)" />
+
+        <!-- sources/ (T3) -> Gate 3 (Reference Stub only) -->
+        <path id="edge-t3-g3" d="M 637 144 L 637 126" fill="none" stroke="var(--warning)" stroke-width="1.5" stroke-dasharray="3 2" marker-end="url(#arr-warning)" />
+        <text x="643" y="138" font-size="10" fill="var(--warning)">仅推目录指针 / 按需 get</text>
+
+        <!-- sources/ (T3) -> wiki/ (T1) Distillation -->
+        <path id="edge-t3-distill" d="M 548 162 L 514 162" fill="none" stroke="var(--primary)" stroke-width="1.5" stroke-dasharray="3 2" marker-end="url(#arr-primary)" />
+        <text x="531" y="156" text-anchor="middle" font-size="10" fill="var(--primary)">蒸馏</text>
+
+        <!-- Gate 3 -> LLM -->
+        <path id="edge-g3-llm" d="M 726 79 L 758 79" fill="none" stroke="var(--success)" stroke-width="1.6" marker-end="url(#arr-success)" />
+
+        <!-- Feedback Loop (Bottom) -->
+        <path id="edge-fb-1" d="M 812 118 L 812 228 L 580 228" fill="none" stroke="var(--muted-foreground)" stroke-width="1.4" marker-end="url(#arr-muted)" />
+        <path id="edge-fb-2" d="M 430 204 L 430 182" fill="none" stroke="var(--muted-foreground)" stroke-width="1.4" marker-end="url(#arr-muted)" />
+
+        <!-- Node: Local Session -->
+        <g class="node-box" data-node="input_local">
+          <rect x="14" y="34" width="122" height="48" rx="6" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" />
+          <text x="75" y="54" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">Agent 会话提案</text>
+          <text x="75" y="70" text-anchor="middle" font-size="11" fill="var(--muted-foreground)">propose_write</text>
+        </g>
+
+        <!-- Node: External Zone B -->
+        <g class="node-box" data-node="input_ext">
+          <rect id="rect-input-ext" x="14" y="102" width="122" height="54" rx="6" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" />
+          <text x="75" y="124" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">外部网页 / Zone B</text>
+          <text x="75" y="141" text-anchor="middle" font-size="11" fill="var(--muted-foreground)">capture / import</text>
+        </g>
+
+        <!-- Node: Gate 1 Sanitizer -->
+        <g class="node-box node-selected" data-node="gate1">
+          <rect id="rect-gate1" x="168" y="38" width="146" height="82" rx="6" fill="var(--card)" stroke="var(--primary)" stroke-width="2" />
+          <text x="241" y="57" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">① 写入清洗与溯源</text>
+          <text x="241" y="74" text-anchor="middle" font-size="11" fill="var(--muted-foreground)">硬拒极窄 · 可疑转人审</text>
+          <text x="241" y="90" text-anchor="middle" font-size="11" fill="var(--muted-foreground)">服务端固化 T0~T3</text>
+          <text x="241" y="107" text-anchor="middle" font-size="11" fill="var(--primary)">memory_security.py</text>
+        </g>
+
+        <!-- Node: Quarantine -->
+        <g class="node-box" data-node="quarantine">
+          <rect id="rect-quarantine" x="168" y="144" width="146" height="36" rx="5" fill="var(--card)" stroke="var(--warning)" stroke-width="1.4" />
+          <text x="241" y="160" text-anchor="middle" font-size="11" font-weight="600" fill="var(--warning)">隐写硬拒 / 可疑隔离</text>
+          <text x="241" y="174" text-anchor="middle" font-size="10" fill="var(--muted-foreground)">合法笔记经人审可放行</text>
+        </g>
+
+        <!-- Node: Gate 2 Approval -->
+        <g class="node-box" data-node="gate2">
+          <rect id="rect-gate2" x="348" y="38" width="164" height="82" rx="6" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" />
+          <text x="430" y="57" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">② 强审批闸门</text>
+          <text x="430" y="74" text-anchor="middle" font-size="11" fill="var(--muted-foreground)">校验 --expected-sha256</text>
+          <text x="430" y="90" text-anchor="middle" font-size="11" fill="var(--muted-foreground)">高危/global/T2 禁 auto</text>
+          <text x="430" y="107" text-anchor="middle" font-size="11" fill="var(--primary)">agent-memory-cli</text>
+        </g>
+
+        <!-- Node: Wiki Storage -->
+        <g class="node-box" data-node="storage_wiki">
+          <rect x="348" y="144" width="164" height="36" rx="5" fill="var(--card)" stroke="var(--success)" stroke-width="1.4" />
+          <text x="430" y="160" text-anchor="middle" font-size="11" font-weight="600" fill="var(--success)">wiki/ (T0 规则 / T1 记忆)</text>
+          <text x="430" y="174" text-anchor="middle" font-size="10" fill="var(--muted-foreground)">参与正文自动召回</text>
+        </g>
+
+        <!-- Node: Gate 3 Dual-Envelope Recall -->
+        <g class="node-box" data-node="gate3">
+          <rect id="rect-gate3" x="548" y="36" width="178" height="88" rx="6" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" />
+          <text x="637" y="55" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">③ 分舱召回与精准转义</text>
+          <text x="637" y="72" text-anchor="middle" font-size="11" fill="var(--muted-foreground)">T0 规则舱 ｜ T1 Data-Only 舱</text>
+          <text x="637" y="88" text-anchor="middle" font-size="11" fill="var(--muted-foreground)">Nonce 边界(无损保留代码)</text>
+          <text x="637" y="105" text-anchor="middle" font-size="11" fill="var(--primary)">auto_recall.py / MCP</text>
+        </g>
+
+        <!-- Node: Zone B Storage -->
+        <g class="node-box" data-node="storage_zoneb">
+          <rect id="rect-zoneb" x="548" y="144" width="178" height="36" rx="5" fill="var(--card)" stroke="var(--warning)" stroke-width="1.4" />
+          <text x="637" y="160" text-anchor="middle" font-size="11" font-weight="600" fill="var(--warning)">sources/ (T3 Zone B 原文)</text>
+          <text x="637" y="174" text-anchor="middle" font-size="10" fill="var(--muted-foreground)">指针召回 · 提炼后升 T1</text>
+        </g>
+
+        <!-- Node: LLM Context -->
+        <g class="node-box" data-node="llm">
+          <rect x="760" y="44" width="104" height="74" rx="6" fill="var(--card)" stroke="var(--success)" stroke-width="1.5" />
+          <text x="812" y="75" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">LLM 上下文</text>
+          <text x="812" y="94" text-anchor="middle" font-size="11" fill="var(--muted-foreground)">规则/数据分舱</text>
+        </g>
+
+        <!-- Node: Gate 4 Feedback -->
+        <g class="node-box" data-node="gate4">
+          <rect x="348" y="204" width="230" height="46" rx="6" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" />
+          <text x="463" y="223" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">④ 反馈票据鉴权 (recall_id)</text>
+          <text x="463" y="240" text-anchor="middle" font-size="11" fill="var(--muted-foreground)">验票 + 限频 + T0 规则防静默降权</text>
+        </g>
+
+        <!-- Attack Callout Badges -->
+        <g id="attack-badges" opacity="0" pointer-events="none">
+          <rect x="198" y="21" width="86" height="17" rx="8.5" fill="var(--error)" />
+          <text x="241" y="33" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--primary-foreground)">拦截点 1</text>
+
+          <rect x="387" y="21" width="86" height="17" rx="8.5" fill="var(--error)" />
+          <text x="430" y="33" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--primary-foreground)">拦截点 2</text>
+
+          <rect x="594" y="19" width="86" height="17" rx="8.5" fill="var(--error)" />
+          <text x="637" y="31" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--primary-foreground)">拦截点 3</text>
+        </g>
+      </svg>
+    </div>
+
+    <!-- View 2: 4-Layer Architecture SVG -->
+    <div id="view-arch" class="w-full hidden">
+      <svg viewBox="0 0 880 262" class="w-full h-auto block select-none" xmlns="http://www.w3.org/2000/svg">
+        <!-- Layer 4 -->
+        <g class="node-box" data-node="gate3">
+          <rect x="10" y="8" width="860" height="56" rx="6" fill="var(--card)" stroke="var(--primary)" stroke-width="1.5" />
+          <text x="24" y="30" font-size="12" font-weight="600" fill="var(--primary)">Layer 4 · 分舱召回与上下文边界（零代码损坏）</text>
+          <text x="24" y="49" font-size="11" fill="var(--muted-foreground)">auto_recall.py (Hook) · agent-memory-mcp (context_pack / get)</text>
+          <rect x="372" y="18" width="152" height="36" rx="4" fill="var(--background)" stroke="var(--success)" />
+          <text x="448" y="34" text-anchor="middle" font-size="11" font-weight="600" fill="var(--success)">T0 规则舱</text>
+          <text x="448" y="48" text-anchor="middle" font-size="10" fill="var(--muted-foreground)">允许遵从工作流偏好</text>
+
+          <rect x="534" y="18" width="160" height="36" rx="4" fill="var(--background)" stroke="var(--primary)" />
+          <text x="614" y="34" text-anchor="middle" font-size="11" font-weight="600" fill="var(--primary)">T1/T3 Data-Only 舱</text>
+          <text x="614" y="48" text-anchor="middle" font-size="10" fill="var(--muted-foreground)">T1 正文 + T3 目录指针</text>
+
+          <rect x="704" y="18" width="152" height="36" rx="4" fill="var(--background)" stroke="var(--card-border)" />
+          <text x="780" y="34" text-anchor="middle" font-size="11" fill="var(--foreground)">Nonce 精准转义</text>
+          <text x="780" y="48" text-anchor="middle" font-size="10" fill="var(--muted-foreground)">保留 =&gt; / List&lt;T&gt;</text>
+        </g>
+
+        <!-- Layer 3 -->
+        <g class="node-box" data-node="gate2">
+          <rect x="10" y="72" width="860" height="54" rx="6" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" />
+          <text x="24" y="94" font-size="12" font-weight="600" fill="var(--foreground)">Layer 3 · 强审批闸门与反馈票据鉴权</text>
+          <text x="24" y="112" font-size="11" fill="var(--muted-foreground)">agent-memory-cli · memory_feedback.py · Web Hub</text>
+          <rect x="372" y="82" width="152" height="34" rx="4" fill="var(--background)" stroke="var(--card-border)" />
+          <text x="448" y="103" text-anchor="middle" font-size="11" fill="var(--foreground)">--expected-sha256</text>
+          <rect x="534" y="82" width="160" height="34" rx="4" fill="var(--background)" stroke="var(--card-border)" />
+          <text x="614" y="103" text-anchor="middle" font-size="11" fill="var(--foreground)">高危/global 强制 TTY</text>
+          <rect x="704" y="82" width="152" height="34" rx="4" fill="var(--background)" stroke="var(--card-border)" />
+          <text x="780" y="103" text-anchor="middle" font-size="11" fill="var(--foreground)">recall_id 验票 + T0 保护</text>
+        </g>
+
+        <!-- Layer 2 -->
+        <g class="node-box" data-node="storage_zoneb">
+          <rect x="10" y="134" width="860" height="56" rx="6" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" />
+          <text x="24" y="156" font-size="12" font-weight="600" fill="var(--foreground)">Layer 2 · 服务端溯源与四级信任分区</text>
+          <text x="24" y="175" font-size="11" fill="var(--muted-foreground)">provenance 不可客户端自报 · 支持 T3→T1 蒸馏升级</text>
+          <rect x="282" y="144" width="136" height="36" rx="4" fill="var(--background)" stroke="var(--success)" />
+          <text x="350" y="160" text-anchor="middle" font-size="11" font-weight="600" fill="var(--success)">T0 人工核心规则</text>
+          <text x="350" y="174" text-anchor="middle" font-size="10" fill="var(--muted-foreground)">wiki/ · 规则舱召回</text>
+
+          <rect x="428" y="144" width="136" height="36" rx="4" fill="var(--background)" stroke="var(--primary)" />
+          <text x="496" y="160" text-anchor="middle" font-size="11" font-weight="600" fill="var(--primary)">T1 治理/蒸馏记忆</text>
+          <text x="496" y="174" text-anchor="middle" font-size="10" fill="var(--muted-foreground)">wiki/ · 数据舱召回</text>
+
+          <rect x="574" y="144" width="136" height="36" rx="4" fill="var(--background)" stroke="var(--warning)" />
+          <text x="642" y="160" text-anchor="middle" font-size="11" font-weight="600" fill="var(--warning)">T2 受污染/隔离</text>
+          <text x="642" y="174" text-anchor="middle" font-size="10" fill="var(--muted-foreground)">禁 auto · 需人审</text>
+
+          <rect x="720" y="144" width="136" height="36" rx="4" fill="var(--background)" stroke="var(--error)" />
+          <text x="788" y="160" text-anchor="middle" font-size="11" font-weight="600" fill="var(--error)">T3 Zone B 原文</text>
+          <text x="788" y="174" text-anchor="middle" font-size="10" fill="var(--muted-foreground)">仅推指针 · 按需 get</text>
+        </g>
+
+        <!-- Layer 1 -->
+        <g class="node-box" data-node="gate1">
+          <rect x="10" y="198" width="860" height="54" rx="6" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" />
+          <text x="24" y="220" font-size="12" font-weight="600" fill="var(--foreground)">Layer 1 · 写入清洗与扫描引擎（&lt; 5ms 本地零 LLM 开销）</text>
+          <text x="24" y="238" font-size="11" fill="var(--muted-foreground)">scripts/memory_security.py（统一前置网关）</text>
+          <rect x="372" y="208" width="152" height="34" rx="4" fill="var(--background)" stroke="var(--card-border)" />
+          <text x="448" y="229" text-anchor="middle" font-size="11" fill="var(--foreground)">隐写/Bidi 极窄硬拒</text>
+          <rect x="534" y="208" width="160" height="34" rx="4" fill="var(--background)" stroke="var(--card-border)" />
+          <text x="614" y="229" text-anchor="middle" font-size="11" fill="var(--foreground)">可疑注入打标转人审</text>
+          <rect x="704" y="208" width="152" height="34" rx="4" fill="var(--background)" stroke="var(--card-border)" />
+          <text x="780" y="229" text-anchor="middle" font-size="11" fill="var(--foreground)">Git Root 项目强绑定</text>
+        </g>
+      </svg>
+    </div>
+
+    <!-- Bottom Interactive Inspector Strip -->
+    <div id="inspector" class="pt-2 border-t border-[var(--card-border)] flex items-start justify-between gap-3 text-xs">
+      <div class="space-y-0.5 min-w-0">
+        <div class="flex items-center gap-2">
+          <span id="insp-title" class="font-semibold text-[var(--foreground)]">① 写入清洗与溯源（点击任意节点查看详情）</span>
+          <span id="insp-phase" class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--primary)] font-mono">Phase 1 + 2</span>
+        </div>
+        <p id="insp-desc" class="text-[var(--muted-foreground)] leading-relaxed">
+          硬拒范围极窄（仅拦 Unicode Tag 隐写/恶意 Bidi）；合法技术笔记中出现敏感命令或疑似注入不丢弃，仅打 risk_flags 进隔离态禁 auto，人工确认一次即放行。
+        </p>
+      </div>
+      <div id="insp-file" class="shrink-0 font-mono text-[var(--muted-foreground)] bg-[var(--card)] px-2 py-1 rounded border border-[var(--card-border)]">
+        scripts/memory_security.py
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const DETAILS = {
+      input_local: {
+        title: "Agent 会话提案 (propose_write)",
+        phase: "入口面",
+        file: "bin/agent-memory-mcp",
+        desc: "来自 Antigravity / Codex / Gemini CLI 的提案。若会话曾读取过不可信外部网页或 Zone B，服务端自动标记 tainted 并降级为 T2，防止间接注入偷渡入库。"
+      },
+      input_ext: {
+        title: "外部网页 / Zone B 抓取与导入",
+        phase: "高危入口",
+        file: "scripts/memory_episodes.py",
+        desc: "网页剪藏与外部导入默认定级为 T3_EXTERNAL_RAW 存入 sources/。自动召回仅暴露清洗后的目录指针，不注入原文，兼顾安全与知识可见性。"
+      },
+      gate1: {
+        title: "① 写入清洗与溯源引擎（< 5ms 零 LLM 开销）",
+        phase: "Phase 1 + 2",
+        file: "scripts/memory_security.py",
+        desc: "硬拒范围极窄（仅拦 Unicode Tag 隐写/恶意 Bidi）；合法技术笔记中出现敏感命令或疑似注入不丢弃，仅打 risk_flags 进隔离态禁 auto，人工确认一次即放行。"
+      },
+      quarantine: {
+        title: "隐写硬拒 / 可疑隔离区 (quarantined)",
+        phase: "Phase 1",
+        file: "proposals/quarantined/",
+        desc: "防止误杀正常开发笔记（如 danger-full-access 用法）：命中可疑特征的提案保留完整内容但禁止 --by *:auto，经用户人工确认后正常升级入库。"
+      },
+      gate2: {
+        title: "② 强审批闸门 (Cryptographic Gate)",
+        phase: "Phase 1",
+        file: "bin/agent-memory-cli",
+        desc: "执行 --by *:auto 必须传 --expected-sha256 防掉包；涉及 global 作用域、rule 类型、T2 受污染提案或带 risk_flags，服务端直接拒绝 auto，强制 /dev/tty 人工确认。"
+      },
+      storage_wiki: {
+        title: "wiki/ (T0 人工规则 / T1 治理与蒸馏记忆)",
+        phase: "Phase 2",
+        file: "wiki/",
+        desc: "存放高信任度沉淀知识。T0 进入规则舱可作为工作流偏好遵从；T1（含从 Zone B 蒸馏提炼的精华）进入 Data-Only 数据舱参与正文自动召回。"
+      },
+      storage_zoneb: {
+        title: "sources/ (T3 Zone B 双通道：指针召回 + 蒸馏升级)",
+        phase: "Phase 2",
+        file: "sources/",
+        desc: "通道 A：自动召回仅推清洗后的极简目录指针（id + 短标题 + 域名），按需用 memory.get 沙箱读取原文；通道 B：高价值资料提炼摘要经审批升级为 wiki/ T1。"
+      },
+      gate3: {
+        title: "③ 分舱召回与 Nonce 精准转义",
+        phase: "Phase 1",
+        file: "hooks/auto_recall.py",
+        desc: "按信任级分舱（T0 规则舱 vs T1/T3 Data-Only 舱）；采用随机 Nonce 边界，仅精准转义破坏外层边界的闭合标签，无损保留正文代码里的 =>、List<T> 与 HTML。"
+      },
+      llm: {
+        title: "LLM 运行时上下文",
+        phase: "消费端",
+        file: "PreInvocation / MCP",
+        desc: "既能准确遵循你的 T0 个人工作流规则，又能看到 Zone B 目录线索不丢知识，同时将所有历史记忆与外部资料锁死在 Data-Only 安全边界内。"
+      },
+      gate4: {
+        title: "④ 反馈票据鉴权 (防排序投毒)",
+        phase: "Phase 2",
+        file: "scripts/memory_feedback.py",
+        desc: "memory.feedback 必须携带本次 context_pack 签发的有效 recall_id 才计分；结合限频封顶，T0 核心规则收到负面反馈仅触发过期复核提醒，不被静默降权。"
+      }
+    };
+
+    const tabFlow = document.getElementById("tab-flow");
+    const tabArch = document.getElementById("tab-arch");
+    const viewFlow = document.getElementById("view-flow");
+    const viewArch = document.getElementById("view-arch");
+    const modeControls = document.getElementById("mode-controls");
+    const btnNormal = document.getElementById("mode-normal");
+    const btnAttack = document.getElementById("mode-attack");
+
+    function selectNode(key) {
+      const info = DETAILS[key];
+      if (!info) return;
+      document.getElementById("insp-title").textContent = info.title;
+      document.getElementById("insp-phase").textContent = info.phase;
+      document.getElementById("insp-desc").textContent = info.desc;
+      document.getElementById("insp-file").textContent = info.file;
+
+      document.querySelectorAll(".node-box").forEach(el => {
+        el.classList.toggle("node-selected", el.dataset.node === key);
+      });
+    }
+
+    document.querySelectorAll(".node-box").forEach(el => {
+      el.addEventListener("click", () => selectNode(el.dataset.node));
+    });
+
+    function setTab(tab) {
+      const isFlow = tab === "flow";
+      viewFlow.classList.toggle("hidden", !isFlow);
+      viewArch.classList.toggle("hidden", isFlow);
+      modeControls.classList.toggle("hidden", !isFlow);
+
+      tabFlow.className = isFlow
+        ? "px-2.5 py-1 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)] transition-colors"
+        : "px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--card)] transition-colors";
+      tabArch.className = !isFlow
+        ? "px-2.5 py-1 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)] transition-colors"
+        : "px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--card)] transition-colors";
+    }
+
+    function setAttackMode(isAttack) {
+      btnNormal.className = !isAttack
+        ? "px-2 py-0.5 rounded border border-[var(--primary)] text-[var(--primary)] font-medium transition-colors"
+        : "px-2 py-0.5 rounded border border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors";
+      btnAttack.className = isAttack
+        ? "px-2 py-0.5 rounded border border-[var(--error)] text-[var(--error)] font-medium transition-colors"
+        : "px-2 py-0.5 rounded border border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors";
+
+      const edgeExtG1 = document.getElementById("edge-ext-g1");
+      const edgeG1Q = document.getElementById("edge-g1-quarantine");
+      const edgeG1G2 = document.getElementById("edge-g1-g2");
+      const edgeG2G3 = document.getElementById("edge-g2-g3");
+      const badges = document.getElementById("attack-badges");
+      const rectExt = document.getElementById("rect-input-ext");
+
+      if (isAttack) {
+        edgeExtG1.setAttribute("stroke", "var(--error)");
+        edgeExtG1.setAttribute("marker-end", "url(#arr-error)");
+        edgeExtG1.classList.add("flow-animated");
+
+        edgeG1Q.setAttribute("stroke", "var(--error)");
+        edgeG1Q.setAttribute("marker-end", "url(#arr-error)");
+        edgeG1Q.classList.add("flow-animated");
+
+        edgeG1G2.setAttribute("stroke", "var(--error)");
+        edgeG1G2.setAttribute("marker-end", "url(#arr-error)");
+        edgeG1G2.setAttribute("stroke-dasharray", "3 4");
+
+        edgeG2G3.setAttribute("stroke", "var(--error)");
+        edgeG2G3.setAttribute("marker-end", "url(#arr-error)");
+        edgeG2G3.setAttribute("stroke-dasharray", "3 4");
+
+        rectExt.setAttribute("stroke", "var(--error)");
+        badges.setAttribute("opacity", "1");
+        selectNode("storage_zoneb");
+      } else {
+        edgeExtG1.setAttribute("stroke", "var(--muted-foreground)");
+        edgeExtG1.setAttribute("marker-end", "url(#arr-muted)");
+        edgeExtG1.classList.remove("flow-animated");
+
+        edgeG1Q.setAttribute("stroke", "var(--warning)");
+        edgeG1Q.setAttribute("marker-end", "url(#arr-warning)");
+        edgeG1Q.classList.remove("flow-animated");
+
+        edgeG1G2.setAttribute("stroke", "var(--primary)");
+        edgeG1G2.setAttribute("marker-end", "url(#arr-primary)");
+        edgeG1G2.removeAttribute("stroke-dasharray");
+
+        edgeG2G3.setAttribute("stroke", "var(--primary)");
+        edgeG2G3.setAttribute("marker-end", "url(#arr-primary)");
+        edgeG2G3.removeAttribute("stroke-dasharray");
+
+        rectExt.setAttribute("stroke", "var(--border)");
+        badges.setAttribute("opacity", "0");
+        selectNode("gate1");
+      }
+    }
+
+    tabFlow.addEventListener("click", () => setTab("flow"));
+    tabArch.addEventListener("click", () => setTab("arch"));
+    btnNormal.addEventListener("click", () => setAttackMode(false));
+    btnAttack.addEventListener("click", () => setAttackMode(true));
+  </script>
+</body>
+</html>

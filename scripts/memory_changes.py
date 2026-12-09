@@ -8,6 +8,7 @@ import secrets
 import sys
 import memory_feedback
 import memory_semantics
+import memory_security as security
 from memory_conflicts import DISMISSALS, conflict_target, dismissals, governing_rule, topic_metadata
 from memory_episodes import LEVELS, clean_content, digest, get_event, private_write, safe_path
 from memory_provenance import RootProvenance
@@ -282,8 +283,28 @@ def adjudicate(root, mcp, group, action, keep, reason):
     return {"ok": True, "action": action, "transaction": transaction}
 
 
-def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=False):
+def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=False, expected_sha256=None):
     """Apply one reviewed proposal. Caller serializes via vault_lock()."""
+    raw = proposal.read_bytes()
+    current = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    current_meta, current_body = mcp.split_frontmatter(current)
+    if current_meta != meta or current_body.rstrip() != body.rstrip():
+        raise security.ApprovalError("REVISION_CONFLICT: proposal changed during review")
+    if expected_sha256 is not None:
+        security.check_revision(current, expected_sha256)
+    checked = security.scan_pending(meta, current_body)
+    if security.is_auto(by):
+        reasons = security.evaluate_auto_approve_policy(checked)
+        if meta.get("status") != "proposed" or meta.get("id") != proposal.stem:
+            reasons.append("not_pending")
+        if reasons:
+            raise security.ApprovalError(
+                f"Human approval required ({', '.join(reasons)}). "
+                "Review the proposal in a terminal without :auto or use the Web Hub."
+            )
+        if meta.get("revision_sha256"):
+            security.check_revision(current, meta["revision_sha256"])
+    meta, body = checked, current_body
     clean_content(body)
     clean_content(meta.get('title',''))
     topic = topic_metadata(meta).get("topic_key")
@@ -363,6 +384,13 @@ def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=Fal
         changes[relative]={'before':before,'after':mcp.markdown_with_frontmatter(old,old_body)}
     approved=dict(meta,status='recalled' if operation=='retract' else 'active',approved_by=by,
                   approved_at=today,updated_at=today)
+    approved.pop("revision_sha256", None)
+    approved["approved_revision_sha256"] = security.revision_sha256(current)
+    if security.from_external(meta):
+        approved["derived_trust_tier"] = meta.get("trust_tier") or security.T2
+    approved["trust_tier"] = security.T1
+    if operation != "retract":
+        approved["trust_tier"] = security.trust_tier(dict(approved, path=destination, access="allow"))
     approved.setdefault('last_validated_at',None)
     approved.setdefault('verification_kind','legacy_unchecked')
     if targets:
@@ -378,7 +406,7 @@ def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=Fal
             approved.pop(field, None)
         approved.update(semantics)
         changes[destination]={'before':None,'after':mcp.markdown_with_frontmatter(approved,body)}
-    before = proposal.read_bytes().decode("utf-8") if conflict_resolution else proposal.read_text(encoding="utf-8")
+    before = raw.decode("utf-8") if conflict_resolution else current
     changes[source]={'before':before,'after':None}
     resolution = dict(approved_by=by, approved_at=today, successor=successor_id) if conflict_resolution else None
     if operation == "retract":
@@ -391,6 +419,8 @@ def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=Fal
     feedback = memory_feedback.lineage(mcp, meta, targets, meta["id"], operation)
     if operation in {"supersede", "retract"}:
         feedback += memory_feedback.corrections(root, targets, operation, successor_id)
+    if proposal.read_bytes() != raw:
+        raise security.ApprovalError("REVISION_CONFLICT: proposal changed during approval")
     result = _apply_transaction(root, mcp, meta['id'], operation, changes, resolution=resolution, feedback=feedback)
     _refresh_obsidian(root, mcp, "approval")
     return {'approved':meta['id'],'from':source,'to':successor_path,'status':approved['status'],

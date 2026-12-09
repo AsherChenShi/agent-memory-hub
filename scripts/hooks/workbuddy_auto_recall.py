@@ -97,12 +97,16 @@ def recall(payload):
         return ""
 
     command = [sys.executable, "-X", "utf8", MCP_BIN, "context-pack", f"--task={task}", "--agent", "workbuddy",
-               "--budget-tokens", "2500", "--no-record-log"]
+               "--budget-tokens", "2500", "--no-record-log", "--mode", "auto_recall"]
     cwd = payload.get("cwd")
     if isinstance(cwd, str) and cwd:
         command.append(f"--cwd={cwd}")
     result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=7, check=True)
     pack = json.loads(result.stdout)
+    if pack.get("mode") != "auto_recall":
+        return ""
+    if pack.get("mode") != "auto_recall":
+        return ""
     content = pack.get("content") or ""
     sources = pack.get("source_ids") or []
     if not isinstance(content, str) or not isinstance(sources, list):

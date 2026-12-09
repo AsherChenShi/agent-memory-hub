@@ -13,6 +13,7 @@ import shutil
 import unicodedata
 
 from memory_episodes import LEVELS, clean_content, digest, identifier, safe_path
+from memory_security import high_authority
 
 
 TOPIC_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_:./-]{0,127}"
@@ -171,9 +172,7 @@ def topic_conflicts(meta, active):
 
 
 def governing_rule(item):
-    return (item.get("type") == "project_rule"
-            or item.get("authority_level") in ("hard_rule", "project_rule")
-            or item.get("authority") in ("hard_rule", "project_rule"))
+    return high_authority(item)
 
 
 def episodic_metadata(meta):

@@ -9,6 +9,7 @@ import datetime as dt
 from difflib import SequenceMatcher
 import ipaddress
 import json
+from memory_security import T2
 from pathlib import Path
 import re
 import secrets
@@ -620,7 +621,7 @@ def propose(root,mcp,run_id,selections,confirmed=False,*,override_tombstone=Fals
             }
             result=mcp.propose_write({'title':change['title'],'body':body,'type':change['type'],
                 'project':snapshot['project'],'agent':snapshot['agent'],'sensitivity':sensitivity,
-                'task':'Reviewed dream '+run_id,'source_trust':'inferred',
+                'task':'Reviewed dream '+run_id,'source_trust':'inferred','trust_tier':T2,
                 'verification_kind':change['verification_kind'],'evidence_refs':change['evidence_refs'],
                 'applicability':change['applicability'],'review_scope':change.get('review_scope'),
                 'override_tombstone':override_tombstone,
