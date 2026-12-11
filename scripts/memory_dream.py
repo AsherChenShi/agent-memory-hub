@@ -572,7 +572,33 @@ def check_dream_tombstones(root, mcp, snapshot, changes):
         check_tombstones(root, mcp.split_frontmatter, meta, change['claim'], records=records)
 
 
-def propose(root,mcp,run_id,selections,confirmed=False,*,override_tombstone=False):
+def _den_review_drafts(root, mcp, project, agent, pairs):
+    from memory_den import stable_id
+
+    drafts = []
+    for pair in pairs:
+        left, right = map(identifier, pair["claim_ids"])
+        ident = stable_id("den_conflict", project, left, right)
+        path = local_path(root, Path("inbox/needs-review") / (ident + ".md"))
+        title = "DEN 原文断言冲突待审"
+        meta = {"id": ident, "title": title, "project": project, "scope": "project",
+                "type": "knowledge_node", "status": "proposed", "agent": agent,
+                "sensitivity": pair["visibility"], "source_trust": "inferred",
+                "verification_kind": "unverified", "evidence_refs": [left, right]}
+        body = (f"# {title}\n\n请复核两条断言的原文锚点、适用范围与有效期。\n\n"
+                f"- `{left}`\n- `{right}`\n")
+        if not path.exists():
+            private_write(path, mcp.markdown_with_frontmatter(meta, body), overwrite=False)
+        drafts.append(ident)
+    return {"review_drafts": drafts}
+
+
+def propose(root,mcp,run_id,selections,confirmed=False,*,override_tombstone=False,den_review=None):
+    if den_review is not None:
+        if confirmed or selections:
+            raise ValueError('DEN conflicts must enter the review queue')
+        with vault_lock(root):
+            return _den_review_drafts(root, mcp, *den_review)
     if not confirmed:
         raise PermissionError('review dream show and explicitly confirm selected changes first')
     with vault_lock(root):

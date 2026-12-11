@@ -801,3 +801,452 @@ def resolve(root, mcp, group, *, keep, merge_title, merge_body, reason):
         result.update(retained_id=keep, retained_path=by_id[keep]["path"],
                       note="Approval keeps the selected memory unchanged and supersedes only the listed wiki targets.")
     return result
+
+
+def _den_json(value, default=None):
+    try:
+        return json.loads(value) if isinstance(value, str) else value
+    except ValueError:
+        return default
+
+
+def _den_conditions(left, right):
+    if not left or not right:
+        return True
+    a, b = _den_json(left), _den_json(right)
+    if isinstance(a, dict) and isinstance(b, dict):
+        return all(a[key] == b[key] for key in a.keys() & b.keys())
+    return left.strip().casefold() == right.strip().casefold()
+
+
+def _den_overlap(left, right):
+    start = max(left["effective_from"] or "", right["effective_from"] or "")
+    end = min(left["effective_to"] or "9999-12-31", right["effective_to"] or "9999-12-31")
+    return start < end
+
+
+def _den_objects_conflict(left, right):
+    from memory_den_claims import MULTI_VALUE, normalize_label
+
+    a, b = (_den_json(row["object_json"], row["object_json"]) for row in (left, right))
+    if a is None or b is None:
+        return False
+    exclusive = left["predicate_key"] not in MULTI_VALUE
+    if isinstance(a, dict) and isinstance(b, dict):
+        au, bu = (normalize_label(str(value.get("unit", ""))) for value in (a, b))
+        if au != bu:
+            return False
+        exclusive = a.get("exclusive", exclusive) and b.get("exclusive", exclusive)
+        a, b = (value.get("value", value) for value in (a, b))
+    if isinstance(a, str) and isinstance(b, str):
+        if a[:4].isdigit() and b[:4].isdigit() and (
+                a.startswith(b + "-") or b.startswith(a + "-")):
+            return False  # Compatible year and more precise date.
+        a, b = (normalize_label(value) for value in (a, b))
+    if a == b:
+        return left["polarity"] != right["polarity"]
+    return exclusive and left["polarity"] == right["polarity"] == 1
+
+
+def _den_homonyms(entities):
+    from memory_den_claims import normalize_label
+
+    by_label = defaultdict(set)
+    for ident, entity in entities.items():
+        labels = _den_json(entity["aliases_json"], []) or []
+        if not isinstance(labels, list):
+            labels = []
+        for value in [entity["canonical_name"], *labels]:
+            if isinstance(value, str) and normalize_label(value):
+                by_label[normalize_label(value)].add(ident)
+    examined = set()
+    for matches in by_label.values():
+        for pair in combinations(sorted(matches), 2):
+            if pair in examined:
+                continue
+            examined.add(pair)
+            a, b = (entities[ident] for ident in pair)
+            a_ids, b_ids = (_den_json(e["identifiers_json"], {}) or {} for e in (a, b))
+            incompatible = (isinstance(a_ids, dict) and isinstance(b_ids, dict)
+                            and any(a_ids[key] != b_ids[key] for key in a_ids.keys() & b_ids.keys()))
+            typed = a["entity_type"] not in {"unknown", ""} and b["entity_type"] not in {"unknown", ""}
+            if incompatible or (typed and a["entity_type"] != b["entity_type"]):
+                yield pair
+
+
+def _den_explained(left, right, supports, edges, revisions):
+    a, b = left["claim_id"], right["claim_id"]
+    endpoints = []
+    for ident, claim in ((a, left), (b, right)):
+        sources, spans = supports[ident]
+        endpoints.append({("claim", ident), ("entity", claim["subject_entity_id"]),
+                          *(("source", source) for source in sources),
+                          *(("span", span) for span in spans)})
+    first, second = endpoints
+    for src, dst in edges:
+        if src == dst or src[0] == dst[0] == "entity":
+            continue
+        if (src in first and dst in second) or (dst in first and src in second):
+            return True
+    return any((x, y) in revisions or (y, x) in revisions for x in supports[a][0] for y in supports[b][0])
+
+
+def find_claim_conflicts(conn, *, project, visible_claim_ids, as_of=None, nli=None):
+    """Detect conflicts and homonyms inside an already authorized claim set."""
+    import memory_den as den
+    from memory_den_query import _records
+
+    den.project_name(project)
+    ids = sorted(set(visible_claim_ids))
+    if not ids:
+        return {"contested": [], "ambiguous_homonym": []}
+    day = den.effective_date(as_of)
+    claims = {row["claim_id"]: row for row in _records(conn, """
+        SELECT c.*, e.canonical_name, e.entity_type, e.aliases_json, e.identifiers_json
+        FROM memory_claims c JOIN den_entities e ON e.entity_id = c.subject_entity_id AND e.project = c.project
+        WHERE c.project = ? AND c.claim_id IN (SELECT value FROM json_each(?))
+          AND c.support_status IN ('verified','contested') AND c.predicate_key <> ''
+          AND c.polarity IN (-1, 1) AND c.object_json IS NOT NULL
+          AND (? = '' OR ((c.effective_from = '' OR c.effective_from <= ?)
+                      AND (c.effective_to = '' OR ? < c.effective_to)))
+        ORDER BY c.claim_id""", (project, den.json_text(ids), day, day, day))}
+    supports = defaultdict(lambda: (set(), set()))
+    stale = set()
+    for cid, sid, source, expected, actual in conn.execute("""
+        SELECT p.claim_id, p.span_id, s.source_id, p.quote_hash_at_compile, s.quote_hash
+        FROM den_claim_spans p JOIN evidence_spans s USING(span_id)
+        WHERE p.claim_id IN (SELECT value FROM json_each(?)) AND s.project = ?
+        """, (den.json_text(list(claims)), project)):
+        if expected != actual:
+            stale.add(cid)
+        else:
+            supports[cid][0].add(source)
+            supports[cid][1].add(sid)
+    claims = {cid: row for cid, row in claims.items() if cid in supports and cid not in stale}
+    by_entity, by_slot = defaultdict(list), defaultdict(list)
+    entities = {}
+    for cid, row in claims.items():
+        entity = row["subject_entity_id"]
+        entities[entity] = row
+        by_entity[entity].append(cid)
+        by_slot[entity, row["predicate_key"]].append(row)
+    homonyms = [{"kind": "ambiguous_homonym", "entity_ids": list(pair),
+                 "claim_ids": sorted(by_entity[pair[0]] + by_entity[pair[1]])}
+                for pair in _den_homonyms(entities)]
+    visible_spans = set().union(*(supports[cid][1] for cid in claims))
+    edges = [((sk, si), (dk, di)) for sk, si, dk, di, span_id in conn.execute("""
+        SELECT src_kind, src_id, dst_kind, dst_id, span_id FROM den_relations
+        WHERE project = ? AND predicate IN ('supersedes', 'exception_to')""", (project,)) if span_id in visible_spans]
+    visible_sources = set().union(*(supports[cid][0] for cid in claims))
+    revisions = {(sid, prior) for sid, prior in conn.execute(
+        "SELECT source_id, supersedes_source_id FROM den_sources WHERE project = ?", (project,))
+                 if sid in visible_sources and prior in visible_sources}
+    contested = []
+    seen_pairs = set()
+    for peers in by_slot.values():
+        for left, right in combinations(peers, 2):
+            if not (_den_overlap(left, right) and _den_conditions(left["scope_condition"], right["scope_condition"])
+                    and _den_objects_conflict(left, right) and not _den_explained(left, right, supports, edges, revisions)):
+                continue
+            pair = sorted([left["claim_id"], right["claim_id"]])
+            seen_pairs.add(tuple(pair))
+            contested.append({"kind": "contested", "claim_ids": pair, "method": "slot",
+                              "source_ids": sorted(supports[pair[0]][0] | supports[pair[1]][0])})
+    if nli is not None and nli.available():
+        nli_candidates = []
+        for entity_claims in by_entity.values():
+            rows = [claims[cid] for cid in entity_claims]
+            for left, right in combinations(rows, 2):
+                pair = tuple(sorted([left["claim_id"], right["claim_id"]]))
+                if pair in seen_pairs:
+                    continue
+                if left["statement"].strip().casefold() == right["statement"].strip().casefold():
+                    continue
+                if not (_den_overlap(left, right) and _den_conditions(left["scope_condition"], right["scope_condition"])
+                        and not _den_explained(left, right, supports, edges, revisions)):
+                    continue
+                nli_candidates.append((pair, left["statement"], right["statement"]))
+        if nli_candidates:
+            scored = nli.score_contradiction_pairs([(a, b) for _, a, b in nli_candidates])
+            if scored is not None:
+                for (pair, _, _), score in zip(nli_candidates, scored):
+                    if score["contradiction"] >= 0.72 and score["entailment"] <= 0.25:
+                        seen_pairs.add(pair)
+                        contested.append({
+                            "kind": "contested",
+                            "claim_ids": list(pair),
+                            "method": "nli_claim",
+                            "contradiction_score": round(score["contradiction"], 4),
+                            "entailment_score": round(score["entailment"], 4),
+                            "source_ids": sorted(supports[pair[0]][0] | supports[pair[1]][0]),
+                        })
+    if not day:
+        conn.executemany("INSERT OR IGNORE INTO den_homonyms VALUES (?, ?, ?)",
+                         ((project, *decision["entity_ids"]) for decision in homonyms))
+        conn.executemany("UPDATE memory_claims SET support_status = 'contested' WHERE claim_id = ?",
+                         ((cid,) for decision in contested for cid in decision["claim_ids"]))
+    return {"contested": contested, "ambiguous_homonym": homonyms}
+
+
+def _split_sentences(text):
+    parts = [part.strip() for part in re.split(r"(?<=[.!?。！？])\s+|\n+", text or "") if part.strip()]
+    return parts or ([text.strip()] if (text or "").strip() else [])
+
+
+def _focus_snippet(text, query=None, max_chars=420, max_sentences=2):
+    cleaned = " ".join((text or "").split())
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_chars and not query:
+        return cleaned
+    sentences = _split_sentences(text)
+    if not sentences:
+        return cleaned[:max_chars]
+    if not query:
+        out = " ".join(sentences[:max_sentences])
+        return out[:max_chars]
+    q_words = set(content_words(query))
+    if not q_words:
+        return " ".join(sentences[:max_sentences])[:max_chars]
+    scored = []
+    for idx, sent in enumerate(sentences):
+        s_words = set(content_words(sent))
+        overlap = len(q_words & s_words)
+        scored.append((overlap, -idx, idx, sent))
+    scored.sort(reverse=True)
+    chosen = sorted(scored[:max_sentences], key=lambda item: item[2])
+    snippet = " ".join(item[3] for item in chosen)
+    return snippet[:max_chars]
+
+
+def _era_fingerprint(text):
+    """Extract birth/death lifespan or explicit lifespan-range years to separate homonyms from different eras."""
+    years = set()
+    for match in re.finditer(r"\(\s*(?:born\s+|b\.\s*)?(1[4-9]\d{2}|20[0-2]\d)\s*[–—-]\s*(1[4-9]\d{2}|20[0-2]\d)\s*\)", text or "", re.IGNORECASE):
+        years.add(int(match.group(1)))
+        years.add(int(match.group(2)))
+    for match in re.finditer(r"\b(?:born|died)\s+(?:on\s+|in\s+)?(?:[A-Za-z]+\s+\d{1,2},?\s+|(?:\d{1,2}\s+[A-Za-z]+\s+))?(1[4-9]\d{2}|20[0-2]\d)\b", text or "", re.IGNORECASE):
+        years.add(int(match.group(1)))
+    return years
+
+
+def _incompatible_eras(left_years, right_years, *, query=None):
+    """Flag different-era homonyms only when the question itself is NOT asking for a birth/death year."""
+    if not left_years or not right_years or (left_years & right_years):
+        return False
+    if query and re.search(r"\b(?:when|year|born|die|died|birth|death|built|founded|incorporated)\b", query, re.IGNORECASE):
+        return False
+    return abs(min(left_years) - min(right_years)) >= 35 and abs(max(left_years) - max(right_years)) >= 35
+
+
+def _text_qualifiers(text):
+    """Extract parenthetical, appositive, and ordinal entity qualifiers to guard homonyms."""
+    qualifiers = defaultdict(set)
+    for match in re.finditer(r"([A-Z][A-Za-z0-9'\" -]{1,40})\s*\(([^()]{2,32})\)", text or ""):
+        name = " ".join(match.group(1).strip(" \"'").casefold().split())
+        qual = " ".join(match.group(2).strip().casefold().split())
+        if name and qual and not qual.isdigit():
+            qualifiers[name].add(qual)
+    for match in re.finditer(r"\b([A-Z][A-Za-z]{2,24})\s+of\s+([A-Z][A-Za-z]{2,24})\b", text or ""):
+        name = match.group(1).strip().casefold()
+        place = match.group(2).strip().casefold()
+        if name not in {"the", "university", "state", "city", "town", "county", "province", "republic", "united"}:
+            qualifiers[f"of:{name}"].add(place)
+    for match in re.finditer(r"\b(\d+(?:st|nd|rd|th))\s+(Viscount|Baron|Earl|Duke|Marquess|Pope|King)\b", text or "", re.IGNORECASE):
+        qualifiers[f"ord:{match.group(2).casefold()}"].add(match.group(1).casefold())
+    return qualifiers
+
+
+def _geo_kinds(text):
+    lower = (text or "").casefold()
+    kinds = set()
+    for kind in ("village", "township", "province", "county", "municipality", "commune", "borough"):
+        if re.search(rf"\bis a(?:n)?\s+(?:civil\s+|unincorporated\s+|incorporated\s+)?{kind}\b", lower):
+            kinds.add(kind)
+    return kinds
+
+
+def _incompatible_qualifiers(left_q, right_q):
+    for name in left_q.keys() & right_q.keys():
+        if left_q[name] and right_q[name] and left_q[name].isdisjoint(right_q[name]):
+            return True
+    return False
+
+
+def find_nli_span_conflicts(
+    conn,
+    *,
+    project,
+    visible_source_ids=None,
+    query=None,
+    homonym_source_pairs=(),
+    revisions=(),
+    nli=None,
+    max_pairs=32,
+    min_similarity=None,
+    min_context_overlap=2,
+    contradiction_threshold=0.90,
+    min_bidirectional_contradiction=0.45,
+    entailment_cap=0.12,
+):
+    """Two-stage conflict detection: graph/E5 candidate pruning -> bidirectional ONNX NLI."""
+    import memory_den as den
+    import memory_embeddings as embeddings
+    from memory_den_query import _records
+
+    if nli is None or not nli.available():
+        return []
+    den.project_name(project)
+    if visible_source_ids is not None:
+        source_ids = sorted(set(visible_source_ids))
+        if len(source_ids) < 2:
+            return []
+        span_rows = _records(conn, """
+            SELECT s.span_id, s.source_id, s.seq_no, s.text, d.supersedes_source_id
+            FROM evidence_spans s JOIN den_sources d USING(source_id)
+            WHERE s.project = ? AND s.source_id IN (SELECT value FROM json_each(?)) AND s.text <> ''
+            ORDER BY s.source_id, s.seq_no""", (project, den.json_text(source_ids)))
+    else:
+        span_rows = _records(conn, """
+            SELECT s.span_id, s.source_id, s.seq_no, s.text, d.supersedes_source_id
+            FROM evidence_spans s JOIN den_sources d USING(source_id)
+            WHERE s.project = ? AND s.text <> ''
+            ORDER BY s.source_id, s.seq_no""", (project,))
+    if not span_rows:
+        return []
+
+    by_source = defaultdict(list)
+    rev_pairs = {tuple(sorted(pair)) for pair in revisions if len(pair) == 2}
+    for row in span_rows:
+        by_source[row["source_id"]].append(row)
+        if row["supersedes_source_id"]:
+            rev_pairs.add(tuple(sorted((row["source_id"], row["supersedes_source_id"]))))
+    if len(by_source) < 2:
+        return []
+
+    homonym_pairs = {tuple(sorted(pair)) for pair in homonym_source_pairs if len(pair) == 2}
+    # Pull persisted homonyms from den_homonyms -> source_ids via den_claim_spans.
+    entity_sources = defaultdict(set)
+    for eid, sid in conn.execute("""
+        SELECT DISTINCT c.subject_entity_id, s.source_id
+        FROM memory_claims c JOIN den_claim_spans p USING(claim_id)
+        JOIN evidence_spans s USING(span_id)
+        WHERE c.project = ? AND c.subject_entity_id IS NOT NULL""", (project,)):
+        if sid in by_source:
+            entity_sources[eid].add(sid)
+    for left_eid, right_eid in conn.execute(
+        "SELECT left_entity_id, right_entity_id FROM den_homonyms WHERE project = ?", (project,)
+    ):
+        for a in entity_sources[left_eid]:
+            for b in entity_sources[right_eid]:
+                if a != b:
+                    homonym_pairs.add(tuple(sorted((a, b))))
+
+    # Load span embeddings if available for fast cosine pruning.
+    import struct
+
+    all_span_ids = [row["span_id"] for row in span_rows]
+    vectors = {}
+    blobs = {}
+    for span_id, blob in conn.execute("""
+        SELECT span_id, embedding FROM evidence_span_embeddings
+        WHERE span_id IN (SELECT value FROM json_each(?))""", (den.json_text(all_span_ids),)):
+        blobs[span_id] = blob
+        vectors[span_id] = struct.unpack(f"<{len(blob) // 4}f", blob)
+
+    # Pick one representative span & focused snippet per source.
+    reps = {}
+    q_words = set(content_words(query or ""))
+    for sid, rows in by_source.items():
+        if q_words and len(rows) > 1:
+            best = max(rows, key=lambda r: (len(q_words & set(content_words(r["text"]))), -r["seq_no"]))
+        else:
+            best = rows[0]
+        full_text = " ".join(r["text"] for r in rows[:3])
+        snippet = _focus_snippet(best["text"], query=query, max_chars=220, max_sentences=1)
+        full_words = set(content_words(full_text))
+        reps[sid] = {
+            "source_id": sid,
+            "span_id": best["span_id"],
+            "snippet": snippet,
+            "words": set(content_words(snippet)),
+            "context_words": full_words - q_words,
+            "vector": vectors.get(best["span_id"]),
+            "blob": blobs.get(best["span_id"]),
+            "qualifiers": _text_qualifiers(full_text),
+            "geo_kinds": _geo_kinds(full_text),
+            "era_years": _era_fingerprint(full_text),
+        }
+
+    # Stage 1: Graph/E5 same-entity candidate pruning + homonym guard.
+    candidates = []
+    for left_sid, right_sid in combinations(sorted(reps), 2):
+        pair_key = (left_sid, right_sid)
+        if pair_key in rev_pairs or pair_key in homonym_pairs:
+            continue
+        left, right = reps[left_sid], reps[right_sid]
+        if not left["snippet"] or not right["snippet"]:
+            continue
+        if left["snippet"].strip().casefold() == right["snippet"].strip().casefold():
+            continue
+        if _incompatible_qualifiers(left["qualifiers"], right["qualifiers"]):
+            continue
+        if left["geo_kinds"] and right["geo_kinds"] and left["geo_kinds"].isdisjoint(right["geo_kinds"]):
+            continue
+        if _incompatible_eras(left["era_years"], right["era_years"], query=query):
+            continue
+        shared_context = len(left["context_words"] & right["context_words"])
+        if left["vector"] is not None and right["blob"] is not None:
+            sim = embeddings.cosine(left["vector"], right["blob"])
+            floor = min_similarity if min_similarity is not None else (0.62 if len(left["vector"]) >= 1024 else 0.84)
+            if sim < floor or shared_context < min_context_overlap:
+                continue
+        else:
+            union = left["words"] | right["words"]
+            sim = len(left["words"] & right["words"]) / max(1, len(union))
+            if sim < 0.15:
+                continue
+        candidates.append((sim, left, right))
+
+    if not candidates:
+        return []
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    candidates = candidates[:max_pairs]
+
+    # Stage 2: Bidirectional ONNX NLI adjudication.
+    scored = nli.score_contradiction_pairs([(left["snippet"], right["snippet"]) for _, left, right in candidates])
+    if scored is None:
+        return []
+    contested = []
+    for (sim, left, right), score in zip(candidates, scored):
+        if (score["contradiction"] >= contradiction_threshold
+                and score["min_contradiction"] >= min_bidirectional_contradiction
+                and score["entailment"] <= entailment_cap):
+            contested.append({
+                "kind": "contested",
+                "method": "nli_span",
+                "source_ids": [left["source_id"], right["source_id"]],
+                "span_ids": [left["span_id"], right["span_id"]],
+                "similarity": round(float(sim), 4),
+                "contradiction_score": round(score["contradiction"], 4),
+                "entailment_score": round(score["entailment"], 4),
+            })
+    return contested
+
+
+def reconcile_den_claims(conn, *, project, nli=None):
+    """Rebuild persisted decisions without leaking conflicts across visibility levels."""
+    conn.execute("DELETE FROM den_homonyms WHERE project = ?", (project,))
+    conn.execute("UPDATE memory_claims SET support_status = 'verified' "
+                 "WHERE project = ? AND support_status = 'contested'", (project,))
+    groups = defaultdict(list)
+    for cid, lower, higher in conn.execute("""
+        SELECT c.claim_id, min(d.visibility), max(d.visibility)
+        FROM memory_claims c JOIN den_claim_spans USING(claim_id)
+        JOIN evidence_spans s USING(span_id) JOIN den_sources d USING(source_id)
+        WHERE c.project = ? AND c.support_status = 'verified' AND c.subject_entity_id IS NOT NULL
+        GROUP BY c.claim_id""", (project,)):
+        if lower == higher:
+            groups[lower].append(cid)
+    return [{**pair, "visibility": visibility} for visibility, ids in groups.items()
+            for pair in find_claim_conflicts(conn, project=project, visible_claim_ids=ids, nli=nli)["contested"]]

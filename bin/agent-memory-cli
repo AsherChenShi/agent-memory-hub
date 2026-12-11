@@ -1259,11 +1259,54 @@ def build_parser() -> argparse.ArgumentParser:
     memory_packs.add_parser(groups)
     import memory_workboard
     memory_workboard.add_parser(groups)
+    den = groups.add_parser("den", help="Import and query anchored document evidence")
+    actions = den.add_subparsers(dest="den_command", required=True)
+    ingest = actions.add_parser("ingest", help="Import a local document or span manifest")
+    ingest.add_argument("path")
+    ingest.add_argument("--effective-date")
+    ingest.add_argument("--supersedes")
+    ingest.add_argument("--visibility", choices=("public", "project-public", "local-private"))
+    ingest.add_argument("--title")
+    ingest.add_argument("--authority-rank", type=int)
+    ingest.add_argument("--source-id")
+    query = actions.add_parser("query", help="Retrieve authorized evidence spans")
+    query.add_argument("question")
+    query.add_argument("--max-hops", type=int, default=3)
+    query.add_argument("--per-source", type=int, default=2)
+    query.add_argument("--source", dest="source_id")
+    compare = actions.add_parser("compare", help="Compare anchored clauses and effective dates")
+    compare.add_argument("topic")
+    status = actions.add_parser("status", help="Count authorized DEN sources and evidence")
+    compile_den = actions.add_parser("compile", help="Compile source-backed claims and save a replay snapshot")
+    compile_den.add_argument("--source", dest="source_id")
+    compile_den.add_argument("--card", dest="card_ids", action="append")
+    compile_den.add_argument("--action", choices=("prepare", "run", "commit"))
+    compile_den.add_argument("--snapshot", "--snapshot-id", dest="snapshot_id")
+    compile_den.add_argument("--snapshot-hash")
+    compile_den.add_argument("--backend", choices=("offline", "api"), default="offline")
+    compile_den.add_argument("--model")
+    compile_den.add_argument("--generate-proposals", action="store_true")
+    export_den = actions.add_parser("export", help="Write an authorized evidence bundle")
+    export_den.add_argument("--query", dest="question", required=True)
+    export_den.add_argument("--format", choices=("md", "html", "pptx"), required=True)
+    export_den.add_argument("--out", required=True)
+    for action in (query, compare):
+        action.add_argument("--as-of")
+    for action in (ingest, query, compare, status, compile_den, export_den):
+        action.add_argument("--project", required=True)
+        action.add_argument("--agent", default="codex")
     return parser
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.group == "den":
+        try:
+            _print(_mcp().den_operation(args.den_command, vars(args), local=True))
+        except (OSError, ValueError, LookupError, sqlite3.Error) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        return 0
     if args.group == "ui":
         import memory_web
         try:

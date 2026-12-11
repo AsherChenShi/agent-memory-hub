@@ -346,9 +346,11 @@ def iter_indexable_files() -> Iterable[Path]:
         relative = path.relative_to(ROOT)
         if (relative.parts[0].casefold() in EXCLUDED_DIRS
                 or NESTED_EXCLUDED_DIRS.intersection(relative.parts[1:])
+                or relative.parts[:2] == ("sources", "den")
                 or is_local_ui_artifact(relative)):
             continue
-        if path.is_symlink() and (not path.resolve().is_relative_to(ROOT.resolve())
+        if path.is_symlink() and (path.resolve().is_relative_to(ROOT.resolve() / "sources" / "den")
+                                  or not path.resolve().is_relative_to(ROOT.resolve())
                                   or is_local_ui_path(path) or is_pack_source_path(path)
                                   or memory_workboard.is_workboard_path(ROOT, path)):
             continue
@@ -1294,7 +1296,7 @@ def connect_db() -> sqlite3.Connection:
     return conn
 
 
-def init_db(conn: sqlite3.Connection) -> None:
+def init_db(conn: sqlite3.Connection, *, include_den=False) -> None:
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS files (
@@ -1362,6 +1364,9 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE memories ADD COLUMN evidence_meta TEXT DEFAULT '{}'")
         conn.execute("DELETE FROM files")
     conn.commit()
+    if include_den:
+        import memory_den
+        memory_den.init_if_present(conn, ROOT)
 
 
 def remove_memory_for_path(conn: sqlite3.Connection, relative_path: str) -> None:
@@ -1556,21 +1561,21 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
     return True
 
 
-def refresh_index() -> Dict[str, Any]:
+def refresh_index(*, include_den=False) -> Dict[str, Any]:
     from memory_episodes import vault_lock
     from memory_changes import recover
     with vault_lock(ROOT):
         recover(ROOT)
-        return _refresh_index()
+        return _refresh_index(include_den=include_den)
 
 
-def _refresh_index() -> Dict[str, Any]:
+def _refresh_index(*, include_den=False) -> Dict[str, Any]:
     with closing(connect_db()) as conn:
-        return _populate_index(conn)
+        return _populate_index(conn, include_den=include_den)
 
 
-def _populate_index(conn):
-    init_db(conn)
+def _populate_index(conn, *, include_den=True):
+    init_db(conn, include_den=include_den)
     replay_memory_feedback(conn)
     index_version = conn.execute("PRAGMA user_version").fetchone()[0]
     backfill_metadata = index_version < EVIDENCE_INDEX_VERSION
@@ -1611,6 +1616,11 @@ def _populate_index(conn):
     if backfill_metadata or backfill_stems:
         conn.execute(f"PRAGMA user_version = {max(EVIDENCE_INDEX_VERSION, STEM_INDEX_VERSION)}")
     conn.commit()
+    if include_den:
+        import memory_den
+        if memory_den.has_disk_evidence(ROOT) or conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'den_replay'").fetchone():
+            memory_den.sync_from_disk(conn, ROOT)
     total = conn.execute("SELECT COUNT(*) AS count FROM memories").fetchone()["count"]
     return {"indexed": indexed, "skipped": skipped, "removed": removed, "total": total}
 
@@ -2235,6 +2245,13 @@ def search_memories(args: Dict[str, Any], *, record_hashes: bool = False, as_of:
                       if item["layer"] == "personal" and item["access"] == "allow"
                       and item["status"] == "active" and memory_feedback.canonical(item, ROOT)]
         memory_feedback.log_recall(ROOT, args, canonical_agent_id(result["agent"]), project, source_ids, "search")
+    if args.get("include_evidence_spans") is True:
+        project = args.get("project") or args.get("_context_project") or detect_project(args.get("cwd") or "")
+        result["evidence_spans"] = (
+            den_operation("query", {"question": result["query"], "project": project,
+                                    "agent": result["agent"], "as_of": as_of,
+                                    "sensitivity": args.get("sensitivity")})["items"]
+            if project and result["query"] and args.get("scope") in (None, "", "project") else [])
     return result
 
 
@@ -2390,7 +2407,7 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
             f"SELECT m.*, fb.helpful, fb.misleading, {feedback_projection()}, NULL AS bm25_score,"
             f" vf.file_hash, v.embedding FROM memories m {memory_embeddings.VECTOR_JOIN} {joins}"
             f" WHERE {' AND '.join([memory_embeddings.ELIGIBLE, 'v.model_name = ?', *vector_where])}",
-            [memory_embeddings.MODEL_VERSION, *vector_params],
+            [memory_embeddings.resolve_spec(ROOT)["version"], *vector_params],
         )
         scored = []
         for row in vector_rows:
@@ -2840,7 +2857,7 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
     with closing(connect_db() if record_log else sqlite3.connect(":memory:")) as conn, memory_overlay.index(ROOT, yaml_like_load, init_db, index_file) as team:
         if not record_log:
             conn.row_factory = sqlite3.Row
-            _populate_index(conn)
+            _populate_index(conn, include_den=False)
             if not claims and args.get("retrieval") != "lexical":
                 memory_embeddings.copy_cache(ROOT, DB_PATH, conn)
         vector = semantic_query(conn, task.strip(), args.get("retrieval"), update=record_log)
@@ -3617,7 +3634,9 @@ def delegate_pack(args):
 def tool_schemas() -> List[Dict[str, Any]]:
     from memory_review import scope_schema
     from memory_inference import output_schema
+    from memory_den_query import tool_schemas as den_schemas
     schemas = [
+        *den_schemas(),
         {
             "name": "memory.delegate_pack",
             "description": "Issue a scoped read-only worker token and its audited context pack.",
@@ -3702,6 +3721,7 @@ def tool_schemas() -> List[Dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "retrieval": {"type": "string", "enum": ["hybrid", "lexical"]},
+                    "include_evidence_spans": {"type": "boolean", "default": False},
                     "session_key": {"type": "string"},
                     "query": {"type": "string"},
                     "cwd": {"type": "string", "description": "Repository working directory for optional code anchor checks."},
@@ -3971,7 +3991,7 @@ def tool_schemas() -> List[Dict[str, Any]]:
 READ_TOOLS = {
     "memory.search", "memory.get", "memory.context_pack", "memory.answer", "memory.task_read",
     "memory.navigation", "memory.episodes_search", "memory.episodes_get", "memory.episodes_status", "memory.dream_read",
-    "memory.handoff_read",
+    "memory.handoff_read", "memory.den_query", "memory.den_compare",
 }
 
 
@@ -3996,10 +4016,49 @@ def call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         return dispatch_tool(name, scoped)
 
 
+def den_operation(action, args, *, local=False):
+    from types import SimpleNamespace
+    import memory_den
+    import memory_den_ingest
+    import memory_den_query
+    from memory_episodes import vault_lock
+
+    require_agent_access(write=action in {"ingest", "compile", "compile_commit", "export"})
+    adapter = SimpleNamespace(**globals())
+    project, agent = memory_den.project_name(args["project"]), args.get("agent", "codex")
+    if action == "ingest":
+        return memory_den_ingest.ingest(adapter, args["path"], project=project, agent=agent, local=local,
+                                        **{key: args[key] for key in ("effective_date", "supersedes", "visibility",
+                                                                     "title", "authority_rank", "source_id")
+                                           if key in args})
+    if action in {"compile", "compile_commit"}:
+        import memory_den_compile
+        return memory_den_compile.operation(adapter, args, project=project, agent=agent, local=local,
+                                            action="commit" if action == "compile_commit" else None)
+    if action == "export":
+        import memory_den_export
+        return memory_den_export.export(adapter, project=project, agent=agent, question=args["question"],
+                                        format=args["format"], out=args.get("out"), local=local)
+    with closing(connect_db()) as conn:
+        with vault_lock(ROOT):
+            memory_den.sync_from_disk(conn, ROOT, project=project)
+        if action == "status":
+            return memory_den_query.status(conn, adapter, project=project, agent=agent)
+        if action == "compare":
+            return memory_den_query.compare_clauses(conn, adapter, args["topic"], project=project, agent=agent,
+                                                    as_of=args.get("as_of"))
+        return memory_den_query.query(conn, adapter, args["question"], project=project, agent=agent,
+                                      **{key: args[key] for key in ("as_of", "source_id", "max_hops", "per_source",
+                                                                   "use_reranker", "sensitivity") if key in args})
+
+
 def dispatch_tool(name, arguments):
     if name == "memory.delegate_pack":
         return content_result(delegate_pack(arguments))
     require_agent_access(write=not isinstance(name, str) or name not in READ_TOOLS)
+    if name in {"memory.den_ingest", "memory.den_query", "memory.den_compare", "memory.den_compile",
+                "memory.den_compile_commit", "memory.den_export"}:
+        return content_result(den_operation(name.removeprefix("memory.den_"), arguments))
     if name == "memory.episodes_status":
         import memory_harvester
         policy = agent_policy(arguments.get("agent", "codex"))
@@ -4337,7 +4396,7 @@ def main() -> int:
             json_response({"ok": False, "code": "POLICY_LOAD_FAILED", "error": str(exc)})
             return 2
     elif args.command == "index":
-        json_response(refresh_index())
+        json_response(refresh_index(include_den=True))
     elif args.command in ("search", "answer", "context-pack", "process-captures"):
         json_response(run_gateway_capable_cli_command(args.command, vars(args)))
     elif args.command == "feedback":

@@ -231,6 +231,20 @@ class Console:
             "record_log": False, "explain": True, "limit": 20,
         })
 
+    def den_evidence(self, ident, *, card=False):
+        import memory_den
+        import memory_den_export
+
+        identifier(ident)
+        with vault_lock(self.root):
+            if card:
+                self.mcp._refresh_index()
+            with closing(self.mcp.connect_db()) as conn:
+                memory_den.sync_from_disk(conn, self.root)
+                reading = memory_den_export.card_evidence if card else memory_den_export.span_detail
+                with memory_den.transaction(conn):
+                    return reading(conn, self.mcp, ident, agent="codex")
+
     def _relative(self, key, *, canonical_only=False):
         if not isinstance(key, str):
             raise ValueError("note id or path must be a string")
@@ -945,6 +959,14 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 if "id" not in query:
                     raise ValueError("id is required")
                 self._json(200, self.server.console.note(query["id"][0], query.get("layer", [None])[0]))
+                return
+            if url.path in ("/api/den/span", "/api/den/card-evidence"):
+                card = url.path == "/api/den/card-evidence"
+                key = "memory_id" if card else "span_id"
+                values = query.get(key, [])
+                if len(values) != 1:
+                    raise ValueError(f"{key} is required")
+                self._json(200, self.server.console.den_evidence(values[0], card=card))
                 return
         if url.path not in ASSETS:
             raise RequestError(404, "route not found")

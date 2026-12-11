@@ -109,3 +109,13 @@ evals/datasets/cache/
 /Start-Agent-Memory-Hub-UI.bat
 /bin/agent-memory-cli.cmd
 /bin/agent-memory-mcp.cmd
+
+# Public retrieval benchmark downloads and local result artifacts.
+/.cache/public_benchmarks/
+
+# Files staged for DEN ingestion can contain private originals.
+/sources/den/*/incoming/
+/sources/den/.compile/
+/sources/den/*/*.spans.jsonl
+/sources/den/*/*.private.compiled.json
+/reports/den-exports/

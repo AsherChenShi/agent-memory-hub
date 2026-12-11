@@ -90,7 +90,7 @@ def api_endpoint(config,override=None):
     return endpoint
 
 
-def api_infer(snapshot,config,endpoint=None,model=None):
+def api_infer(snapshot,config,endpoint=None,model=None,*,instructions=None,schema=None,schema_name='memory_plan'):
     from memory_dream import SYSTEM
     import secret_backend
     section=config.get('api',{})
@@ -104,9 +104,10 @@ def api_infer(snapshot,config,endpoint=None,model=None):
         credential=secret_backend.keychain_get(service,account)
     else:
         credential=secret_backend.get_backend(effective,ref).get(service,account,ref)
-    payload={'model':selected,'instructions':SYSTEM,'input':json.dumps(snapshot,ensure_ascii=False),
+    payload={'model':selected,'instructions':instructions or SYSTEM,'input':json.dumps(snapshot,ensure_ascii=False),
         'store':False,'max_output_tokens':4096,
-        'text':{'format':{'type':'json_schema','name':'memory_plan','strict':True,'schema':output_schema(strict=True)}}}
+        'text':{'format':{'type':'json_schema','name':schema_name,'strict':True,
+                          'schema':schema if schema is not None else output_schema(strict=True)}}}
     request=urllib.request.Request(destination,data=json.dumps(payload).encode(),
         headers={'Content-Type':'application/json','Authorization':'Bearer '+credential})
     try:

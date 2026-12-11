@@ -1,7 +1,7 @@
 """HTTP and governance integration tests against isolated vaults."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import http.client
 from io import StringIO
@@ -137,6 +137,38 @@ class WebConsoleTests(unittest.TestCase):
         with mock.patch.object(memory_web.ipaddress, "ip_address",
                                return_value=mock.Mock(is_loopback=False)):
             self.assertEqual(403, self.request("/api/bootstrap")[0])
+
+    def test_den_session_card_scope_and_original_highlight(self):
+        import memory_den_compile
+        import memory_den_ingest
+
+        card_id = "den-evidence-card"
+        self.note(card_id, scope="project", project="contract", sensitivity="project-public")
+        self.mcp.refresh_index()
+        public = self.write("terms.md", "# Billing\n\nAcme's budget is 120 USD.")
+        private = self.write("private.md", "# Billing\n\nAcme private-original marker.")
+        options = {"project": "contract", "local": True}
+        source = memory_den_ingest.ingest(self.mcp, public, **options)["source_id"]
+        hidden = memory_den_ingest.ingest(self.mcp, private, visibility="local-private", **options)["source_id"]
+        result = memory_den_compile.operation(self.mcp, {"source_id": source, "card_ids": [card_id]},
+                                              agent="codex", **options)
+        self.assertEqual(result["claims"], 1)
+        card_route = f"/api/den/card-evidence?memory_id={card_id}"
+        self.assertEqual(self.request(card_route)[0], 403)
+        self.launch()
+        card = self.ok(card_route)
+        self.assertEqual(card["health"], {"verified": 1})
+        sid = card["claims"][0]["span_refs"][0]["span_id"]
+        span = self.ok(f"/api/den/span?span_id={sid}")
+        self.assertEqual(span["context"]["highlight"], "Acme's budget is 120 USD.")
+        self.assertTrue(span["hash_valid"])
+        with closing(self.mcp.connect_db()) as conn:
+            hidden_span = conn.execute("SELECT span_id FROM evidence_spans WHERE source_id=?", (hidden,)).fetchone()[0]
+        self.assertEqual(self.request(f"/api/den/span?span_id={hidden_span}")[0], 404)
+        self.assertEqual(self.request("/api/den/card-evidence?memory_id=missing")[0], 404)
+        public.write_text("# Billing\n\nAcme's budget is 200 USD.")
+        memory_den_ingest.ingest(self.mcp, public, **options)
+        self.assertEqual(self.ok(card_route)["health"], {"stale_dirty": 1})
 
     def test_dreaming_review_is_fresh_private_and_read_only(self):
         result = self.launch()
