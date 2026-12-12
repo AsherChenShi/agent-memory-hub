@@ -13,8 +13,8 @@ One canonical memory vault you own in Markdown + Git, queried by every coding ag
 ```text
 Agent-native memory = L1 cache          (disposable, vendor-local)
 Agent Memory Hub    = source of truth   (Markdown + Git — diffable, revertable)
-MCP                 = universal bridge  (20 tools · stdio NDJSON + Content-Length)
-SQLite FTS5         = derived index     (rebuildable anytime; never source of truth)
+MCP                 = universal bridge  (26 tools · stdio NDJSON + Content-Length)
+SQLite FTS5 + DEN   = derived index     (rebuildable anytime; spans, claims, NumPy BLAS vector cache)
 ```
 
 ## Install the trial
@@ -33,7 +33,7 @@ curl -fsSL https://raw.githubusercontent.com/AsherChenShi/agent-memory-hub/main/
 
 ![Agent Memory Hub Architecture](docs/assets/architecture.svg)
 
-> **Current capabilities** — Multi-agent MCP hub (Codex, Claude Code, Antigravity global plugin, Gemini CLI, WorkBuddy and WorkBuddy AI, plus public-only ChatGPT / Gemini Web isolation), cross-platform `SecretBackend` (macOS Keychain, Linux `libsecret`, 1Password CLI, explicit `isolated-env`), governed write & Constrained Auto-Approve loop, Dreaming offline consolidation, recipient-bound Workboard receipts, Telegram / Feishu / WeChat ClawBot capture gateways, and macOS + Linux CI.
+> **Current capabilities** — Multi-agent MCP hub (Codex, Claude Code, Antigravity global plugin, Gemini CLI, WorkBuddy and WorkBuddy AI, plus public-only ChatGPT / Gemini Web isolation), **DEN (Deep Evidence Network)** anchored long-document retrieval with **NumPy BLAS matrix vector caching**, opt-in offline ONNX Cross-Encoder reranking (`jina-reranker-v2-base-multilingual`) and NLI conflict/citation verification (`mDeBERTa-v3-base-mnli-xnli`), cross-platform `SecretBackend` (macOS Keychain, Linux `libsecret`, 1Password CLI, explicit `isolated-env`), governed write & Constrained Auto-Approve loop, Dreaming offline consolidation, recipient-bound Workboard receipts, Telegram / Feishu / WeChat ClawBot capture gateways, and macOS + Linux CI.
 >
 > **Honest boundary:** Synthetic and holdout benchmarks measure candidate recall and policy isolation; end-to-end real-world production task quality still requires live evaluation. See [public distribution checks](docs/public-distribution.md).
 
@@ -130,9 +130,9 @@ Open the repository in Obsidian Desktop and run `bin/agent-memory-cli obsidian s
 
 ---
 
-## All 20 MCP Tools
+## All 26 MCP Tools
 
-`bin/agent-memory-mcp serve` exposes 20 tools over stdio (newline-delimited JSON by default, with LSP `Content-Length` auto-detection):
+`bin/agent-memory-mcp serve` exposes 26 tools over stdio (newline-delimited JSON by default, with LSP `Content-Length` auto-detection):
 
 | Category | MCP Tools | Governance / Behavior |
 |---|---|---|
@@ -144,6 +144,7 @@ Open the repository in Obsidian Desktop and run `bin/agent-memory-cli obsidian s
 | **Scoped Delegation** | `memory.delegate_pack` | Issues an expiring, task-scoped token for authorized reads |
 | **Zone B Capture** | `memory.capture_link`, `memory.capture_text`, `memory.process_captures` | SSRF-guarded HTML/WeChat fetch → Markdown in `sources/` + review node in `inbox/needs-review/`; never auto-promotes |
 | **Dreaming (Draft-Only)** | `memory.dream_next`, `memory.dream_read`, `memory.dream_refine`, `memory.dream_submit` | Paginated read-only snapshot, 1× query-expansion refinement, schema/hash-validated drafts in `reports/dreams/` |
+| **DEN Evidence Network** | `memory.den_ingest`, `memory.den_compile`, `memory.den_compile_commit`, `memory.den_query`, `memory.den_compare`, `memory.den_export` | Anchored long-document spans (`quote_hash` + dirty propagation), NumPy BLAS hybrid search + optional offline Reranker/NLI, bounded authorized graph traversal, and `MD / HTML / PPTX` exports |
 
 ### Zone W Task Workboard
 
@@ -163,13 +164,14 @@ All recall and safety checks run locally in isolated temporary vaults with zero 
 |---|---|---|---|---|
 | **60-Case Synthetic Review Recall** (`@10`, 12 distractors) | `2/40` (5.0% old FTS) | **`27/40`** (67.5% text) / **`36/40`** (90.0% scoped) | `8/8` disjoint versions · `0/6` cross-project leaks · `0/6` false conflicts | `python3 scripts/evaluate_memory_review.py` |
 | **24-Case SHA-256 Holdout Recall** (`@10`, +6 near controls) | `11/24` (45.8% lexical) | **`22/24`** (91.7% with 1× `dream_refine`) | `0` cross-project leaks · `0` restricted-body leaks | `python3 scripts/evaluate_memory_review_holdout.py` |
-| **End-to-End & Security Matrix** | — | **7 Ruby suites + 276 Python tests + Node hook tests** | Dual secret scan, SSRF guard, fail-closed policy, rollback recovery | `python3 scripts/validate_upgrade.py --portable` |
+| **4 Public RAG & Conflict Benchmarks** (`MultiHop-RAG`, `NoLiMa-32K`, `RAMDocs`, `FRAMES`, `n=32` each) | `18.8%` MultiHop · `21.9%` NoLiMa · `0%` RAMDocs conflicts · `59.4%` FRAMES | **`71.9%`** MultiHop (`178 ms`) · **`68.8%`** NoLiMa (`@1 37.5%`) · **`57.5%`** RAMDocs P (`9.7%` misinfo) · **`96.9%`** FRAMES (`99.2%` recall, `123 ms`) | Isolated temp vaults · zero LLM API keys · strict authorization & homonym guards | `python3 scripts/evaluate_lumimax_benchmarks.py --den-only --limit 32 --seed 42` |
+| **End-to-End & Security Matrix** | — | **7 Ruby suites + 436+ Python tests + Node tests** | Dual secret scan, SSRF guard, fail-closed policy, rollback recovery | `python3 scripts/validate_upgrade.py --portable` |
 
-Full acceptance reports: [`docs/memory-review-acceptance.md`](docs/memory-review-acceptance.md) and [`docs/memory-review-followup-acceptance.md`](docs/memory-review-followup-acceptance.md).
+Full acceptance reports: [`docs/memory-review-acceptance.md`](docs/memory-review-acceptance.md), [`docs/memory-review-followup-acceptance.md`](docs/memory-review-followup-acceptance.md), [`docs/den-architecture-and-retrieval.md`](docs/den-architecture-and-retrieval.md), and [`docs/den-benchmark-exploration-report.md`](docs/den-benchmark-exploration-report.md).
 
 The [20-scenario A/B benchmark](docs/live-benchmark-report.md) covers guardrail recall, cross-agent access, Zone B isolation and superseded memories.
 
-The [public dataset benchmark](docs/public-dataset-benchmark.md) compares append-only BM25 and governed retrieval on LongMemEval-Cleaned Oracle and LoCoMo.
+The [public dataset benchmark](docs/public-dataset-benchmark.md) covers `LongMemEval-Cleaned Oracle`, `LoCoMo`, `MultiHop-RAG`, `NoLiMa-32K`, `RAMDocs`, and `FRAMES`.
 
 ---
 

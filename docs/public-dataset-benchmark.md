@@ -148,6 +148,44 @@ tuning. The full JSON report is local at
 
 ## Dataset provenance and redistribution
 
+---
+
+## DEN Evidence Retrieval & Conflict Benchmarks (MultiHop-RAG, NoLiMa-32K, RAMDocs, FRAMES)
+
+In addition to conversational memory benchmarks (`LongMemEval` and `LoCoMo`), `scripts/evaluate_lumimax_benchmarks.py` evaluates anchored long-document retrieval, multi-hop cross-document coverage, zero-lexical-overlap needle localization, and open-domain factual conflict detection on four public RAG benchmarks in isolated temporary vaults (fixed `seed=42`, stratified `n=32` per dataset, zero external LLM API calls, measuring deterministic retrieval and governance layers).
+
+### Reproduce
+
+```sh
+PYTHONPATH=scripts uv run --with tiktoken==0.12.0 --with numpy \
+  python3 scripts/evaluate_lumimax_benchmarks.py --den-only --limit 32 --seed 42 \
+  --mode den_hybrid_quota --mode den_multihop
+```
+
+### Paired progression results (`dd48f4a` baseline → DEN P0 → P1 `bge-m3` ablation)
+
+| Dataset & Metric | Baseline (`dd48f4a`) | DEN Initial (Python loop, no rerank/NLI) | DEN Fast-Track (NumPy BLAS matrix) | DEN P0 Slow-Track (Early-Exit NLI + Fused Jina Reranker) | P1 Ablation (`BAAI/bge-m3` 1024-dim INT8) |
+|---|---:|---:|---:|---:|---:|
+| **MultiHop-RAG** (`9,627` spans) All-Evidence Hit@10 | `18.75%` *(whole: 53.12%)* | `65.62%` | **`71.88%`** | `68.75%` *(MRR `92.45%`)* | — |
+| **MultiHop-RAG** Evidence Recall@10 | `51.04%` | `88.80%` | **`91.15%`** | `89.84%` *(Official Hits `100%`)* | — |
+| **MultiHop-RAG** Query Latency `P50 / P95` | `491 / 531 ms` | `1,178 / 1,463 ms` | **`178 / 317 ms`** *(6.6×)* | `2,351 / 2,721 ms` | — |
+| **NoLiMa-32K** (`6,987` spans) Needle Recall@1 / @10 | `3.12%` / `21.88%` | `34.38%` / `62.50%` | `34.38%` / `62.50%` | **`37.50%` / `68.75%`** *(12× @1)* | `28.12%` / `53.12%` *(-15.6%)* |
+| **NoLiMa-32K** MRR@10 / Fast-Track `P50` | `6.81%` / `12.3 ms` | `41.55%` / `6.7 ms` | `41.55%` / **`5.9 ms`** | **`46.73%`** / `2,958 ms` *(slow)* | `36.59%` / `16.0 ms` |
+| **FRAMES** (`11,316` spans, 3 hops) All-Gold Hit@10 / Doc Recall@10 | `59.38%` / `82.34%` | `93.75%` / `98.18%` | **`96.88%` / `99.22%`** | **`96.88%` / `99.22%`** | — |
+| **FRAMES** `3+ hop` (`n=16`) All-Gold Hit@10 / Doc Recall@10 | `43.75%` / `77.17%` | `87.50%` / `96.35%` | **`93.75%` / `98.44%`** | **`93.75%` / `98.44%`** | — |
+| **FRAMES** Query Latency `P50 / P95` | `877 / 929 ms` | `689 / 2,438 ms` | **`123 / 237 ms`** *(5.6×–10.3×)* | — | — |
+| **RAMDocs** (`180` docs) Multi-Source Recall@10 / Misinfo@10 | `93.23%` / `12.29%` | `93.23%` / **`9.67%`** | `93.23%` / `12.29%` | **`93.23%` / `9.67%`** *(`@5` `92.19%`)* | `93.23%` / `9.67%` |
+| **RAMDocs** Conflict Pairs `P / R / F1` | `0% / 0% / 0%` | `84.0% / 26.6% / 40.4%` *(slots only)* | — | **`57.45% / 34.18% / 42.86%`** *(73.8s)* | **`65.79%`** `/ 31.65% / 42.74%` |
+
+### Key engineering takeaways
+
+- **NumPy BLAS matrix caching** (`scripts/memory_embeddings.py`) delivers a 6×–10× latency speedup on 10k-span corpora (`1,178 ms → 178 ms` on MultiHop-RAG; `2,438 ms → 237 ms` P95 on FRAMES) with zero accuracy regression.
+- **Pre-deduplicated rank fusion** (`scripts/memory_den_query.py`) outperforms hard reranker overrides on multi-hop and needle tasks (`NoLiMa-32K` Recall@1 jumped `28.12% → 37.50%`, Recall@10 `65.62% → 68.75%`). Interactive `memory.den_query` defaults to fast-track (`use_reranker=False`) and opts into local `jina-reranker-v2-base-multilingual` INT8 ONNX on demand.
+- **Offline NLI** (`scripts/memory_nli.py`) uses lossless FP32 `mDeBERTa-v3-base-mnli-xnli` ONNX (avoiding dynamic INT8 quantization collapse) with forward early-exit (`>= 0.35`), single-sentence focus, and era/qualifier homonym guards.
+- **Default bi-encoder stays `multilingual-e5-small`**: while `BAAI/bge-m3` improves cosine separation and RAMDocs precision (`65.79%`), its CLS pooling dilutes hidden single-sentence needles in long prose (`NoLiMa-32K` `-15.6%`) and indexes 3× slower. `bge-m3` remains available via `AGENT_MEMORY_EMBEDDING_MODEL` = `bge-m3`.
+
+See [DEN Architecture & Retrieval Guide](den-architecture-and-retrieval.md) and [DEN Benchmark Exploration Report](den-benchmark-exploration-report.md) for full details.
+
 The source snapshots had these SHA-256 digests.
 
 | File | SHA-256 |

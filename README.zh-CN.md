@@ -13,8 +13,8 @@
 ```text
 Agent 自带记忆      = L1 缓存       （厂商本地、随时可丢弃）
 Agent Memory Hub    = 唯一真源      （Markdown + Git —— 可读、可 diff、可回滚）
-MCP 协议            = 跨端统一接口   （20 个标准工具 · stdio NDJSON + Content-Length）
-SQLite FTS5         = 派生检索索引   （随时可删可重建，绝非唯一真相）
+MCP 协议            = 跨端统一接口   （26 个标准工具 · stdio NDJSON + Content-Length）
+SQLite FTS5 + DEN   = 派生检索索引   （随时可删可重建，含分段/断言/NumPy BLAS 向量缓存）
 ```
 
 ## 安装试用
@@ -33,7 +33,7 @@ curl -fsSL https://raw.githubusercontent.com/AsherChenShi/agent-memory-hub/main/
 
 ![Agent Memory Hub 架构图](docs/assets/architecture.zh-CN.svg)
 
-> **当前能力** —— 已打通多 Agent MCP 记忆中枢（Codex、Claude Code、Antigravity 全局插件与会话级去重自动召回钩子、Gemini CLI、WorkBuddy、WorkBuddy AI，以及 ChatGPT / Gemini Web 最小权限公开只读沙箱）、跨平台 `SecretBackend`（macOS Keychain、Linux `libsecret`、1Password CLI、显式 `isolated-env`）、受控写入与四重物理门禁自动审批、Dreaming 离线增量整理、绑定接收方的 Workboard 回执、Telegram / 飞书长连接 / 微信 ClawBot 采集网关，以及 macOS + Linux 双平台 CI。
+> **当前能力** —— 已打通多 Agent MCP 记忆中枢（Codex、Claude Code、Antigravity 全局插件与会话级去重自动召回钩子、Gemini CLI、WorkBuddy、WorkBuddy AI，以及 ChatGPT / Gemini Web 最小权限公开只读沙箱）、**DEN 深层证据网络**（带锚点/引文哈希/脏标传导的长文档分段检索、**NumPy BLAS 向量矩阵加速 6×–10×**、可选本地离线 ONNX 重排与 NLI 冲突/引文验真、以及 `MD/HTML/PPTX` 可复核导出）、跨平台 `SecretBackend`（macOS Keychain、Linux `libsecret`、1Password CLI、显式 `isolated-env`）、受控写入与四重物理门禁自动审批、Dreaming 离线增量整理、绑定接收方的 Workboard 回执、Telegram / 飞书长连接 / 微信 ClawBot 采集网关，以及 macOS + Linux 双平台 CI。
 >
 > **诚实边界：** 仓库内的合成集与留出集基准用于验证候选召回与策略隔离，尚不等同于真实生产研发任务的端到端质量收益，后者仍需持续实测。公开分发隐私边界见 [public-distribution.md](docs/public-distribution.md)。
 
@@ -130,9 +130,9 @@ bin/agent-memory-cli secrets check
 
 ---
 
-## 全部 20 个 MCP 工具
+## 全部 26 个 MCP 工具
 
-`bin/agent-memory-mcp serve` 通过 stdio 提供 20 个标准工具（默认使用换行分隔 JSON，自动识别并兼容 LSP `Content-Length` 分帧）：
+`bin/agent-memory-mcp serve` 通过 stdio 提供 26 个标准工具（默认使用换行分隔 JSON，自动识别并兼容 LSP `Content-Length` 分帧）：
 
 | 类别 | MCP 工具 | 治理规则与行为说明 |
 |---|---|---|
@@ -144,6 +144,7 @@ bin/agent-memory-cli secrets check
 | **限权委托** | `memory.delegate_pack` | 为获授权的读取签发绑定任务且可过期的委托令牌 |
 | **Zone B 资料采集** | `memory.capture_link`, `memory.capture_text`, `memory.process_captures` | 默认防私网 SSRF 抓取网页/公众号文章转存 Markdown 至 `sources/`，并在 `inbox/needs-review/` 生成待审节点，永不自动升格 |
 | **Dreaming（仅草案）** | `memory.dream_next`, `memory.dream_read`, `memory.dream_refine`, `memory.dream_submit` | 分页读取只读快照、支持 1 次受限查询词扩展补搜，经结构与哈希校验后将待审草案保存至 `reports/dreams/` |
+| **DEN 深层证据网络** | `memory.den_ingest`, `memory.den_compile`, `memory.den_compile_commit`, `memory.den_query`, `memory.den_compare`, `memory.den_export` | 带锚点与 `quote_hash` 标脏的长文分段、NumPy BLAS 矩阵混合召回 + 可选离线 Reranker/NLI、限深逐跳验权图深查及 `MD / HTML / PPTX` 导出 |
 
 ### Zone W 任务协作板
 
@@ -163,13 +164,14 @@ Agent 通过 `memory.task_post(agent, task_id, note)` 写下交接进度，再�
 |---|---|---|---|---|
 | **60 组合成复盘召回测试**（`@10`，含 12 条干扰项） | `2/40`（5.0%，旧版 FTS） | **`27/40`**（67.5% 纯文本）/ **`36/40`**（90.0% 结构化范围） | `8/8` 不同版本免误报 · `0/6` 跨项目泄漏 · `0/6` 互补内容误报 | `python3 scripts/evaluate_memory_review.py` |
 | **24 组 SHA-256 留出集召回**（`@10`，+6 组近邻对照） | `11/24`（45.8% 纯词法） | **`22/24`**（91.7%，开启 1 次 `dream_refine`） | `0` 跨项目泄漏 · `0` 受限正文泄漏 | `python3 scripts/evaluate_memory_review_holdout.py` |
-| **端到端与安全回归矩阵** | — | **7 套 Ruby 阶段检查 + 276 项 Python 测试 + Node 测试** | 双重密钥拦截、SSRF 防护、Fail-Closed 策略、崩溃事务回滚 | `python3 scripts/validate_upgrade.py --portable` |
+| **4 项公开 RAG 与冲突基准**（`MultiHop-RAG`、`NoLiMa-32K`、`RAMDocs`、`FRAMES`，每集 `n=32`） | `18.8%` MultiHop · `21.9%` NoLiMa · `0%` RAMDocs 冲突 · `59.4%` FRAMES | **`71.9%`** MultiHop（`178 ms`）· **`68.8%`** NoLiMa（`@1 37.5%`）· **`57.5%`** RAMDocs 冲突精确率（`9.7%` 误导占比）· **`96.9%`** FRAMES（`99.2%` 召回，`123 ms`） | 全程隔离临时库 · 零外部 LLM API · 严格权限与同名消歧门禁 | `python3 scripts/evaluate_lumimax_benchmarks.py --den-only --limit 32 --seed 42` |
+| **端到端与安全回归矩阵** | — | **7 套 Ruby 阶段检查 + 436+ 项 Python 测试 + Node 测试** | 双重密钥拦截、SSRF 防护、Fail-Closed 策略、崩溃事务回滚 | `python3 scripts/validate_upgrade.py --portable` |
 
-完整验收报告见 [`docs/memory-review-acceptance.md`](docs/memory-review-acceptance.md) 与 [`docs/memory-review-followup-acceptance.md`](docs/memory-review-followup-acceptance.md)。
+完整验收与架构报告见 [`docs/memory-review-acceptance.md`](docs/memory-review-acceptance.md)、[`docs/memory-review-followup-acceptance.md`](docs/memory-review-followup-acceptance.md)、[`docs/den-architecture-and-retrieval.md`](docs/den-architecture-and-retrieval.md) 与 [`docs/den-benchmark-exploration-report.md`](docs/den-benchmark-exploration-report.md)。
 
 [20 场景 A/B 基准报告](docs/live-benchmark-report.md)覆盖避坑规则召回、跨 Agent 访问权限、Zone B 隔离和旧版记忆过滤。
 
-[公开数据集基准](docs/public-dataset-benchmark.md)对比了 LongMemEval-Cleaned Oracle 和 LoCoMo 上仅追加的 BM25 检索与带治理的检索。
+[公开数据集基准](docs/public-dataset-benchmark.md)覆盖 `LongMemEval-Cleaned Oracle`、`LoCoMo`、`MultiHop-RAG`、`NoLiMa-32K`、`RAMDocs` 与 `FRAMES` 六项公开评测集。
 
 ---
 

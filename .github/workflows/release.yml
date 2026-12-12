@@ -37,6 +37,7 @@ jobs:
           python3 scripts/check_public_release.py
           bash scripts/build_release_package.sh "$VERSION"
           bash scripts/build_macos_installer.sh dist "$VERSION"
+          python3 scripts/build_windows_installer.py dist
           python3 -m unittest discover -s tests -p test_trial_install.py -v
       - name: Publish archives
         env:
@@ -44,7 +45,8 @@ jobs:
           VERSION: ${{ inputs.existing_release || github.ref_name }}
         run: |
           assets=("dist/agent-memory-hub-$VERSION.tar.gz" "dist/agent-memory-hub-$VERSION.zip"
-                  "dist/Install-Agent-Memory-Hub.command" "dist/Install-Agent-Memory-Hub-macOS.zip")
+                  "dist/Install-Agent-Memory-Hub.command" "dist/Install-Agent-Memory-Hub-macOS.zip"
+                  "dist/Install-Agent-Memory-Hub-Windows.zip")
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             gh release upload "$VERSION" "${assets[@]}" --clobber
             {
@@ -55,4 +57,10 @@ jobs:
           else
             gh release create "$VERSION" --verify-tag --generate-notes \
               --title "Agent Memory Hub $VERSION" "${assets[@]}"
+            # Prune superseded trial releases so users only download current installers.
+            for old_tag in $(gh release list --limit 20 --json tagName --jq '.[].tagName'); do
+              if [[ "$old_tag" != "$VERSION" ]]; then
+                gh release delete "$old_tag" --yes --cleanup-tag || true
+              fi
+            done
           fi

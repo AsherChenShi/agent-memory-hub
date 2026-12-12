@@ -11,7 +11,9 @@ developer/reference docs and is the in-repo home for the directory layout.
 | `implementation-map.md` | as-built: plan→file map, divergences, change log | verified |
 | `local-memory-upgrade.md` | local Dreaming implementation, CLI and acceptance | implemented |
 | [`live-benchmark-report.md`](live-benchmark-report.md) | reproducible A/B benchmark for recall and memory governance | verified |
-| [`public-dataset-benchmark.md`](public-dataset-benchmark.md) | v2 BM25 and governed recall benchmark on LongMemEval-Cleaned Oracle and LoCoMo | verified |
+| [`public-dataset-benchmark.md`](public-dataset-benchmark.md) | public retrieval and conflict benchmarks (`LongMemEval`, `LoCoMo`, `MultiHop-RAG`, `NoLiMa-32K`, `RAMDocs`, `FRAMES`) | verified |
+| [`den-architecture-and-retrieval.md`](den-architecture-and-retrieval.md) | DEN evidence network, Schema v17, NumPy BLAS cache, offline Reranker/NLI, MCP/CLI and exports | implemented |
+| [`den-benchmark-exploration-report.md`](den-benchmark-exploration-report.md) | full exploration & A/B benchmark report (`dd48f4a` → P0 → P1 `bge-m3` ablation) | verified |
 | [`memory-review-followup-acceptance.md`](memory-review-followup-acceptance.md) | holdout recall and bounded Dreaming follow-up search | verified |
 | `usage.md` | full command reference (index/query, WorkBuddy setup and episode import, gateway, capture) | verified |
 | [`phone-gateway.md`](phone-gateway.md) | Telegram, Feishu and personal WeChat ClawBot setup, commands and troubleshooting | verified |
