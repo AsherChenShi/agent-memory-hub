@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "repository": "AsherChenShi/agent-memory-hub",
+  "version": "v0.4.0",
+  "study": [
+    32,
+    6,
+    23
+  ],
+  "zh": {
+    "intro": "Git for Agent Memory —— 本地优先、跨 Agent 通用、可人工审计的记忆与上下文治理层，支持 Codex、Claude Code、Antigravity、Gemini CLI、WorkBuddy、WorkBuddy AI 和其他 MCP 客户端共享同一份真源记忆。",
+    "sections": [
+      "安装试用",
+      "30 秒终端演示",
+      "架构与信任边界",
+      "为什么选择 Agent Memory Hub？",
+      "已支持的 Agent 与访问策略",
+      "安全与治理模型（已对账审计）",
+      "全部 26 个 MCP 工具",
+      "可复现基准评测与安全验证",
+      "快速开始",
+      "验证与自检"
+    ]
+  },
+  "en": {
+    "intro": "Git for Agent Memory — a local-first, human-auditable memory and context governance layer shared across Codex, Claude Code, Antigravity, Gemini CLI, WorkBuddy, WorkBuddy AI, and other MCP clients.",
+    "sections": [
+      "Install the trial",
+      "30-Second Walkthrough",
+      "Architecture & Trust Boundaries",
+      "Why Agent Memory Hub?",
+      "Supported Agents & Access Policies",
+      "Security Model (Reconciled & Audited)",
+      "All 26 MCP Tools",
+      "Reproducible Benchmarks & Validation",
+      "Quickstart"
+    ]
+  }
+}
