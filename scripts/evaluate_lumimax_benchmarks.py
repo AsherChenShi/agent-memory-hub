@@ -972,7 +972,7 @@ def main(argv=None):
             parser.error("NoLiMa-32K requires tiktoken==0.12.0")
     excluded = {}
     if args.holdout_from:
-        earlier = json.loads(args.holdout_from.read_text())
+        earlier = json.loads(args.holdout_from.read_text(encoding="utf-8"))
         excluded = {name: {case["id"] for case in data["cases"]}
                     for name, data in earlier["benchmarks"].items()}
         if any(not excluded.get(name) for name in datasets):
@@ -1012,7 +1012,7 @@ def main(argv=None):
         if args.paired_baseline.resolve() == (downloads.path / f"{args.report_name}.json").resolve():
             parser.error("--report-name would overwrite the paired baseline")
         command += f" --paired-baseline {shlex.quote(str(args.paired_baseline))}"
-        baseline = json.loads(args.paired_baseline.read_text())
+        baseline = json.loads(args.paired_baseline.read_text(encoding="utf-8"))
         # The checked-in dd48f4a report was generated from its parent worktree before commit.
         baseline_revisions = ("dd48f4a", "7bc667c54823e3378d29ca5244465ab3024ad515")
         if not baseline["revision"].startswith(baseline_revisions) or any(
@@ -1020,7 +1020,7 @@ def main(argv=None):
             parser.error("paired baseline must be dd48f4a with matching seed, limit, and hop budget")
     report = {"command": command, "seed": args.seed, "limit": args.limit, "max_hops": args.max_hops,
               "card_window_words": WINDOW, "card_stride_words": STRIDE, "whole_visible_chars": WHOLE_VISIBLE,
-              "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+              "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, encoding="utf-8").strip(),
               "platform": platform.platform(), "python": platform.python_version(), "sqlite": sqlite3.sqlite_version,
               "model": {"version": getattr(model, "model_version", memory_embeddings.MODEL_VERSION),
                         "assets": {name: fingerprint(assets / name) for name in ("model.onnx", "tokenizer.json")}},

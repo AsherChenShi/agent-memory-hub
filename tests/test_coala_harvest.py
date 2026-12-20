@@ -25,6 +25,8 @@ class HarvestTests(unittest.TestCase):
         self.home = self.root / 'home'
         self.mcp = load('coala_harvest_mcp', ROOT / 'bin/agent-memory-mcp')
         self.mcp.ROOT = self.root
+        self.mcp.DB_PATH = self.root / "indexes/memory.sqlite"
+        self.mcp.SOURCE_INDEX_PATH = self.root / "indexes/source-index.json"
         (self.root / 'projects' / 'demo').mkdir(parents=True)
         (self.root / 'policies').mkdir()
         for name in ('agent-permissions.yaml', 'inference.yaml'):
@@ -145,3 +147,30 @@ class HarvestTests(unittest.TestCase):
         self.assertEqual(list(self.root.glob('inbox/proposals/*.md')), [])
         self.assertEqual(list(self.root.glob('wiki/**/*.md')), [])
         self.assertNotIn('保留人工复核', (self.root / 'reports/dreams' / run['run_id'] / 'input.json').read_text())
+
+        from memory_changes import approve
+        from memory_tiers import resolve_approval_target
+        ids = memory_dream.propose(self.root, self.mcp, run["run_id"], [1, 2], confirmed=True)["proposals"]
+        for ident in ids.values():
+            path = self.root / "inbox/proposals" / (ident + ".md")
+            meta, body = self.mcp.split_frontmatter(path.read_text())
+            target = resolve_approval_target(self.root, None, meta["type"])
+            hashes = json.loads(meta["change_plan"])["evidence_hashes"]
+            for ref in hashes:
+                self.assertEqual(memory_episodes.get_event(self.root,self.mcp,"demo",ref)["access"], "reference")
+                with self.assertRaises(ValueError):
+                    memory_episodes.verify_local_ref(self.root,self.mcp,"demo",ref,"codex","wrong")
+            with memory_episodes.vault_lock(self.root):
+                result = approve(self.root, self.mcp, path, meta, body, target, "user")
+            self.assertEqual("active", result["status"])
+        self.assertEqual(len(list(self.root.glob("wiki/**/*.md"))), 2)
+
+    def test_open_thread_is_not_consumed(self):
+        from unittest.mock import patch
+        self.rows('.codex/sessions/active.jsonl', [
+            {'type': 'session_meta', 'timestamp': T, 'payload': {'id': 'active', 'cwd': '/workspace/demo'}},
+            self.codex('function_call', call_id='one', name='exec_command', arguments='{"cmd":"make"}')])
+        with patch.dict('os.environ', CODEX_THREAD_ID='active'):
+            self.assertEqual(self.scan()['run']['codex']['deferred'], 1)
+        self.assertEqual(self.scan()['events'], 1)
+        self.assertEqual(self.scan()['events'], 1)

@@ -214,7 +214,14 @@ check("capture-text creates proposed source and review node") do
   assert(node.include?("type: \"knowledge_node\""), "node should be a knowledge_node")
 
   search = run_json(BIN, "search", unique, "--agent", "codex", "--project", "example-project", "--limit", "5")
-  assert(search.fetch("items").any? { |item| item.fetch("id") == result.fetch("source_id") }, "captured source should be searchable")
+  # Proposed private sources must not be discoverable through body matches.
+  assert(search.fetch("items").empty?, "proposed private capture should stay hidden")
+
+  visible = run_json(BIN, "capture-text", "Shared capture #{unique}", "--title", "Shared Capture",
+                     "--agent", "codex", "--project", "example-project", "--sensitivity", "project-public")
+  cleanup_result_paths(visible)
+  search = run_json(BIN, "search", unique, "--agent", "codex", "--project", "example-project", "--limit", "5")
+  assert(search.fetch("items").any? { |item| item.fetch("id") == visible.fetch("source_id") }, "captured source should be searchable")
 end
 
 check("capture-link fetches HTML and cleans markdown") do

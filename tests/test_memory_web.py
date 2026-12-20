@@ -23,6 +23,26 @@ from memory_trace import append_pack
 from test_memory_foundation import ROOT, load
 
 
+class ConsoleSummaryTests(unittest.TestCase):
+    def test_registry_counts_personal_rows_and_reports_all_unbound_tags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "indexes").mkdir()
+            entry = dict(id="demo-service", roots=[str(root)], confirmed_by="user", confirmed_at="2026-01-01")
+            (root / "indexes/projects.local.json").write_text(json.dumps(dict(version=1, projects=[entry])))
+            rows = [dict(project="demo-service", layer="personal"), dict(project="demo-service", layer="team"),
+                    dict(project="历史", layer="team"), dict(project="old", layer="personal")]
+            snapshot = memory_obsidian.project_snapshot(root, rows, [])
+            self.assertEqual(1, snapshot["projects"][0]["active_count"])
+            self.assertEqual([dict(project="old", active_count=1), dict(project="历史", active_count=1)],
+                             snapshot["unregistered_projects"])
+
+    def test_legacy_compaction_counters_require_positive_recorded_values(self):
+        for value in (0, None, "0", False, -1, 3):
+            self.assertEqual(value == 3, memory_obsidian.has_pointers(
+                {"filtered_summary": {"budget_compacted_count": value}}))
+
+
 class WebConsoleTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -123,7 +143,18 @@ class WebConsoleTests(unittest.TestCase):
         self.assertEqual(415, self.request("/api/workboard", {}, {"Content-Type": "text/plain"})[0])
         status, page, headers = self.request("/")
         self.assertEqual(200, status)
-        self.assertIn(b"/app.js", page)
+        self.assertIn('lang="zh-CN"'.encode(), page)
+        self.assertIn("Agent Memory Hub · 治理中心".encode(), page)
+        for path, mime in {
+            "/styles.css": "text/css", "/app.js": "text/javascript", "/graph.js": "text/javascript",
+            "/graph-space.js": "text/javascript", "/studio.js": "text/javascript", "/review.js": "text/javascript",
+            "/markdown.js": "text/javascript", "/favicon.svg": "image/svg+xml",
+        }.items():
+            with self.subTest(asset=path):
+                code, body, asset_headers = self.request(path)
+                self.assertEqual(200, code)
+                self.assertTrue(body)
+                self.assertEqual(mime, asset_headers.get_content_type())
         self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
         self.assertEqual("no-referrer", headers["Referrer-Policy"])
         self.assertEqual(404, self.request("/../policies/agent-permissions.yaml")[0])
@@ -143,7 +174,7 @@ class WebConsoleTests(unittest.TestCase):
         import memory_den_ingest
 
         card_id = "den-evidence-card"
-        self.note(card_id, scope="project", project="contract", sensitivity="project-public")
+        self.note(card_id, body="Acme's budget is 120 USD.", scope="project", project="contract", sensitivity="project-public")
         self.mcp.refresh_index()
         public = self.write("terms.md", "# Billing\n\nAcme's budget is 120 USD.")
         private = self.write("private.md", "# Billing\n\nAcme private-original marker.")
@@ -166,6 +197,10 @@ class WebConsoleTests(unittest.TestCase):
             hidden_span = conn.execute("SELECT span_id FROM evidence_spans WHERE source_id=?", (hidden,)).fetchone()[0]
         self.assertEqual(self.request(f"/api/den/span?span_id={hidden_span}")[0], 404)
         self.assertEqual(self.request("/api/den/card-evidence?memory_id=missing")[0], 404)
+        self.note(card_id, body="Acme's budget is 180 USD.", scope="project", project="contract", sensitivity="project-public")
+        self.assertEqual(self.ok(card_route)["health"], {"stale_dirty": 1})
+        self.note(card_id, body="Acme's budget is 120 USD.", scope="project", project="contract", sensitivity="project-public")
+        self.assertEqual(self.ok(card_route)["health"], {"verified": 1})
         public.write_text("# Billing\n\nAcme's budget is 200 USD.")
         memory_den_ingest.ingest(self.mcp, public, **options)
         self.assertEqual(self.ok(card_route)["health"], {"stale_dirty": 1})
@@ -355,6 +390,80 @@ class WebConsoleTests(unittest.TestCase):
         self.assertFalse((self.root / "logs/packs.ndjson").exists())
         self.assertFalse((self.root / "logs/recalls.jsonl").exists())
 
+    def test_unicode_projects_and_readonly_cwd_simulation(self):
+        self.note("security", project="信息安全", scope="project")
+        self.launch()
+        api = "/api/simulate-pack"
+        query = {"agent": "codex", "task": "verification checklist"}
+        for project in ("信息安全", "研发知识库", "安全架构"):
+            self.assertEqual(project, self.ok(api, dict(query, project=project))["full"]["project"])
+        for key, values in (("project", [".", "..", "a/b", "a\\b", "x" * 129, "a\n", [], False]),
+                            ("cwd", ["relative", "/a/../b", "/bad\x00", "/" + "x" * 1024, 1, {}])):
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    self.assertEqual(400, self.request(api, dict(query, **{key: value}))[0])
+
+        base = self.root.parent / "workspace"
+        ignored = base / "ignored"
+        unknown = self.root.parent / "new-repo"
+        for repo in (ignored, unknown):
+            (repo / ".git").mkdir(parents=True)
+        registry = self.write("indexes/projects.local.json", json.dumps({
+            "version": 1, "auto_register": True, "ignored_roots": [str(ignored)],
+            "projects": [{"id": "信息安全", "aliases": ["security"], "roots": [str(base)],
+                          "confirmed_by": "user", "confirmed_at": "2026-01-01"}],
+        }))
+        before = registry.read_bytes(), registry.stat().st_mtime_ns
+        with mock.patch("memory_projects.registry_for_cwd", side_effect=AssertionError("registration attempted")), \
+                mock.patch("memory_security_state.save_ticket", side_effect=AssertionError("ticket written")):
+            for cwd, project in ((base / "子目录", "信息安全"), (ignored, ""), (unknown, "")):
+                packs = self.ok(api, dict(query, cwd=str(cwd), task_id="preview", delegation_sensitivity="public"))
+                for pack in packs.values():
+                    self.assertEqual(project, pack["project"] or "")
+                    self.assertEqual(bool(project), "security" in pack["source_ids"])
+            alias = self.ok(api, dict(query, project="security", delegation_sensitivity="public"))
+            self.assertEqual("信息安全", alias["delegated"]["project"])
+            self.assertEqual(400, self.request(api, dict(query, project="信息安全", cwd=str(ignored)))[0])
+        self.assertEqual(before, (registry.read_bytes(), registry.stat().st_mtime_ns))
+        self.assertFalse((self.root / "logs/packs.ndjson").exists())
+        with self.assertRaisesRegex(ValueError, "personal"):
+            self.mcp.context_pack(dict(query, strict_read=True, task_id="preview", local_preview=True))
+
+    def test_bootstrap_registry_drift_and_pack_monitoring(self):
+        for index, project in enumerate(("信息安全", "SEC", "安全架构", "global")):
+            self.note("note-" + str(index), project=project, scope="project")
+        self.note("prop_pending", relative="inbox/proposals/prop_pending.md", status="proposed",
+                  scope="project", project="信息安全")
+        initial = self.launch()
+        self.assertFalse(initial["project_registry"]["configured"])
+        self.assertEqual([], initial["project_registry"]["unregistered_projects"])
+        empty = dict(total_packs=0, rules_blocked_count=0, avg_content_bytes=None,
+                     pointer_packs_count=0, receipt_capable_count=0)
+        self.assertEqual(empty, initial["telemetry"]["pack_summary"])
+        entry = dict(id="信息安全", aliases=["sec"], roots=[str(self.root)], confirmed_by="user",
+                     confirmed_at="2026-01-01")
+        ignored = [str(self.root / "ignored")]
+        self.write("indexes/projects.local.json", json.dumps(dict(
+            version=1, projects=[entry], ignored_roots=ignored, auto_register=True)))
+        registry = self.ok("/api/bootstrap")["project_registry"]
+        self.assertEqual(dict(configured=True, auto_register=True, ignored_roots=ignored,
+                              projects=[dict(entry, active_count=1, proposal_count=1)],
+                              unregistered_projects=[dict(project="安全架构", active_count=1)]), registry)
+        self.write("logs/packs.ndjson", "")
+        self.assertEqual(empty, self.ok("/api/bootstrap")["telemetry"]["pack_summary"])
+        for row in [
+            dict(pack_id="a", action="reload_required", content_bytes=0, rules_incomplete_reasons=["rule_budget"]),
+            dict(pack_id="b", content_bytes=101, receipt_capable=True, delivery_items=[{"render_kind": "compact"}]),
+            dict(pack_id="c", pack_reference_ids=["a"], receipt_capable=1),
+            dict(pack_id="d", rules_incomplete_reasons=["rule_count"]),
+            dict(pack_id="e", delegation_jti="delegated", content_bytes=200),
+            dict(pack_id="f", tool="get"), dict(pack_id="g", entry_point="delegated"),
+        ]:
+            append_pack(self.root, row)
+        self.assertEqual(dict(total_packs=4, rules_blocked_count=2, avg_content_bytes=50,
+                              pointer_packs_count=2, receipt_capable_count=1),
+                         self.ok("/api/bootstrap")["telemetry"]["pack_summary"])
+
     def test_approve_reject_exact_and_batch_scope(self):
         proposal = self.proposal("Approve me")
         reject = self.proposal("Reject me")
@@ -409,6 +518,154 @@ class WebConsoleTests(unittest.TestCase):
         self.assertTrue((self.root / stale["saved"]["path"]).is_file())
         result = self.ok(api, dict(confirm, revision=stale["saved"]["revision"]))
         self.assertEqual(item["id"], result["approval"]["approved"])
+
+    def test_review_card_legacy_sections_sources_and_risk_peers(self):
+        self.note("earlier", type="rule", topic_key="review.sample", applies_when="When the earlier rule applies")
+        proposal = self.proposal("Sample review", type="pitfall", topic_key="review.sample")
+        path = self.root / proposal["path"]
+        meta, _ = self.mcp.split_frontmatter(path.read_text())
+        meta.update(type="fact", sources=[{"url": "https://example.test/evidence"}],
+                    supersedes=["earlier"], verification_kind="tool_observed")
+        body = ("# Sample review\n\n## Summary\n**Check this.**\n\n## Detail\n# Sample review\n"
+                "Observe `scripts/example.py` and [results](https://example.test/check).\n"
+                "```text\n## Detail\n# Sample review\n```\n\n## Review\n"
+                f"- Approve: `agent-memory-cli proposals approve {meta['id']}`\n")
+        path.write_text(self.mcp.markdown_with_frontmatter(meta, body))
+        snapshot = self.launch()
+        item = snapshot["proposals"][0]
+        self.assertEqual(("fact", "L3", ["governing_conflict"]),
+                         (item["type"], item["tier"], item["risk_reasons"]))
+        self.assertEqual(["earlier"], [peer["id"] for peer in item["topic_peers"]])
+        self.assertEqual("**Check this.**", item["review_summary"])
+        note = self.ok("/api/note?id=" + proposal["path"])
+        review = note["review"]
+        self.assertEqual("tool_observed", review["verification"])
+        self.assertEqual(["earlier"], review["replacement_refs"])
+        self.assertEqual(["https://example.test/evidence", "scripts/example.py", "https://example.test/check"],
+                         review["source_refs"])
+        self.assertEqual(1, review["detail"].count("# Sample review"))
+        self.assertNotIn("agent-memory-cli", review["detail"])
+        self.assertIn("agent-memory-cli", note["markdown"])
+
+    def test_web_edit_preview_save_approve_and_audit(self):
+        proposal = self.proposal("Review before handover", type="preference")
+        path = self.root / proposal["path"]
+        meta, body = self.mcp.split_frontmatter(path.read_text())
+        sources = [{"url": "https://example.test/evidence"}]
+        path.write_text(self.mcp.markdown_with_frontmatter(dict(meta, sources=sources), body))
+        snapshot = self.launch()
+        revision = snapshot["proposals"][0]["revision"]
+        self.assertEqual("L1", snapshot["proposals"][0]["tier"])
+        api = "/api/proposals/action"
+        draft = {"title": "Check the retry", "type": "pitfall", "applies_when": "When a retry fails",
+                 "summary": "**Verify the retry.**", "detail": "Inspect the exit status."}
+        payload = {"id": proposal["proposal_id"], "draft": draft, "revision": revision}
+        before = path.read_bytes()
+        preview = self.ok(api, dict(payload, action="preview-edit"))
+        self.assertEqual("L2", preview["tier"])
+        self.assertIn("individual_type", preview["risk_reasons"])
+        self.assertTrue(preview["target_path"].startswith("wiki/pitfalls/"))
+        self.assertEqual(before, path.read_bytes())
+        invalid = dict(payload, action="edit-and-approve", confirmed=True, confirmation="0" * 64)
+        self.assertEqual(409, self.request(api, invalid)[0])
+        self.assertEqual(before, path.read_bytes())
+        saved = self.ok(api, dict(payload, action="edit"))
+        self.assertNotEqual(revision, saved["revision"])
+        self.assertEqual(digest(path.read_bytes()), saved["revision"])
+        self.assertFalse((self.root / preview["target_path"]).exists())
+        self.assertEqual(409, self.request(api, dict(payload, action="edit"))[0])
+        loaded = self.ok("/api/note?id=" + proposal["path"])
+        self.assertEqual(sources, loaded["frontmatter"]["sources"])
+        self.assertEqual(draft["summary"], loaded["review"]["summary"])
+        self.assertEqual(draft["detail"], loaded["review"]["detail"])
+        self.assertNotIn("proposals approve", loaded["body"])
+        saved_audit, = (self.root / "inbox/transactions").glob("web-edit-*.json")
+        record = json.loads(saved_audit.read_text())
+        self.assertEqual("committed", record["state"])
+        self.assertEqual(set(draft), set(record["web_edit"]["fields"]))
+        self.assertEqual(revision, record["web_edit"]["before_sha256"])
+        self.assertEqual(saved["revision"], record["web_edit"]["after_sha256"])
+
+        draft["detail"] = "Verify the status code and reread the diagnostic."
+        payload["revision"] = saved["revision"]
+        preview = self.ok(api, dict(payload, action="preview-edit"))
+        confirm = dict(payload, action="edit-and-approve", confirmed=True, confirmation=preview["confirmation"])
+        changed = dict(draft, detail="A different edit after the confirmation preview.")
+        self.assertEqual(409, self.request(api, dict(confirm, draft=changed))[0])
+        pending_raw = path.read_bytes()
+        with mock.patch("memory_changes.check_tombstones", side_effect=ValueError("blocked")):
+            self.assertEqual(400, self.request(api, confirm)[0])
+        self.assertEqual(pending_raw, path.read_bytes())
+        result = self.ok(api, confirm)
+        approved = self.ok("/api/note?id=" + result["approval"]["to"])
+        self.assertEqual("active", approved["status"])
+        self.assertEqual("web_ui", approved["frontmatter"]["approved_by"])
+        self.assertEqual(draft["detail"], approved["review"]["detail"].split("\n\n## Lineage")[0])
+        self.assertEqual(sources, approved["frontmatter"]["sources"])
+        self.assertFalse(path.exists())
+        audit = self.root / "inbox/transactions" / (proposal["proposal_id"] + ".json")
+        record = json.loads(audit.read_text())
+        self.assertEqual(["detail"], record["web_edit"]["fields"])
+        self.assertEqual(saved["revision"], record["web_edit"]["before_sha256"])
+        self.assertEqual(pending_raw.decode(), record["files"][proposal["path"]]["before"])
+        self.assertEqual(409, self.request(api, confirm)[0])
+
+    def test_web_edit_approval_restores_original_bytes_after_index_failure(self):
+        proposal = self.proposal("Line ending recovery")
+        path = self.root / proposal["path"]
+        raw = path.read_bytes().replace(b"\n", b"\r\n")
+        path.write_bytes(raw)
+        self.launch()
+        api = "/api/proposals/action"
+        payload = {"id": proposal["proposal_id"], "revision": digest(raw), "draft": {
+            "title": "Updated recovery", "type": "decision", "applies_when": "",
+            "summary": "Recovery choice.", "detail": "Use a journaled write.",
+        }}
+        preview = self.ok(api, dict(payload, action="preview-edit"))
+        target = self.root / preview["target_path"]
+        original_refresh = self.mcp._refresh_index
+
+        def fail_after_write(*args, **kwargs):
+            if target.is_file():
+                raise OSError("synthetic index write failure")
+            return original_refresh(*args, **kwargs)
+
+        confirm = dict(payload, action="edit-and-approve", confirmation=preview["confirmation"], confirmed=True)
+        with mock.patch.object(self.mcp, "_refresh_index", side_effect=fail_after_write):
+            self.assertEqual(500, self.request(api, confirm)[0])
+        self.assertFalse(target.exists())
+        self.assertEqual(raw, path.read_bytes())
+        audit = self.root / "inbox/transactions" / (proposal["proposal_id"] + ".json")
+        self.assertEqual("rolled_back", json.loads(audit.read_text())["state"])
+        self.assertEqual(preview["target_path"], self.ok(api, confirm)["approval"]["to"])
+
+    def test_web_edit_blocks_secrets_and_externally_changed_bytes(self):
+        proposal = self.proposal("Inspect the evidence")
+        self.launch()
+        path = self.root / proposal["path"]
+        raw = path.read_bytes()
+        api = "/api/proposals/action"
+        draft = {"title": "Inspect the evidence", "type": "knowledge_node", "applies_when": "",
+                 "summary": "Synthetic summary.", "detail": "Synthetic details."}
+        payload = {"id": proposal["proposal_id"], "draft": draft, "revision": digest(raw)}
+        fake_secret = "password" + " = " + '"' + "dummy-not-a-real-secret-value" + '"'
+        for field in ("title", "summary", "detail", "applies_when"):
+            for action in ("preview-edit", "edit", "edit-and-approve"):
+                with self.subTest(field=field, action=action):
+                    status, result, _ = self.request(api, dict(payload, action=action,
+                                                               draft=dict(draft, **{field: fake_secret})))
+                    self.assertEqual(400, status, result)
+                    self.assertNotIn(fake_secret, repr(result))
+                    self.assertEqual(raw, path.read_bytes())
+        preview = self.ok(api, dict(payload, action="preview-edit"))
+        path.write_bytes(raw + b"\nExternal change.\n")
+        for action in ("preview-edit", "edit", "edit-and-approve"):
+            status, error, _ = self.request(api, dict(payload, action=action, confirmed=True,
+                                                       confirmation=preview["confirmation"]))
+            self.assertEqual(409, status)
+            self.assertTrue(error["error"].startswith("REVISION_CONFLICT:"))
+        self.assertTrue(path.read_bytes().endswith(b"External change.\n"))
+        self.assertFalse(list((self.root / "inbox/transactions").glob("*.json")))
 
     def test_capture_studio_promote_and_canonical_edit_supersede(self):
         self.note("source", relative="sources/web/source.md", type="source")
@@ -632,6 +889,7 @@ class WebConsoleTests(unittest.TestCase):
                                                             "expected_sha256": digest(path.read_bytes()), "body": "Overwrite"})[0])
 
     def test_cli_repo_isolation_and_no_open(self):
+        self.note("cli-smoke", title="本机记忆测试")
         launch = subprocess.Popen(
             [sys.executable, "-B", str(ROOT / "bin/agent-memory-cli"), "ui", "--repo", str(self.root),
              "--port", "0", "--no-open"],
@@ -640,9 +898,74 @@ class WebConsoleTests(unittest.TestCase):
         try:
             line = launch.stdout.readline()
             self.assertRegex(line, r"http://127\.0\.0\.1:\d+/launch\?token=")
+            self.assert_cli_http(line.split()[-1])
         finally:
             launch.terminate()
             launch.communicate(timeout=8)
+
+    def assert_cli_http(self, url):
+        from urllib.parse import urlsplit
+        launch = urlsplit(url)
+        conn = http.client.HTTPConnection(launch.hostname, launch.port, timeout=8)
+        try:
+            conn.request("GET", launch.path + "?" + launch.query)
+            response = conn.getresponse()
+            self.assertEqual(302, response.status)
+            cookie = response.headers["Set-Cookie"].split(";", 1)[0]
+            response.read()
+            for route in ("/", "/styles.css", "/app.js", "/graph.js", "/graph-space.js", "/studio.js", "/favicon.svg",
+                          "/api/bootstrap", "/api/note?id=cli-smoke"):
+                with self.subTest(route=route):
+                    conn.request("GET", route, headers={"Cookie": cookie})
+                    response = conn.getresponse()
+                    self.assertEqual(200, response.status)
+                    body = response.read()
+                    self.assertTrue(body)
+                    if route.startswith("/api/note"):
+                        self.assertEqual("本机记忆测试", json.loads(body)["title"])
+        finally:
+            conn.close()
+
+    def test_applies_when_indexed_for_recall_and_web_edit_project_and_hard_rule(self):
+        import memory_embeddings
+        self.note("trigger-indexed", title="Generic cache guide", body="Keep cache entries small.",
+                  applies_when="When diagnosing quartz-beacon-991 failover spikes")
+        self.mcp._refresh_index()
+        recalled = self.mcp.search_memories({"agent": "codex", "query": "quartz-beacon-991"})
+        self.assertIn("trigger-indexed", [item["id"] for item in recalled["items"]])
+        passage = memory_embeddings.passage("Generic cache guide", "Keep cache entries small.",
+                                            "Keep cache entries small.",
+                                            applies_when="When diagnosing quartz-beacon-991 failover spikes")
+        self.assertIn("quartz-beacon-991", passage)
+
+        prop_path = self.root / "inbox/proposals/prop_proj_edit.md"
+        prop_path.parent.mkdir(parents=True, exist_ok=True)
+        prop_path.write_text(self.mcp.markdown_with_frontmatter({
+            "id": "prop_proj_edit", "title": "Project norm test", "type": "preference",
+            "status": "proposed", "scope": "project", "project": "/work/信息安全",
+            "sensitivity": "public", "created_at": "2026-12-09T00:00:00Z", "updated_at": "2026-12-09T00:00:00Z",
+        }, "## Summary\nOriginal summary.\n"), encoding="utf-8")
+        self.launch()
+        note = self.ok("/api/note?id=inbox/proposals/prop_proj_edit.md")
+        preview = self.ok("/api/proposals/action", {
+            "action": "preview-edit", "id": "prop_proj_edit", "revision": note["sha256"],
+            "draft": {
+                "title": "Project norm test", "type": "hard_rule", "project": "/work/信息安全/",
+                "applies_when": "在信息安全仓库新增规则时", "summary": "Normalized summary.", "detail": "Normalized detail.",
+            },
+        })
+        self.assertEqual("信息安全", preview["project"])
+        self.assertEqual("project", preview["scope"])
+        self.assertEqual("wiki/project-rules/prop_proj_edit.md", preview["target_path"])
+        global_preview = self.ok("/api/proposals/action", {
+            "action": "preview-edit", "id": "prop_proj_edit", "revision": note["sha256"],
+            "draft": {
+                "title": "Project norm test", "type": "hard_rule", "project": "",
+                "applies_when": "跨项目交付代码时", "summary": "Global summary.", "detail": "Global detail.",
+            },
+        })
+        self.assertEqual("", global_preview["project"])
+        self.assertEqual("global", global_preview["scope"])
 
 
 if __name__ == "__main__":

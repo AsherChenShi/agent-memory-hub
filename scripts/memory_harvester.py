@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 import stat
+from memory_projects import MixedRoots, match, registry, registry_for_cwd
+from memory_v11 import enabled
 
 from memory_episodes import (
     HARVEST_ORIGIN, HARVEST_SENSITIVITY, _event_json, _first_field, _normalize,
@@ -152,7 +154,7 @@ def claude_turns(record, payload, outgoing):
     outgoing.insert(0, message(role, text))
 
 
-def antigravity_turns(record, state, outgoing):
+def antigravity_turns(record, state, outgoing, scoped):
     kind = record.get('type')
     if kind == 'USER_INPUT':
         outgoing.append(message('user', record.get('content')))
@@ -167,10 +169,12 @@ def antigravity_turns(record, state, outgoing):
             name = call.get('name') if isinstance(call.get('name'), str) else None
             state['pending'].append([ident, name])
             args = call.get('args')
-            if isinstance(args, dict):
+            # A tool's target directory need not be the host session's project.
+            if isinstance(args, dict) and not scoped:
                 cwd = _first_field(args, 'cwd', 'Cwd', 'workdir', 'working_directory')
                 if isinstance(cwd, str) and cwd.startswith('/'):
                     state['cwd'] = cwd
+                    state.pop('host_cwd', None)
             outgoing.append(tool('tool_call', ident, name, args, call))
     elif kind in ('GENERIC', 'ERROR_MESSAGE', 'TOOL_RESULT') and state['pending']:
         content = as_text(record.get('content', record.get('error')))
@@ -184,7 +188,7 @@ def antigravity_turns(record, state, outgoing):
             outgoing.append(tool('tool_result', ident, name, content, record))
 
 
-def parse_row(host, record, state):
+def parse_row(host, record, state, scoped):
     payload = record.get('payload') if host == 'codex' else record.get('message') if host == 'claude_code' else None
     payload = payload if isinstance(payload, dict) else {}
     outgoing = []
@@ -198,7 +202,7 @@ def parse_row(host, record, state):
     elif host == 'claude_code':
         claude_turns(record, payload, outgoing)
     elif host == 'antigravity':
-        antigravity_turns(record, state, outgoing)
+        antigravity_turns(record, state, outgoing, scoped)
     else:
         kind = record.get('type')
         row = _workbuddy_fields(record)
@@ -218,6 +222,8 @@ def parse_row(host, record, state):
     if isinstance(cwd, str) and cwd.startswith('/'):
         # Metadata comes from the host envelope. Treat prose and tool payloads as evidence only.
         state['cwd'] = cwd
+        if host == 'antigravity':
+            state['host_cwd'] = True
     if isinstance(session, str) and session:
         state.setdefault('native_session', session)
     if time is not None:
@@ -242,8 +248,7 @@ def unchanged(cursor, info):
     return cursor and cursor['file'] == cursor_identity(info) and tuple(cursor['stat']) == (info.st_size, info.st_mtime_ns)
 
 
-def project_for(mcp, cwd):
-    project = mcp.detect_project(cwd)
+def _legacy_project(project, cwd):
     if not project and cwd:
         leaf = Path(cwd).name
         # Preserve attribution for a working directory outside the registered projects.
@@ -253,6 +258,56 @@ def project_for(mcp, cwd):
             except ValueError:
                 pass
     return project or 'unassigned'
+
+
+def _unregistered_route(mcp, cwd, detected):
+    # Mirror the read order (Git root, then known project). A newly seen
+    # repository name is a preview candidate only, never a new assignment.
+    resolved = mcp.project_for_cwd(cwd or '') or detected
+    if resolved and resolved != detected and resolved not in mcp._known_projects():
+        return 'unassigned'
+    try:
+        return identifier(resolved)
+    except ValueError:
+        return 'unassigned'
+
+
+def project_for(mcp, cwd):
+    data = registry_for_cwd(mcp.ROOT, cwd)
+    if data and (data.guarded or enabled()):
+        return match(data, cwd) or 'unassigned'
+    project = mcp.detect_project(cwd or '')
+    if not enabled():
+        return _legacy_project(project, cwd)
+    return _unregistered_route(mcp, cwd, project)
+
+
+def _scope_project(root, mcp, cwd, drafts, prior, counts):
+    """Resolve a batch once, before assigning any of its events to a project."""
+    paths = {path for _, _, path, _ in drafts}
+    paths.add(cwd)
+    try:
+        data = registry_for_cwd(root, cwd, prior, batch=paths)
+    except MixedRoots:
+        counts['scope_conflicts'] += 1
+        return None
+    if data is not None:
+        projects = {match(data, path) or 'unassigned' for path in paths}
+    else:
+        # Compare existing detection with the leaf fallback without granting
+        # project scope to a new directory name or logging any candidate paths.
+        detected = {path: mcp.detect_project(path or '') for path in paths}
+        routes = {path: _unregistered_route(mcp, path, project)
+                  for path, project in detected.items()}
+        projects = set(routes.values())
+        counts['scope_preview_checked'] += 1
+        if any(_legacy_project(project, path) != routes[path]
+               for path, project in detected.items()):
+            counts['scope_preview_changed'] += 1
+    if len(projects) != 1 or (prior and prior not in projects):
+        counts['scope_conflicts'] += 1
+        return None
+    return projects.pop()
 
 
 def events_from_file(root, mcp, host, path, previous, known_sessions):
@@ -265,6 +320,11 @@ def events_from_file(root, mcp, host, path, previous, known_sessions):
                    and previous['anchor'] == snapshot_identity(file, offset))
         state = previous.copy() if resumed else {'offset': 0, 'pending': [], 'workbuddy_calls': {}}
         state.update(pending=list(state['pending']), workbuddy_calls=dict(state['workbuddy_calls']))
+        data = registry(root)
+        scoped = enabled() or bool(data and data.guarded)
+        if scoped and host == 'antigravity' and not state.get('host_cwd'):
+            # A cursor from legacy mode may contain a tool's target.
+            state.pop('cwd', None)
         file.seek(state['offset'])
         drafts, counts = [], Counter()
         while file.tell() < info.st_size:
@@ -281,7 +341,7 @@ def events_from_file(root, mcp, host, path, previous, known_sessions):
                 record = json.loads(line.decode('utf-8-sig'))
                 if not isinstance(record, dict):
                     raise ValueError('record must be an object')
-                turns = parse_row(host, record, state)
+                turns = parse_row(host, record, state, scoped)
             except (ValueError, OverflowError, TypeError):
                 counts['malformed'] += 1
                 continue
@@ -300,9 +360,18 @@ def events_from_file(root, mcp, host, path, previous, known_sessions):
         matches = UUID.findall(path.stem)
         native = matches[-1] if matches else None
     if native and native == os.environ.get('CODEX_THREAD_ID') and host == 'codex':
-        return state, counts, []
+        counts['deferred'] += 1
+        return previous, counts, []
     sid = session_key(host, native or path)
-    project = known_sessions.get(sid) or project_for(mcp, state.get('cwd', ''))
+    project = known_sessions.get(sid)
+    if scoped:
+        project = _scope_project(root, mcp, state.get('cwd'), drafts, project, counts)
+        if project is None:
+            # No partial import, reassignment, or cursor advancement. The next
+            # scan can retry the same bytes after a reviewed mapping correction.
+            return previous, counts, []
+    else:
+        project = project or project_for(mcp, state.get('cwd', ''))
     state.update(session_id=sid, project=project)
     if not drafts:
         return state, counts, []
@@ -388,6 +457,16 @@ def harvest(root, mcp, *, limit=None, home=None):
                     cursor, counts, added = events_from_file(root, mcp, host, path, previous, state['sessions'])
                 except (OSError, ValueError):
                     run['errors'] += 1
+                    continue
+                if counts['deferred']:
+                    run['deferred'] += 1
+                    run['scanned'] -= 1
+                    continue
+                if counts['scope_conflicts']:
+                    # Held sessions cannot consume the per-host allowance on
+                    # every scan and indefinitely starve valid sessions.
+                    run.update(counts)
+                    run['scanned'] -= 1
                     continue
                 state['files'][key] = cursor
                 counts['events'] = len(added)

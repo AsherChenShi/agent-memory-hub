@@ -28,7 +28,7 @@ class StalenessAndHealthTests(unittest.TestCase):
         for directory in ('policies', 'docs/startup', 'exports'):
             shutil.copytree(ROOT / directory, self.root / directory)
         for directory in ('wiki/nodes', 'inbox/proposals', 'profile', 'agents',
-                          'projects/ai-security', '.git/hooks', 'bin', 'scripts/hooks'):
+                          'projects/example-project', '.git/hooks', 'bin', 'scripts/hooks'):
             (self.root / directory).mkdir(parents=True)
         for filename in ('bin/agent-memory-cli', 'bin/agent-memory-mcp', 'scripts/hooks/pre-commit'):
             shutil.copy2(ROOT / filename, self.root / filename)
@@ -63,14 +63,14 @@ class StalenessAndHealthTests(unittest.TestCase):
 
     def test_policy_votes_and_index_backfill_reach_search_pack_and_cli(self):
         threshold = self.mcp.staleness_threshold
-        project = {'scope': 'project', 'project': 'ai-security'}
+        project = {'scope': 'project', 'project': 'example-project'}
         self.assertEqual(90, threshold('project_rule', 'user_confirmed'))
         self.assertEqual(60, threshold('project_rule', 'user_confirmed', **project))
         self.assertEqual(365, threshold('decision', 'accepted_decision', **project))
         self.assertEqual(14, threshold('project_rule', 'user_confirmed', **project,
                                        tags=['tool-version', 'model-pricing']))
         self.assertEqual(30, threshold('project_rule', 'inferred', **project))
-        self.assertEqual(90, threshold('project_rule', 'user_confirmed', scope='global', project='ai-security'))
+        self.assertEqual(90, threshold('project_rule', 'user_confirmed', scope='global', project='example-project'))
         self.assertIsNone(threshold('decision', 'accepted_decision'))
         self.memory('with-tag', authority_level='user_confirmed', type='project_rule',
                     tags=['model-pricing'], **project)
@@ -78,9 +78,9 @@ class StalenessAndHealthTests(unittest.TestCase):
         with closing(self.mcp.connect_db()) as conn, conn:
             conn.execute('PRAGMA user_version = 4')
             conn.execute("UPDATE memories SET evidence_meta = '{}' WHERE id = 'with-tag'")
-        item = self.search(project='ai-security')['with-tag']
+        item = self.search(project='example-project')['with-tag']
         self.assertEqual(14, item['stale_warning']['threshold_days'])
-        pack = self.mcp.context_pack({'task': 'rankneedle', 'project': 'ai-security', 'record_log': False})
+        pack = self.mcp.context_pack({'task': 'rankneedle', 'project': 'example-project', 'record_log': False})
         self.assertIn('with-tag', pack['source_ids'])
         self.assertIn(f"[stale: {item['stale_warning']['days_since']} days", pack['content'])
         report = self.run_cli('hygiene', 'stale', '--json')
@@ -89,7 +89,7 @@ class StalenessAndHealthTests(unittest.TestCase):
 
     def test_lint_reports_unknown_project_overrides_without_making_them_effective(self):
         policy = self.root / 'policies/staleness-thresholds.yaml'
-        policy.write_text(policy.read_text().replace('project: ai-security', 'project: missing-project'))
+        policy.write_text(policy.read_text().replace('project: example-project', 'project: missing-project'))
         self.assertEqual(90, self.mcp.staleness_threshold(
             'project_rule', 'user_confirmed', scope='project', project='missing-project'))
         process = subprocess.run([sys.executable, '-B', str(self.root / 'bin/agent-memory-mcp'), 'lint-policies'],

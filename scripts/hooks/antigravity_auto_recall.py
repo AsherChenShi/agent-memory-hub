@@ -65,28 +65,44 @@ def main() -> None:
 
     conversation_id = (payload.get("conversationId") or "").strip()
     state_file = _state_path(conversation_id) if conversation_id else None
-    state = _load_state(state_file) if state_file else {}
-
-    task_hash = hashlib.sha256(task.encode("utf-8")).hexdigest()
-    if state_file and (state.get("last_task_sha256") == task_hash or state.get("last_task") == task):
-        print("{}")
-        return
-
-    workspace_paths = payload.get("workspacePaths") or []
-    cwd = payload.get("cwd") or (workspace_paths[0] if workspace_paths else "")
-
     try:
         config = json.loads((PLUGIN_ROOT / "mcp_config.json").read_text(encoding="utf-8"))
         entry = config["mcpServers"]["agent_memory"]
         entry_args = entry.get("args") or []
         launcher = entry_args[:entry_args.index("serve")] if "serve" in entry_args else []
+    except (KeyError, OSError, TypeError, ValueError):
+        print("{}")
+        return
+    if state_file:
+        try:
+            state_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            lock = os.fdopen(os.open(state_file.with_suffix(".lock"), os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600), "w")
+            if os.name == "nt":
+                sys.path.insert(0, str(Path(launcher[-1] if launcher else entry["command"]).resolve().parents[1] / "scripts"))
+                import memory_runtime_lock as fcntl
+            else:
+                import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("{}")
+            return
+    state = _load_state(state_file) if state_file else {}
+    # Old seen_source_ids have no version. Refresh once on migration.
+    if not isinstance(state.get("seen"), dict):
+        state = {}
+    if payload.get("contextReset"):
+        state = {}
+    workspace_paths = payload.get("workspacePaths") or []
+    cwd = (workspace_paths[0] if workspace_paths else "") or payload.get("cwd") or ""
+
+    try:
         cmd = [
             entry["command"], *launcher, "context-pack", f"--task={task}", "--agent", "antigravity",
             "--budget-tokens", str(BUDGET_TOKENS), "--mode", "auto_recall",
         ]
         if cwd:
             cmd.append(f"--cwd={cwd}")
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=8, check=False)
+        proc = subprocess.run(cmd, env=dict(os.environ, AMH_DELIVERY=json.dumps(state)), capture_output=True, text=True, encoding="utf-8", timeout=8, check=False)
     except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
         print("{}")
         return
@@ -109,28 +125,11 @@ def main() -> None:
     if not isinstance(content, str) or not isinstance(sources, list):
         print("{}")
         return
-    source_ids = {sid for sid in sources if isinstance(sid, str) and sid}
-    state.pop("last_task", None)
-    if not content or not source_ids:
-        if state_file:
-            state["last_task_sha256"] = task_hash
-            _save_state(state_file, state)
+    if pack.get("rules_incomplete"):
+        content = "Required memory rules incomplete. Reload the context before proceeding."
+    elif not content or not (sources or pack.get("reset_required")):
         print("{}")
         return
-
-    seen_ids = set(state.get("seen_source_ids") or [])
-    if not source_ids - seen_ids:
-        if state_file:
-            state["last_task_sha256"] = task_hash
-            _save_state(state_file, state)
-        print("{}")
-        return
-
-    if state_file:
-        state["last_task_sha256"] = task_hash
-        state["seen_source_ids"] = sorted(seen_ids.union(source_ids))
-        _save_state(state_file, state)
-
     msg = (
         "<agent-memory-auto-recall>\n"
         + content.strip()
@@ -140,7 +139,9 @@ def main() -> None:
         "injectSteps": [
             {"systemMessage": {"systemMessage": msg}}
         ]
-    }, ensure_ascii=False))
+    }, ensure_ascii=False), flush=True)
+    if state_file and pack.get("delivery") and not pack.get("rules_incomplete"):
+        _save_state(state_file, pack["delivery"])
 
 
 if __name__ == "__main__":

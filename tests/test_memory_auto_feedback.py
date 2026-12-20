@@ -1,6 +1,7 @@
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
+import os
 import unittest
 from unittest.mock import patch
 
@@ -76,7 +77,11 @@ class AutoFeedbackTests(unittest.TestCase):
         self.assertFalse((self.root / feedback.FEEDBACK_LOG).exists())
 
         self.m.context_pack(dict(task="sharedneedle", project="alpha", session_key="pack-session"))
-        self.assertEqual(0, self.read("prop_read", project="beta", session_key="pack-session")["followup_gets"])
+        for mode in ("off", "all"):
+            with patch.dict(os.environ, AMH_V11=mode):
+                denied = self.m.get_memory(dict(id="prop_read", project="beta", session_key="pack-session"))
+                self.assertEqual("deny", denied["access"])
+        self.assertFalse((self.root / feedback.FEEDBACK_LOG).exists())
         self.assertEqual(0, self.read("prop_read", project="alpha", session_key="other-session")["followup_gets"])
         for _ in range(3):
             counts = self.read("prop_read", project="alpha", session_key="pack-session")
@@ -103,6 +108,7 @@ class AutoFeedbackTests(unittest.TestCase):
         self.assertEqual([("ignored", 10)], [(item["id"], item["recalls"]) for item in report["low_utility_recalls"]])
         self.assertEqual(1, report["followup_gets"])
 
+    @patch.dict(os.environ, AMH_V11="off")  # Legacy exposure suppression contract
     def test_pack_suppression_and_on_demand_restoration(self):
         self.install_cli()
         fixtures = {
@@ -148,6 +154,51 @@ class AutoFeedbackTests(unittest.TestCase):
         self.assertEqual([], restored["suppressed_low_utility_ids"])
         self.assertTrue(set(suppressed) <= set(restored["source_ids"]))
 
+    def test_clean_core_redaction_probe_preserves_blind_reference_suppression(self):
+        self.memory("profile_user", type="profile", title="User Profile", sensitivity="local-private")
+        options = dict(task="User Profile", agent="codex", retrieval="lexical", record_log=False)
+        self.assertIn("profile_user", self.m.context_pack(options)["source_ids"])
+        for n in range(self.m.pack_activity().threshold):
+            append_pack(self.root, dict(pack_id=f"probe-{n}", agent="codex",
+                                        pack_reference_ids=["profile_user"]))
+        self.assertNotIn("profile_user", self.m.context_pack(options)["source_ids"])
+        probe = self.m.context_pack(dict(options, include_demoted=True))
+        profile = next(item for item in probe["items"] if item["id"] == "profile_user")
+        self.assertEqual(("reference", "reference"), (profile["access"], profile["render_kind"]))
+        self.assertNotIn("sharedneedle", json.dumps(probe))
+        self.assertNotIn("profile_user", self.m.context_pack(options)["source_ids"])
+
+    @patch.dict(os.environ, AMH_V11="off")
+    def test_demoted_profile_does_not_expose_runtime_yaml_in_default_packs(self):
+        self.memory("profile_user", type="profile", title="user profile", sensitivity="local-private")
+        self.memory("project_rule", type="project_rule", project="example-project", scope="project",
+                    title="Project Rules")
+        self.write("policies/extra.yml", "# memory context overview rules\nprobe: hidden-marker\n")
+        opts = dict(task="Update Example Project architecture docs", project="example-project",
+                    agent="codex", retrieval="lexical", budget_tokens=12000, record_log=False, explain=True)
+        cold = self.m.context_pack(opts)
+        self.assertIn("profile_user", cold["source_ids"])
+        for n in range(self.m.pack_activity().threshold):
+            append_pack(self.root, dict(pack_id=f"probe-{n}", agent="codex",
+                                        pack_reference_ids=["profile_user"]))
+        warm = self.m.context_pack(opts)
+        self.assertIn("profile_user", warm["suppressed_low_utility_ids"])
+        self.assertNotIn("profile_user", warm["source_ids"])
+        policy = self.m.load_policy()
+        policy["agents"]["codex"].update(max_sensitivity="confidential", sensitive_access="allow")
+        with patch.object(self.m, "load_policy", return_value=policy):
+            authorized = self.m.context_pack(dict(opts, task="Review extra.yml context"))
+        for pack in (cold, warm, authorized, self.m.context_pack(dict(opts, include_demoted=True))):
+            self.assertIn("project_rule", pack["source_ids"])
+            self.assertFalse(any(i.endswith((".yaml", ".yml")) for i in pack["source_ids"]))
+            self.assertNotIn("hidden-marker", pack["content"])
+        named = self.m.context_pack(dict(opts, task="Review extra.yml context"))
+        self.assertIn("policies/extra.yml", named["source_ids"])
+        self.assertNotIn("hidden-marker", named["content"])
+        self.assertEqual("reference", self.m.get_memory(
+            dict(id_or_path="policies/agent-permissions.yaml", record_log=False))["item"]["access"])
+
+    @patch.dict(os.environ, AMH_V11="off")  # Legacy exposure suppression contract
     def test_blind_stubs_replay_old_audits_and_respect_agent_access(self):
         self.install_cli()
         policy = self.root / "policies/staleness-thresholds.yaml"

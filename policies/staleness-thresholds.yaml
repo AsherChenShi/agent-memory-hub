@@ -61,7 +61,7 @@ defaults:
 # are skipped at load time and reported as warnings by lint-policies.
 scope_overrides:
   - scope: project
-    project: ai-security
+    project: example-project
     threshold_days_by_type:
       project_rule: 60          # security project rules drift faster
       decision: 365             # but accepted decisions are durable

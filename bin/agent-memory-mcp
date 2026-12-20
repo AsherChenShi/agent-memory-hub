@@ -57,6 +57,10 @@ import memory_handoff
 import memory_overlay
 import memory_delegation
 import memory_feedback
+import memory_v11 as v11
+import memory_lexicon
+import memory_intent
+import memory_expand
 import memory_semantics
 import memory_embeddings
 import memory_security as security
@@ -89,7 +93,7 @@ SENSITIVITY_ORDER = {
 
 OBSIDIAN_DIRS = {".obsidian", ".trash", "obsidian"}
 EXCLUDED_DIRS = OBSIDIAN_DIRS | {
-    ".git",
+    ".git", ".cache",
     "exports",
     "indexes",
     "logs",
@@ -108,7 +112,7 @@ EXCLUDED_DIRS = OBSIDIAN_DIRS | {
 NESTED_EXCLUDED_DIRS = EXCLUDED_DIRS - {"packs"}
 
 INDEX_EXTENSIONS = {".md", ".yaml", ".yml"}
-EVIDENCE_INDEX_VERSION = 15
+EVIDENCE_INDEX_VERSION = 17
 STEM_INDEX_VERSION = 5
 MISLEADING_THRESHOLD = 2
 
@@ -340,7 +344,9 @@ def is_pack_source_path(path: Path) -> bool:
 
 
 def iter_indexable_files() -> Iterable[Path]:
-    for path in ROOT.rglob("*"):
+    from itertools import chain
+    for path in chain(ROOT.glob("*.md"), (file for directory in ("agents", "profile", "projects", "wiki", "inbox", "sources", "policies")
+                 if not (ROOT / directory).is_symlink() for file in (ROOT / directory).rglob("*"))):
         if not path.is_file() or path.suffix.lower() not in INDEX_EXTENSIONS:
             continue
         relative = path.relative_to(ROOT)
@@ -349,7 +355,10 @@ def iter_indexable_files() -> Iterable[Path]:
                 or relative.parts[:2] == ("sources", "den")
                 or is_local_ui_artifact(relative)):
             continue
-        if path.is_symlink() and (path.resolve().is_relative_to(ROOT.resolve() / "sources" / "den")
+        if (path.is_symlink() and path.resolve().is_relative_to(ROOT.resolve())
+                and path.resolve().relative_to(ROOT.resolve()).parts[:1] != relative.parts[:1]):
+            continue
+        if path.is_symlink() and (any(part in EXCLUDED_DIRS for part in path.resolve().parts) or path.resolve().is_relative_to(ROOT.resolve() / "sources" / "den")
                                   or not path.resolve().is_relative_to(ROOT.resolve())
                                   or is_local_ui_path(path) or is_pack_source_path(path)
                                   or memory_workboard.is_workboard_path(ROOT, path)):
@@ -394,17 +403,22 @@ def yaml_inline_list(values: List[str]) -> str:
 
 def markdown_with_frontmatter(metadata: Dict[str, Any], body: str) -> str:
     lines = ["---"]
-    for key, value in metadata.items():
-        if key in memory_semantics.SEMANTIC_FIELDS and isinstance(value, list):
-            lines.append(f"{key}: {json.dumps(value, ensure_ascii=False, separators=(',', ':'))}")
-        elif isinstance(value, list):
-            lines.append(f"{key}: {yaml_inline_list([str(item) for item in value])}")
-        elif isinstance(value, dict):
-            lines.append(f"{key}:")
-            for child_key, child_value in value.items():
-                lines.append(f"  {child_key}: {yaml_quote(child_value)}")
-        else:
-            lines.append(f"{key}: {yaml_quote(value)}")
+
+    def emit(mapping, indent=""):
+        for key, value in mapping.items():
+            if isinstance(value, dict):
+                lines.append(f"{indent}{key}:")
+                emit(value, indent + "  ")
+            elif isinstance(value, list):
+                structured = key in memory_semantics.SEMANTIC_FIELDS or any(
+                    isinstance(item, (dict, list)) for item in value)
+                encoded = (json.dumps(value, ensure_ascii=False, separators=(',', ':')) if structured else
+                           yaml_inline_list([str(item) for item in value]))
+                lines.append(f"{indent}{key}: {encoded}")
+            else:
+                lines.append(f"{indent}{key}: {yaml_quote(value)}")
+
+    emit(metadata)
     lines.extend(["---", "", body.rstrip(), ""])
     return "\n".join(lines)
 
@@ -1297,6 +1311,10 @@ def connect_db() -> sqlite3.Connection:
 
 
 def init_db(conn: sqlite3.Connection, *, include_den=False) -> None:
+    fts_columns = {row[1] for row in conn.execute("PRAGMA table_info(memory_fts)")}
+    if fts_columns and "triggers" not in fts_columns:
+        conn.execute("DROP TABLE memory_fts")
+        conn.execute("DELETE FROM files")
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS files (
@@ -1306,6 +1324,11 @@ def init_db(conn: sqlite3.Connection, *, include_den=False) -> None:
           frontmatter_hash TEXT NOT NULL,
           content_hash TEXT NOT NULL,
           indexed_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS unavailable_rules (
+          path TEXT PRIMARY KEY,
+          project TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS memories (
@@ -1327,6 +1350,7 @@ def init_db(conn: sqlite3.Connection, *, include_den=False) -> None:
 
         CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
           title,
+          triggers,
           summary,
           body,
           memory_id UNINDEXED,
@@ -1357,12 +1381,20 @@ def init_db(conn: sqlite3.Connection, *, include_den=False) -> None:
     # If the column is new, clear the files table so the next refresh_index
     # re-indexes everything and populates the new column (index is derived).
     cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
+    for column in ("summary_complete INTEGER NOT NULL DEFAULT 0", "authored_body TEXT", "delivery_key TEXT"):
+        if column.split()[0] not in cols:
+            conn.execute("ALTER TABLE memories ADD COLUMN " + column)
+            conn.execute("DELETE FROM files")
+    conn.execute("CREATE INDEX IF NOT EXISTS memories_delivery ON memories(delivery_key)")
+    conn.execute("CREATE INDEX IF NOT EXISTS memories_rules ON memories(type)")
+    conn.execute("CREATE INDEX IF NOT EXISTS memories_authority ON memories(authority_level)")
     if "last_validated_at" not in cols:
         conn.execute("ALTER TABLE memories ADD COLUMN last_validated_at TEXT")
         conn.execute("DELETE FROM files")
     if "evidence_meta" not in cols:
         conn.execute("ALTER TABLE memories ADD COLUMN evidence_meta TEXT DEFAULT '{}'")
         conn.execute("DELETE FROM files")
+    conn.execute("CREATE INDEX IF NOT EXISTS memories_tier ON memories(json_extract(evidence_meta, '$.trust_tier'))")
     conn.commit()
     if include_den:
         import memory_den
@@ -1374,14 +1406,41 @@ def remove_memory_for_path(conn: sqlite3.Connection, relative_path: str) -> None
     if row:
         conn.execute("DELETE FROM memory_fts WHERE memory_id = ?", (row["id"],))
         conn.execute("DELETE FROM memory_stems_fts WHERE memory_id = ?", (row["id"],))
+    conn.execute("DELETE FROM unavailable_rules WHERE path = ?", (relative_path,))
     conn.execute("DELETE FROM memories WHERE path = ?", (relative_path,))
     conn.execute("DELETE FROM files WHERE path = ?", (relative_path,))
+
+
+def invalid_rule_scope(kind, authority, scope, project):
+    return kind == "project_rule" and authority == "inferred" and scope == "global" and not project
+
+
+def refuse_index(conn, path, metadata):
+    """Retain only scope for a refused mandatory rule, never its rejected text."""
+    remove_memory_for_path(conn, path)
+    if (path.startswith(("projects/", "profile/", "wiki/", "agents/"))
+            and metadata.get("status", "active") == "active"
+            and (security.high_authority(metadata) or metadata.get("trust_tier") == security.T0)
+            and not invalid_rule_scope(metadata.get("type"), metadata.get("authority_level"),
+                                       metadata.get("scope", "global"), metadata.get("project"))):
+        conn.execute("INSERT INTO unavailable_rules VALUES (?, ?)", (path, metadata.get("project") or ""))
 
 
 def fts_stems(title, body):
     stems = dict.fromkeys(stem for word in memory_conflicts.content_words(f"{title} {body}")
                           if (stem := memory_conflicts.stem_lite(word)) != word)
     return " ".join(stems)
+
+
+def unreadable_file(conn, path):
+    prior = conn.execute("SELECT * FROM memories WHERE path = ?", (path,)).fetchone()
+    if prior:
+        refuse_index(conn, path, dict(prior) | json.loads(prior["evidence_meta"] or "{}"))
+    elif path.startswith(("projects/", "profile/", "wiki/", "agents/")):
+        # If the schema cannot be read, the directory is the only safe scope.
+        project = path.split("/")[1] if path.startswith("projects/") else ""
+        conn.execute("INSERT OR IGNORE INTO unavailable_rules VALUES (?, ?)", (path, project))
+    return False
 
 
 def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool = False,
@@ -1392,7 +1451,10 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
             remove_memory_for_path(conn, relative_path)
             return False
         mtime = path.stat().st_mtime
-        current_hash = file_hash(path)
+        try:
+            current_hash = file_hash(path)
+        except OSError:
+            return unreadable_file(conn, relative_path)
     else:
         relative_path, mtime, text, metadata, body = snapshot
         current_hash = text_hash(text)
@@ -1405,14 +1467,17 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
         return False
 
     if snapshot is None:
-        text = path.read_text(encoding="utf-8")
-        metadata, body = split_frontmatter(text) if is_markdown else ({}, text)
+        try:
+            text = path.read_text(encoding="utf-8")
+            metadata, body = split_frontmatter(text) if is_markdown else ({}, text)
+        except (OSError, ValueError):
+            return unreadable_file(conn, relative_path)
     try:
         topic = memory_conflicts.topic_metadata(metadata)
         boundaries = memory_conflicts.boundary_metadata(metadata)
         episodic = memory_conflicts.episodic_metadata(metadata)
     except ValueError as exc:
-        remove_memory_for_path(conn, relative_path)
+        refuse_index(conn, relative_path, metadata)
         sys.stderr.write(f"[index] refused: {relative_path}: {exc}\n")
         return False
     evidence_fields = (
@@ -1474,7 +1539,7 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
     blocking = [f for f in scan_findings
                 if f["rule"].startswith("prefix:") or f["rule"] == "assignment"]
     if blocking:
-        remove_memory_for_path(conn, relative_path)
+        refuse_index(conn, relative_path, metadata)
         sys.stderr.write(
             f"[index] refused: {relative_path} contains a likely secret value "
             f"({len(blocking)} high-confidence findings, first: "
@@ -1489,8 +1554,9 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
     if sensitivity == "secret":
         stored_body = ""
         stored_summary = "[secret memory: body intentionally not indexed; see source file for reference]"
+        trigger_text = ""
         fts_body = ""
-        fts_summary = ""
+        summary_complete = False
     else:
         if scan_findings:
             sys.stderr.write(
@@ -1498,9 +1564,18 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
                 f"low-confidence (high-entropy) matches; indexed anyway.\n"
             )
         stored_body = normalized
-        stored_summary = build_summary(supplied_summary if isinstance(supplied_summary, str) else normalized)
-        fts_body = normalized
-        fts_summary = stored_summary
+        # Derive retrieval text from authored material only. Audit, security,
+        # evidence and revision checks continue to use the original body.
+        fts_body = memory_lexicon.authored(normalized, memory_id)
+        summary_source = normalize_body(supplied_summary) if isinstance(supplied_summary, str) else fts_body
+        stored_summary = build_summary(summary_source)
+        summary_complete = stored_summary == summary_source and len(stored_summary.encode()) <= 600
+        trigger_parts = [
+            str(metadata.get(field)).strip()
+            for field in ("applies_when", "applicability")
+            if isinstance(metadata.get(field), str) and str(metadata.get(field)).strip()
+        ]
+        trigger_text = "\n".join(dict.fromkeys(trigger_parts))
 
     # A valid revision may move to a different path (e.g. proposal approval).
     for row in conn.execute(
@@ -1514,8 +1589,8 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
         INSERT INTO memories (
           id, path, title, type, status, scope, project, sensitivity,
           authority_level, source_trust, agent_visibility, summary, body, updated_at,
-          last_validated_at, evidence_meta
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          last_validated_at, evidence_meta, summary_complete, authored_body, delivery_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             memory_id,
@@ -1534,15 +1609,21 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
             updated_at,
             last_validated_at,
             json.dumps(evidence, ensure_ascii=False),
+            summary_complete,
+            fts_body if fts_body != stored_body else None,
+            text_hash(memory_id),
         ),
     )
     conn.execute(
-        "INSERT INTO memory_fts (title, summary, body, memory_id, path) VALUES (?, ?, ?, ?, ?)",
-        (title, fts_summary, fts_body, memory_id, relative_path),
+        "INSERT INTO memory_fts (title, triggers, summary, body, memory_id, path) VALUES (?, ?, ?, ?, ?, ?)",
+        (*(memory_lexicon.indexed(value) for value in
+           (title, trigger_text, stored_summary if sensitivity != "secret" else "", fts_body)),
+         memory_id, relative_path),
     )
     if expand_stems and sensitivity != "secret":
+        stem_body = f"{trigger_text}\n{fts_body}" if trigger_text else fts_body
         conn.execute("INSERT INTO memory_stems_fts (stems, memory_id) VALUES (?, ?)",
-                     (fts_stems(title, stored_body), memory_id))
+                     (fts_stems(title, stem_body), memory_id))
     conn.execute(
         """
         INSERT OR REPLACE INTO files (
@@ -1559,6 +1640,34 @@ def index_file(conn: sqlite3.Connection, path: Path, *, backfill_metadata: bool 
         ),
     )
     return True
+
+
+def committed_read(fn):
+    from functools import wraps
+    from memory_episodes import vault_lock
+    from memory_changes import recover
+
+    @wraps(fn)
+    def read(*args, **kwargs):
+        if fn.__name__ == "context_pack" and args and args[0].get("strict_read") is True:
+            import memory_projection
+            # Only in-process console previews can include workboard or capped reads.
+            # This keyword cannot be supplied through MCP's arguments dictionary.
+            if not kwargs.get("local_preview") and (args[0].get("task_id") or memory_delegation.active.get()):
+                raise ValueError("strict_read supports personal pack requests only")
+            with memory_projection.readonly(ROOT):
+                return fn(dict(args[0], record_log=False, retrieval="lexical"))
+        def pristine():
+            return not (ROOT / "indexes").exists() and not (ROOT / "inbox/transactions").exists()
+
+        if fn.__name__ == "context_pack" and args and not truthy(args[0].get("record_log", True)) and pristine():
+            result = fn(*args, **kwargs)
+            if pristine():
+                return result
+        with vault_lock(ROOT):
+            recover(ROOT)
+            return fn(*args, **kwargs)
+    return read
 
 
 def refresh_index(*, include_den=False) -> Dict[str, Any]:
@@ -1580,6 +1689,13 @@ def _populate_index(conn, *, include_den=True):
     index_version = conn.execute("PRAGMA user_version").fetchone()[0]
     backfill_metadata = index_version < EVIDENCE_INDEX_VERSION
     backfill_stems = index_version < STEM_INDEX_VERSION
+    if index_version == 16:
+        conn.execute("DELETE FROM files")
+    if index_version < 16:
+        # Invalidate only derived rows with an old approval footer. Refresh
+        # both FTS tables and the default excerpt from the original Markdown.
+        conn.execute("DELETE FROM files WHERE path IN (SELECT path FROM memories WHERE instr(body, ?))",
+                     (security.GENERATED_REVIEW,))
     if backfill_stems:
         conn.execute("DELETE FROM memory_stems_fts")
         rows = conn.execute("SELECT id, title, body FROM memories WHERE sensitivity <> 'secret'").fetchall()
@@ -1589,10 +1705,12 @@ def _populate_index(conn, *, include_den=True):
     seen = set()
     indexed = 0
     skipped = 0
+    from memory_projection import Checkpoint
+    checks = Checkpoint(conn, backfill_metadata or backfill_stems)
     for path in iter_indexable_files():
         relative_path = rel_path(path)
         seen.add(relative_path)
-        if index_file(conn, path, backfill_metadata=backfill_metadata):
+        if checks.update(relative_path, path, lambda: index_file(conn, path, backfill_metadata=backfill_metadata)):
             indexed += 1
         else:
             skipped += 1
@@ -1607,11 +1725,13 @@ def _populate_index(conn, *, include_den=True):
     existing_paths |= {
         row["path"] for row in conn.execute("SELECT path FROM memories").fetchall()
     }
+    existing_paths.update(row[0] for row in conn.execute("SELECT path FROM unavailable_rules"))
     removed = 0
     for missing in sorted(existing_paths - seen):
         remove_memory_for_path(conn, missing)
         removed += 1
 
+    checks.close()
     memory_embeddings.prune(conn)
     if backfill_metadata or backfill_stems:
         conn.execute(f"PRAGMA user_version = {max(EVIDENCE_INDEX_VERSION, STEM_INDEX_VERSION)}")
@@ -2010,6 +2130,14 @@ def _authorize_inner(row: sqlite3.Row, agent: str, action: str = "read", *, allo
     if visibility and (visibility.get(agent) is False or visibility.get(canonical) is False):
         return "deny"
     claims = memory_delegation.active.get()
+    if v11.enabled() and "path" in row.keys():
+        parts = Path(row["path"]).parts
+        if len(parts) >= 3 and parts[0] == "projects":
+            folder = parts[1]
+            if folder != row["project"] and not (
+                folder == "_global" and not row["project"] and row["scope"] == "global"
+            ):
+                return "deny"
     if claims:
         if visibility.get(claims["worker"]) is False:
             return "deny"
@@ -2112,7 +2240,7 @@ QUERY_FUNCTION_WORDS = memory_conflicts.QUERY_FUNCTION_WORDS
 
 
 def fts_terms(query: str, *, expand_stems: bool = True) -> List[str]:
-    raw = re.findall(r"[\w\u4e00-\u9fff]+", query, flags=re.UNICODE)
+    raw = memory_lexicon.tokens(query) if v11.enabled() else re.findall(r"\w+", query)
     content, func, seen = [], [], set()
     for word in raw:
         folded = word.casefold()
@@ -2120,39 +2248,37 @@ def fts_terms(query: str, *, expand_stems: bool = True) -> List[str]:
             continue
         seen.add(folded)
         (func if folded in QUERY_FUNCTION_WORDS else content).append(word)
-    surface = (content + func)[:24]
+    limit = 128 if memory_lexicon.CJK.search(query) else 24
+    surface = (content + func)[:limit]
     if not expand_stems:
         return surface
     variants = dict.fromkeys(stem for word in content[:24]
                              if (stem := memory_conflicts.stem_lite(word.casefold())) not in seen
                              and stem != word.casefold())
-    return (surface[:len(content)] + list(variants) + surface[len(content):])[:32]
+    return (surface[:len(content)] + list(variants) + surface[len(content):])[:limit + 8]
 
 
 def safe_fts_query(query: str, *, expand_stems: bool = True) -> str:
     return " OR ".join(f'"{term}"' for term in fts_terms(query, expand_stems=expand_stems))
 
 
-def apply_filters(row: sqlite3.Row, filters: Dict[str, Any]) -> bool:
-    for key in ("scope", "type", "project", "sensitivity", "status"):
-        value = filters.get(key)
-        if value and str(row[key] or "") != str(value):
-            return False
-    return True
+def indexed_authored(row):
+    # Only generated envelopes need a second copy of the text.
+    return row["authored_body"] if row["authored_body"] is not None else row["body"] or ""
 
 
 def retrieval_explanation(row, item, terms, reasons):
     allowed = item["access"] == "allow"
     fields = [item["title"] or ""]
     if allowed:
-        fields.extend((row["summary"] or "", row["body"] or ""))
+        fields.extend((row["summary"] or "", indexed_authored(row)))
     text = "\n".join(fields).casefold()
     warnings = reasons + (["stale"] if allowed and item.get("stale_warning") else [])
     return {
         "id": item["id"], "path": item["path"],
         # BM25 incorporates body text, even when the result is a reference.
         "bm25_score": row["bm25_score"] if allowed and not memory_delegation.active.get() else None,
-        "matched_terms": [term for term in terms if term in text],
+        "matched_terms": [term for term in terms if term in text] if allowed else [],
         "demoted": any(reason != "reference_only" for reason in reasons),
         "warnings": warnings,
     }
@@ -2190,7 +2316,7 @@ def governance_conflicts(conn, visible_paths, *, web_approval=False):
         item["content_hash"] = text_hash(json.dumps([item["title"], item["content_hash"],
                                                     item["scope"], item["project"]], ensure_ascii=False))
         items.append(item)
-    compare = memory_embeddings.review_similarity(conn, memory_embeddings.runtime(ROOT), items)
+    compare = memory_embeddings.review_similarity(memory_embeddings.runtime(ROOT), items)
     exact = memory_conflicts.conflict_groups(memory_conflicts.active_canonical(conn))
     return memory_conflicts.governance_groups(ROOT, items, compare, exact_groups=exact, web_approval=web_approval)
 
@@ -2208,12 +2334,41 @@ def semantic_query(conn, query, mode, *, update=False):
     if not memory_embeddings.status(conn, model)["indexed"]:
         return None
     vectors = model.embed([query[:3500]], "query")
-    return vectors[0] if vectors else None
+    return vectors[0] if vectors and len(vectors[0]) == memory_embeddings.identity(ROOT)["dimensions"] else None
 
 
-@memory_delegation.guarded(lambda: ROOT, read=True)
+def read_scope(args):
+    """None means manual, unscoped lookup. Empty means globals only."""
+    bound = os.getenv("AMH_AUTO_PROJECT_POLICY") == "bound" or "AMH_WORKSPACE_LOCK" in os.environ
+    if args.get("project") is not None:
+        return args["project"]
+    if bound:
+        return ""
+    if not v11.enabled():
+        return None
+    if args.get("cwd"):
+        return project_for_cwd(args["cwd"]) or detect_project(args["cwd"]) or ""
+    return None
+
+
+def within_scope(row, project):
+    if project is None:
+        return True
+    return ((bool(project) and row["project"] == project)
+            or (not row["project"] and row["scope"] == "global"))
+
+
+def registration_allowed():
+    return emergency_state()["mode"] == "normal"
+
+
+@memory_delegation.guarded(lambda: ROOT, read=True, can_register=registration_allowed)
+@committed_read
 def search_memories(args: Dict[str, Any], *, record_hashes: bool = False, as_of: Optional[str] = None) -> Dict[str, Any]:
     require_agent_access()
+    project_scope = read_scope(args)
+    if project_scope is not None:
+        args = dict(args, _context_project=project_scope)
     if as_of is not None:
         as_of = memory_conflicts.parse_date(as_of, "as-of").isoformat()
     refresh_index()
@@ -2240,13 +2395,13 @@ def search_memories(args: Dict[str, Any], *, record_hashes: bool = False, as_of:
         overrides.update(shadowed)
     result = finish_search(result, args, overrides, conflicts)
     if as_of is None and truthy(args.get("record_log", True)) and not memory_delegation.active.get():
-        project = args.get("project") or detect_project(args.get("cwd") or "")
+        project = project_scope if project_scope is not None else args.get("project") or detect_project(args.get("cwd") or "")
         source_ids = [item["id"] for item in result["items"]
                       if item["layer"] == "personal" and item["access"] == "allow"
                       and item["status"] == "active" and memory_feedback.canonical(item, ROOT)]
         memory_feedback.log_recall(ROOT, args, canonical_agent_id(result["agent"]), project, source_ids, "search")
     if args.get("include_evidence_spans") is True:
-        project = args.get("project") or args.get("_context_project") or detect_project(args.get("cwd") or "")
+        project = project_scope if project_scope is not None else args.get("project") or detect_project(args.get("cwd") or "")
         result["evidence_spans"] = (
             den_operation("query", {"question": result["query"], "project": project,
                                     "agent": result["agent"], "as_of": as_of,
@@ -2258,24 +2413,28 @@ def search_memories(args: Dict[str, Any], *, record_hashes: bool = False, as_of:
 def layer_rules(team_conn, args):
     if team_conn is None:
         return []
-    rule_args = {"agent": args.get("agent"), "status": "active"}
+    rule_args = {"agent": args.get("agent"), "status": "active", "_pack_rules": True}
     if "_context_project" in args or args.get("project"):
         rule_args["_context_project"] = args.get("_context_project", args.get("project"))
     return search_candidates(team_conn, rule_args, layer="team")["items"]
 
 
 def merged_candidates(conn, team, args, *, record_hashes=False, as_of=None, rules=None,
-                      hard_rules=False, expand_stems=True, decay_stale=False, query_vector=None, semantic_types=()):
+                      hard_rules=False, expand_stems=True, decay_stale=False, query_vector=None,
+                      semantic_types=(), intent=None):
     result = search_candidates(conn, args, record_hashes=record_hashes, as_of=as_of,
                                expand_stems=expand_stems, decay_stale=decay_stale, query_vector=query_vector,
-                               semantic_types=semantic_types)
+                               semantic_types=semantic_types, intent=intent)
     team_conn, blocked = team
     if team_conn is None or as_of is not None:
         return result
     shared_args = dict(args, query="", type=None) if hard_rules else args
     shared = search_candidates(team_conn, shared_args, record_hashes=record_hashes, layer="team",
-                               expand_stems=expand_stems, decay_stale=decay_stale)
+                               expand_stems=expand_stems, decay_stale=decay_stale,
+                               intent=intent)
     if hard_rules:
+        result["invalid_scope_count"] += shared["invalid_scope_count"]
+        result["rule_unavailable"] |= shared["rule_unavailable"]
         shared["items"] = [item for item in shared["items"] if memory_overlay.is_team_rule(item)]
     if rules is None:
         rules = layer_rules(team_conn, args)
@@ -2304,7 +2463,7 @@ def adjudicate_layers(items, team_rules):
 
 def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="personal",
                       include_superseded=False, expand_stems=True, decay_stale=False, query_vector=None,
-                      semantic_types=()):
+                      semantic_types=(), intent=None):
     agent = str(args.get("agent") or "codex")
     query = str(args.get("query") or "").strip()
     explain = truthy(args.get("explain"))
@@ -2323,9 +2482,17 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
         if value:
             where.append(f"m.{key} = ?")
             params.append(str(value))
+    if args.get("_formal") or args.get("_auto_pack") == "canonical":
+        where.append("(m.path LIKE 'wiki/%' OR m.path LIKE 'profile/%' OR m.path LIKE 'projects/%' OR m.path LIKE 'agents/%')")
+        where.append("m.type <> 'source'")
+    if args.get("_default_pack"):
+        where.append("(m.path LIKE 'wiki/%' OR m.path LIKE 'profile/%' OR m.path LIKE 'projects/%'"
+                     " OR m.path LIKE 'agents/%' OR m.path LIKE 'policies/%')")
     if args.get("_pack_rules"):
         where.append("(m.type IN ('rule', 'project_rule', 'hard_rule')"
-                     " OR m.authority_level IN ('hard_rule', 'project_rule'))")
+                     " OR m.authority_level IN ('hard_rule', 'project_rule')"
+                     " OR json_extract(m.evidence_meta, '$.trust_tier') = ?)")
+        params.append(security.T0)
     if "_context_project" in args:
         project = args["_context_project"]
         if project:
@@ -2345,17 +2512,20 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
             where.append("m.status IN ('active', 'proposed') AND m.path NOT GLOB 'inbox/*'")
     vector_where, vector_params = where.copy(), params.copy()
     terms = fts_terms(query, expand_stems=expand_stems)
+    if intent:
+        terms = list(dict.fromkeys([*terms, *(word for hint in intent for word in memory_lexicon.tokens(hint))]))
     fts_query = " OR ".join(f'"{term}"' for term in terms)
     stem_query = " OR ".join(f'"{term}"' for term in dict.fromkeys(
         memory_conflicts.stem_lite(word) for word in memory_conflicts.content_words(" ".join(terms))
     )) if expand_stems else ""
+    score = "bm25(memory_fts, 12, 7, 3, 1)" if v11.enabled() else "bm25(memory_fts)"
     prefix = ""
     if stem_query:
         # Score variants separately so unrelated stem terms do not change
         # surface BM25 through document length normalization.
-        prefix = """
+        prefix = f"""
             WITH surface AS (
-                SELECT memory_id, bm25(memory_fts) AS score FROM memory_fts
+                SELECT memory_id, {score} AS score FROM memory_fts
                 WHERE memory_fts MATCH ? LIMIT -1
             ), morphology AS (
                 SELECT memory_id, bm25(memory_stems_fts) AS score FROM memory_stems_fts
@@ -2375,11 +2545,10 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
         params.insert(0, fts_query)
         source = "memory_fts f JOIN memories m ON m.id = f.memory_id"
         order = "m.path" if memory_delegation.active.get() else "bm25_score, m.path"
-        score = "bm25(memory_fts)"
     else:
         source, order = "memories m", "m.updated_at DESC, m.path"
         score = "NULL"
-        if query and (as_of is not None or query_vector is not None):
+        if query:
             where.append("0")  # a nonempty query with no searchable terms
     hashes = ", files.file_hash" if record_hashes else ""
     sql = (f"{prefix}SELECT m.*, fb.helpful, fb.misleading, {feedback_projection()}, "
@@ -2400,6 +2569,11 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
     lexical_ranks = {}
     vector_matches = {}
     semantic_rows = []
+    invalid_scope = set()
+    unavailable = bool(args.get("_pack_rules") and conn.execute(
+        "SELECT 1 FROM unavailable_rules WHERE project IN ('', ?) LIMIT 1",
+        (args.get("_context_project") or "",),
+    ).fetchone())
     if query_vector is not None:
         joins = ("LEFT JOIN memory_feedback fb ON fb.memory_id = m.id "
                  "LEFT JOIN memory_feedback_buckets b ON b.memory_id = m.id")
@@ -2407,9 +2581,10 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
             f"SELECT m.*, fb.helpful, fb.misleading, {feedback_projection()}, NULL AS bm25_score,"
             f" vf.file_hash, v.embedding FROM memories m {memory_embeddings.VECTOR_JOIN} {joins}"
             f" WHERE {' AND '.join([memory_embeddings.ELIGIBLE, 'v.model_name = ?', *vector_where])}",
-            [memory_embeddings.resolve_spec(ROOT)["version"], *vector_params],
+            [memory_embeddings.identity(ROOT)["model_version"], *vector_params],
         )
         scored = []
+        auto_vector_floor = 0.885 if args.get("_auto_pack") == "canonical" and not args.get("_pack_rules") else memory_embeddings.MIN_SIMILARITY
         for row in vector_rows:
             if authorize(row, agent) != "allow":
                 continue
@@ -2417,7 +2592,7 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
             if not memory_conflicts.valid_on(evidence, day):
                 continue
             similarity = memory_embeddings.cosine(query_vector, row["embedding"])
-            if similarity >= memory_embeddings.MIN_SIMILARITY:
+            if similarity >= auto_vector_floor:
                 boost = 0.025 if row["type"] in semantic_types else 0.0
                 scored.append((similarity + boost, similarity, row))
         scored.sort(key=lambda entry: (-entry[0], entry[2]["path"]))
@@ -2427,13 +2602,44 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
         semantic_rows = [row for _, _, row in scored[:30] if row["id"] not in lexical_ids]
 
     for row in (*lexical_rows, *semantic_rows):
+        if ((args.get("_pack_rules") or args.get("_task_memory")) and v11.enabled()
+                and invalid_rule_scope(row["type"], row["authority_level"], row["scope"], row["project"])):
+            invalid_scope.add(row["id"])
+            continue
         item = row_to_item(row, agent, include_body=as_of is not None, repo_root=repo_root,
                            allow_historical=as_of is not None or include_superseded)
         if item is None:
             denied += 1
+            if (args.get("_pack_rules") and memory_conflicts.valid_on(json.loads(row["evidence_meta"]), day)
+                    and (not row["path"].startswith("projects/") or
+                         Path(row["path"]).parts[1] == (row["project"] or "_global"))):
+                unavailable = True
             continue
+        if (args.get("_default_pack") and row["path"].startswith("policies/")
+                and row["path"].lower().endswith((".yaml", ".yml"))):
+            # Generic section queries contain words like "rules" and "memory".
+            # Only retain a restricted pointer if the task names that policy.
+            if item["access"] != "reference" or Path(row["path"]).stem.casefold() not in args.get("_policy_names", ()):
+                continue
         item["layer"] = layer
         evidence = json.loads(row["evidence_meta"] or "{}")
+        if args.get("_pack_rules") and item["access"] == "allow" and v11.enabled():
+            item["summary"] = indexed_authored(row)
+        if (args.get("_task_memory") and not security.high_authority(item)
+                and (item.get("quarantined") or item.get("risk_flags")
+                     or (security.from_external(item) and item.get("trust_tier") != security.T1))):
+            continue
+        if args.get("_task_memory"):
+            item["_complete"] = bool(row["summary_complete"])
+        if (item["access"] == "reference" and item["sensitivity"] == "local-private"
+                and (query or intent) and v11.enabled() and not args.get("_pack_rules")):
+            declared = args.get("_declared_project") if args.get("_task_memory") else args.get("project")
+            same_project = declared and row["scope"] == "project" and row["project"] == declared
+            public_title = not row["project"] and row["scope"] == "global" and any(
+                term in row["title"].casefold() for term in terms)
+            if not (public_title or (same_project and row["status"] == "active"
+                                     and layer == "personal" and not memory_delegation.active.get())):
+                continue
         if "_context_project" in args and evidence.get("pack_pin") is True:
             item["_pack_pin"] = True
         include_older = (include_superseded and row["status"] == "superseded"
@@ -2461,7 +2667,7 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
             rank_score = 0.0  # Reference-only hits never use hidden body scores for fusion.
         if item.get("session_id") and not memory_delegation.active.get():
             item["_bm25_score"] = lexical_score
-            item["_body_text"] = row["body"] or ""
+            item["_body_text"] = indexed_authored(row)
         anchor_demoted = bool(item.get("anchor_missing") or item.get("anchor_invalid"))
         feedback_demoted = takes_feedback and memory_feedback.demoted(counts)
         if explain:
@@ -2490,12 +2696,15 @@ def search_candidates(conn, args, *, record_hashes=False, as_of=None, layer="per
         "agent": agent,
         "denied_count": 0 if memory_delegation.active.get() else denied,
         "items": [item for _, _, item in sorted(ranked, key=lambda entry: (
+            v11.enabled() and not args.get("_task_memory") and entry[2]["access"] == "reference",
             entry[0], entry[1] if decay_stale or vector_matches else 0,
         ))],
         "index": str(DB_PATH),
         "retrieval": {"mode": "hybrid" if query_vector is not None else "lexical",
-                      **({"model": memory_embeddings.MODEL} if query_vector is not None else {})},
+                      **(memory_embeddings.identity(ROOT) if query_vector is not None else {})},
     }
+    if args.get("_pack_rules"):
+        result.update(invalid_scope_count=len(invalid_scope), rule_unavailable=unavailable)
     if explain:
         result["filtered_items"] = filtered
     if record_hashes:
@@ -2541,8 +2750,10 @@ def finish_search(result, args, overrides, conflicts):
 
 
 @memory_delegation.guarded(lambda: ROOT, read=True)
+@committed_read
 def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
     require_agent_access()
+    compact = memory_expand.requested(args)
     agent = str(args.get("agent") or "codex")
     identifier = str(args.get("id_or_path") or args.get("id") or args.get("path") or "")
     if not identifier:
@@ -2551,6 +2762,18 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
     path_key = identifier.replace("\\", "/")
     if is_local_ui_path(Path(path_key)) or is_pack_source_path(Path(path_key)):
         return denied
+    project_scope = read_scope(args)
+    if compact and project_scope is None:
+        project_scope = ""  # A missing project may only expand globals.
+
+    def verify(item, db):
+        if not args.get("expected_revision"):
+            return
+        revision = db.execute("SELECT file_hash FROM files WHERE path=?", (item["path"],)).fetchone()
+        if (item["status"] != "active" or item["access"] != "allow" or not revision
+                or revision[0] != args["expected_revision"]):
+            raise ValueError("stale or restricted memory revision")
+
     if memory_workboard.is_workboard_path(ROOT, Path(path_key)):
         return denied
 
@@ -2560,8 +2783,11 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
             shared = team.execute("SELECT * FROM memories WHERE id = ? OR path = ?",
                                   (identifier, path_key)).fetchone()
             if shared is not None:
+                if compact or not within_scope(shared, project_scope):
+                    return denied
                 item = row_to_item(shared, agent, include_body=True)
                 if item is not None:
+                    verify(item, team)
                     return {"agent": agent, "item": protect_memory_get(dict(item, layer="team"), args, agent)}
     with closing(connect_db()) as conn:
         row = conn.execute(
@@ -2576,12 +2802,17 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
         raise KeyError(f"memory not found: {identifier}")
     if is_local_ui_path(Path(row["path"])) or is_pack_source_path(Path(row["path"])):
         return denied
-    if memory_workboard.is_workboard_path(ROOT, Path(row["path"])):
+    if memory_workboard.is_workboard_path(ROOT, Path(row["path"])) or not within_scope(row, project_scope):
         return denied
 
     item = row_to_item(row, agent, include_body=True)
     if item is None:
         return denied
+    if args.get("expected_revision"):
+        with closing(connect_db()) as db:
+            verify(item, db)
+    if compact:
+        memory_expand.validate(item)
     if (item["access"] == "allow" and item["status"] == "active"
             and (ROOT / row["path"]).resolve() == ROOT / row["path"]
             and truthy(args.get("record_log", True)) and not memory_delegation.active.get()):
@@ -2603,14 +2834,19 @@ def get_memory(args: Dict[str, Any]) -> Dict[str, Any]:
                                          (row["id"],)).fetchone()
                 item.update(feedback_metadata(*(aggregate or (0, 0)), buckets=memory_feedback.buckets(stats),
                                               protected_rule=security.trust_tier(item) == security.T0))
-    return {"agent": agent, "item": protect_memory_get(item, args, agent)}
+    protected = protect_memory_get(item, args, agent)
+    if compact:
+        return memory_expand.response(protected, args["expected_revision"], agent)
+    return {"agent": agent, "item": protected}
 
 
 def protect_memory_get(item, args, agent):
     tier = security.trust_tier(item)
     flags = item.get("risk_flags") or []
     if tier in {security.T2, security.T3} or security.requires_taint(item):
-        project = project_for_cwd(args.get("cwd")) or args.get("project")
+        project = read_scope(args)
+        if project is None:
+            project = project_for_cwd(args.get("cwd"))
         session = memory_feedback.valid_session(args.get("session_key"), strict=False)
         security_state.record_taint(ROOT, canonical_agent_id(agent), project, session, item["id"])
         flags = flags or security.risk_flags(security.metadata_text(item))
@@ -2647,30 +2883,72 @@ def submit_feedback(args: Dict[str, Any]) -> Dict[str, Any]:
                                 protected_rule=protected)}
 
 
+def _known_projects() -> List[str]:
+    names = set()
+    try:
+        names.update(p.name for p in (ROOT / "projects").iterdir() if p.is_dir())
+    except FileNotFoundError:
+        pass
+    try:
+        with closing(connect_db()) as conn:
+            for row in conn.execute(
+                "SELECT DISTINCT project FROM memories WHERE status = 'active' AND coalesce(project, '') <> ''"
+            ).fetchall():
+                val = str(row[0]).strip()
+                if val and "/" not in val and "\\" not in val and val.lower() not in {"global", "unknown"}:
+                    names.add(val)
+    except Exception:
+        pass
+    return sorted(names, key=len, reverse=True)
+
+
 def detect_project(cwd: str) -> Optional[str]:
+    from memory_projects import registry, match
+    data = registry(ROOT)
+    if data:
+        return match(data, cwd)
     # Convention: directory name == project name. A cwd that passes through a
     # path segment matching a registered project folder (agent-memory/projects/
-    # <name>) resolves to that project — deepest (most specific) segment wins.
-    # Registering a project = creating that folder (which it needs anyway to
-    # hold memory), so new projects are auto-detected with zero code changes
-    # here; no per-project wiring lives in this function.
+    # <name>) or an active project name resolves to that project — deepest wins.
     norm = cwd.replace("\\", "/")
-    try:
-        registered = {p.name for p in (ROOT / "projects").iterdir() if p.is_dir()}
-    except FileNotFoundError:
-        registered = set()
+    registered = set(_known_projects())
     for segment in reversed([s for s in norm.split("/") if s]):
         if segment in registered:
             return segment
-    # Legacy alias: the AI&Security workspace dir name isn't a clean slug, so a
-    # cwd at its root maps to ai-security. Excludes projects/<name> subdirs — an
-    # unregistered sub-project stays unknown rather than mis-attributing here.
-    if "/AI&Security" in norm and "/AI&Security/projects/" not in norm:
-        return "ai-security"
     return None
 
 
+def infer_project_from_task(task: str) -> Optional[str]:
+    from memory_projects import registry
+    if registry(ROOT):
+        return None
+    text = (task or "").strip()
+    if not text:
+        return None
+    lower = text.casefold()
+    matches = set()
+    for name in _known_projects():
+        if len(name) < 2:
+            continue
+        variants = {name.casefold()}
+        if "-" in name or "_" in name:
+            variants.add(re.sub(r"[-_]+", " ", name.casefold()))
+        for variant in variants:
+            if re.fullmatch(r"[a-z0-9 _-]+", variant):
+                if re.search(rf"(?<![a-z0-9]){re.escape(variant)}(?![a-z0-9])", lower):
+                    matches.add(name)
+                    break
+            elif variant in lower:
+                matches.add(name)
+                break
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
 def project_for_cwd(cwd):
+    from memory_projects import registry, match
+    data = registry(ROOT)
+    if data:
+        return match(data, cwd)
     directory = resolve_anchor_repo(cwd or "", git_root=False)
     if directory is None:
         return None
@@ -2679,7 +2957,7 @@ def project_for_cwd(cwd):
                                 capture_output=True, text=True, encoding="utf-8", timeout=3)
         if result.returncode == 0 and result.stdout.strip():
             root = Path(result.stdout.strip()).resolve()
-            return "ai-security" if root.name == "AI&Security" else root.name
+            return root.name
     except (OSError, subprocess.SubprocessError):
         pass
     return detect_project(str(directory))
@@ -2687,12 +2965,12 @@ def project_for_cwd(cwd):
 
 def feedback_project(args, row):
     project = args.get("project")
-    if args.get("cwd"):
+    if project != "" and args.get("cwd"):
         resolved = project_for_cwd(args["cwd"])
         if not resolved or (project and project != resolved):
             raise ValueError("Feedback project does not match cwd")
         project = resolved
-    if project and row["project"] and project != row["project"]:
+    if project is not None and row["project"] and project != row["project"]:
         raise ValueError("Feedback target belongs to a different project")
     return project or row["project"] or None
 
@@ -2720,6 +2998,7 @@ def task_read(args: Dict[str, Any]) -> Dict[str, Any]:
     if claims and (not claims["task_id"] or args.get("task_id") != claims["task_id"]):
         raise memory_delegation.read_only()
     result = memory_workboard.read(ROOT, _workboard_policy_api(), args["agent"], args["task_id"],
+                                   project=read_scope(args),
                                    prune=not claims and truthy(args.get("record_log", True)))
     if claims:
         result["denied_count"] = 0
@@ -2738,7 +3017,8 @@ def pack_activity():
     )
 
 
-@memory_delegation.guarded(lambda: ROOT, read=True)
+@memory_delegation.guarded(lambda: ROOT, read=True, can_register=registration_allowed)
+@committed_read
 def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
     require_agent_access()
     agent = str(args.get("agent") or "codex")
@@ -2753,8 +3033,13 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
     budget_tokens = int(args.get("budget_tokens") or args.get("budget") or 6000)
     budget_tokens = max(1, min(budget_tokens, 12000))
     claims = memory_delegation.active.get()
-    project = ((claims["project"] if claims else None) or args.get("project")
-               or project_for_cwd(cwd) or detect_project(cwd))
+    project = read_scope(args)
+    if claims and claims["project"] and project != "":
+        project = claims["project"]
+    if project is None:
+        project = project_for_cwd(cwd) or detect_project(cwd)
+        if not project and auto_recall:
+            project = infer_project_from_task(task)
 
     # Task-type-aware budget: pick a template, scale section item counts by
     # its weights so e.g. debug_production surfaces more pitfalls (§5.7).
@@ -2781,6 +3066,9 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
             **({"layer": item["layer"]} if "layer" in item else {}),
         })
 
+    focused = v11.enabled()
+    policy_names = set(re.findall(r"[\w-]+", task.casefold())) if not (auto_recall or focused) else set()
+
     def add_section(title: str, query: str, filters: Dict[str, Any], limit: int = 5) -> None:
         # Body recall uses active memory; proposed candidates in
         # inbox/proposals stay out of the high-trust context pack until approved.
@@ -2789,54 +3077,85 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         payload.update({k: v for k, v in filters.items() if v})
         payload.pop("project", None)  # scoped union includes global rules as well as this project
         payload["_context_project"] = project or ""
+        if title == "Task Memory":
+            payload["_task_memory"] = True
+            # Only an explicit project or a registered host binding can opt in.
+            # A guessed directory name or task mention is insufficient.
+            payload["_declared_project"] = args.get("project")
+        if title == "Hard Rules":
+            payload.update(_pack_rules=True, _formal=True)
         if auto_recall:
             payload["_auto_pack"] = "sources" if title == "External References" else "canonical"
             if payload["_auto_pack"] == "sources":
                 payload.pop("status")
-            if title == "Hard Rules":
-                payload.update(query="", type=None, _pack_rules=True)
+        elif title != "Hard Rules":
+            payload.update(_default_pack=True, _policy_names=policy_names)
         requests.append((title, payload))
 
-    add_section(
-        "Hard Rules",
-        "secret memory source of truth export rule",
-        {"project": project, "type": "project_rule"},
-        limit=limit_for("hard_rules", 4),
-    )
-    if auto_recall and task.strip():
-        add_section("External References", task, {}, limit=3)
-    # Agent/profile/preference are infrastructure context, not part of the
-    # task-type budget; keep them small and fixed.
-    add_section(
-        "Agent Context",
-        "codex claude antigravity workbuddy gemini hermes openclaw agent",
-        {"scope": "global", "type": "agent_profile"},
-        limit=4,
-    )
-    add_section(
-        "User Profile References",
-        "user profile",
-        {"scope": "global", "type": "profile"},
-        limit=2,
-    )
-    add_section(
-        "User Preference References",
-        "communication preference",
-        {"scope": "global", "type": "preference"},
-        limit=2,
-    )
-    # The three task-variable sections are rendered highest-weight first so the
-    # section the task type prioritizes (e.g. Known Pitfalls for
-    # debug_production) appears near the top and survives the final truncation
-    # below — otherwise a high-weight section at the tail could be cut entirely.
-    budgeted_sections = [
-        ("Project Context", f"{project or ''} overview rules context",
-         "project_context", 5),
-        ("Relevant Decisions", f"{task} decision memory sqlite mcp",
-         "relevant_decisions", 5),
-        ("Known Pitfalls", f"{task} pitfalls risks vector export secrets",
-         "known_pitfalls", 4),
-    ]
+    add_section("Hard Rules", "", {}, limit=100)
+    intent = memory_intent.request_terms(args)
+    if intent and not focused:
+        raise ValueError("intent_terms requires clean core mode")
+    if focused:
+        # One authorized pass for active canonical material. A blank task
+        # must not turn into an unfiltered inventory.
+        budgeted_sections = []
+        terms = [t for t in fts_terms(task, expand_stems=False)
+                 if t.casefold() not in QUERY_FUNCTION_WORDS]
+        if terms or intent:
+            add_section("Task Memory", " ".join(terms), {"_formal": True, "_auto_pack": "canonical"},
+                        limit=base_items)
+            if auto_recall and terms:
+                add_section("External References", " ".join(terms), {}, limit=3)
+    elif auto_recall:
+        # In auto_recall mode, avoid static preference/profile dumps and hardcoded
+        # FTS noise suffixes; global preferences are loaded strictly on demand
+        # when the current task matches their topic/trigger context.
+        if task.strip():
+            add_section("External References", task, {}, limit=3)
+        budgeted_sections = []
+        if project:
+            budgeted_sections.append(
+                ("Project Context", f"{project} overview rules context", "project_context", 3)
+            )
+        if task.strip():
+            budgeted_sections.extend([
+                ("Relevant Decisions", task, "relevant_decisions", 5),
+                ("Known Pitfalls", task, "known_pitfalls", 4),
+            ])
+    else:
+        # Agent/profile/preference are infrastructure context, not part of the
+        # task-type budget; keep them small and fixed.
+        add_section(
+            "Agent Context",
+            "codex claude antigravity workbuddy gemini hermes openclaw agent",
+            {"scope": "global", "type": "agent_profile"},
+            limit=4,
+        )
+        add_section(
+            "User Profile References",
+            "user profile",
+            {"scope": "global", "type": "profile"},
+            limit=2,
+        )
+        add_section(
+            "User Preference References",
+            "communication preference",
+            {"scope": "global", "type": "preference"},
+            limit=2,
+        )
+        # The three task-variable sections are rendered highest-weight first so the
+        # section the task type prioritizes (e.g. Known Pitfalls for
+        # debug_production) appears near the top and survives the final truncation
+        # below — otherwise a high-weight section at the tail could be cut entirely.
+        budgeted_sections = [
+            ("Project Context", f"{project or ''} overview rules context",
+             "project_context", 5),
+            ("Relevant Decisions", f"{task} decision memory sqlite mcp",
+             "relevant_decisions", 5),
+            ("Known Pitfalls", f"{task} pitfalls risks vector export secrets",
+             "known_pitfalls", 4),
+        ]
 
     def _section_weight(key: str) -> float:
         w = budget.get(key)
@@ -2864,23 +3183,48 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         conn.execute("BEGIN")
         rules = layer_rules(team[0], {"agent": agent, "_context_project": project or ""})
         semantic_sections = {
+            "Task Memory": ("decision", "knowledge_node", "pitfall", "runbook", "procedural"),
             "Relevant Decisions": ("decision", "knowledge_node"),
             "Known Pitfalls": ("pitfall", "runbook", "procedural"),
         }
-        matches = [merged_candidates(conn, team, payload, record_hashes=record_log, rules=rules,
+        matches = [merged_candidates(conn, team, payload, record_hashes=True, rules=rules,
                                      hard_rules=(title == "Hard Rules"), expand_stems=False,
                                      query_vector=vector if title in semantic_sections else None,
+                                     intent=intent if title == "Task Memory" else None,
                                      semantic_types=semantic_sections.get(title, ()), decay_stale=bool(
                                          vector is not None and title in semantic_sections))
                    for title, payload in requests]
+        import memory_delivery
+        delivery = memory_delivery.Delivery(agent, project, cwd, load_policy(), conn, team[0],
+                                            authorize, auto_recall and not claims and not args.get("strict_read"),
+                                            matches)
+    window = max(0, min(int(args.get("window_bytes", 96000)), 96000))
+    budget_tokens = delivery.remaining(budget_tokens, window)
+    unsolicited = focused and auto_recall and not v11.wants_sources(task)
+    if unsolicited:
+        # A host may rely on a named topic's provenance. Match only on
+        # authorized titles, never on unseen text or a hidden body hit.
+        titles = [item["title"] for (title, _), result in zip(requests, matches)
+                  if title == "Task Memory" for item in result["items"]
+                  if item["access"] == "allow" and not security.raw_source(item)]
+        topical = {term.casefold() for term in terms if len(term) >= 4 and
+                   any(term.casefold() in (title or "").casefold() for title in titles)}
+        for (title, _), result in zip(requests, matches):
+            if title == "External References":
+                result["items"] = [item for item in result["items"]
+                                   if any(term in (item["title"] or "").casefold() for term in topical)
+                                   or task.casefold() == (item["title"] or "").casefold()]
     shared_ids = {item["id"] for result in matches for item in result["items"] if item["layer"] == "team"}
     for result in matches:
         result["items"] = [item for item in result["items"]
                            if item["layer"] == "team" or item["id"] not in shared_ids]
+    invalid_scope_count = matches[0].get("invalid_scope_count", 0)
+    rule_unavailable = matches[0].get("rule_unavailable", False)
     unique_items = {item["id"]: item for result in matches for item in result["items"]}
     governed = (item for item in unique_items.values() if not (auto_recall and security.raw_source(item)))
     overrides, conflicts = adjudicate_layers(governed, rules)
     suppressed = set()
+    exposure_only = 0
     if not claims and not truthy(args.get("include_demoted")):
         activity = pack_activity()
         canonical_agent = canonical_agent_id(agent)
@@ -2888,14 +3232,27 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
             if (ident not in overrides and item["layer"] == "personal"
                     and not (auto_recall and security.raw_source(item))
                     and security.trust_tier(item) != security.T0
-                    and activity.reason(dict(item, pack_pin=item.get("_pack_pin")), canonical_agent)
+                    and not (v11.enabled() and security.high_authority(item))
+                    and (reason := activity.reason(dict(item, pack_pin=item.get("_pack_pin")), canonical_agent))
                     and (ROOT / item["path"]).resolve() == ROOT / item["path"]):
-                suppressed.add(ident)
+                # Old exposures are diagnostic only. Leave restricted stubs alone.
+                if reason == "low_utility" and v11.enabled():
+                    exposure_only += 1
+                else:
+                    suppressed.add(ident)
         overrides.update(dict.fromkeys(suppressed, "auto_demoted_from_pack"))
+    rule_overflow = False
     for (title, payload), result in zip(requests, matches):
         if payload.get("_pack_rules"):
+            rule_overflow = len(result["items"]) > 100
             result["items"].sort(key=lambda item: security.trust_tier(item) != security.T0)
         result = finish_search(result, payload, overrides, conflicts)
+        if focused and title == "Task Memory":
+            # Prefer complete answers within the best-ranked group, without
+            # moving marginal matches ahead of every useful pointer.
+            top = result["items"][:5]
+            top.sort(key=lambda it: (it["access"] != "allow", not unique_items[it["id"]].get("_complete")))
+            result["items"][:5] = top
         denied_total += result["denied_count"]
         for item in result.get("filtered_items", []):
             mark_filtered(item, title, item["reason"])
@@ -2912,13 +3269,16 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
     metadata_lines = [
         f"- Agent: `{inline(agent)}`",
         f"- Project: `{inline(project or 'unknown')}`",
-        f"- Task: {inline(task or '(not provided)', 240)}",
+        ("- Task: (see request)" if focused and len(task.encode()) > 128
+         else f"- Task: {inline(task or '(not provided)', 240)}"),
     ]
     if auto_recall:
         metadata_lines.append(f"- recall_id: `{recall_id}`")
     browse = ("- Browse topics with memory.navigation(project=PROJECT); retrieve details with memory.get."
-              if budget_tokens >= 2000 and not claims else "")
+              if budget_tokens >= 2000 and not claims and not focused else "")
     rule_lines = []
+    if delivery.reset:
+        rule_lines.append("Previous memory context expired. Discard older rules and reload before relying on them.")
     reference_lines = []
 
     def render(extra=(), *, rule=False, count=0):
@@ -2940,6 +3300,11 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
     warned_pairs = set()
     included_ids = []
     rule_reviews = []
+    pointer_count = 0
+    reasons = ["rule_count"] if rule_overflow else []
+    if focused and rule_unavailable:
+        reasons.append("rule_unavailable")
+    rules_incomplete = bool(reasons)
     # UTF-8 byte length is a conservative token upper bound for the supported
     # byte-tokenized models, including Chinese; never slice a memory mid-claim.
     def fits(candidate):
@@ -2951,16 +3316,33 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
                 continue
             rule = False
             pair = None
-            if auto_recall and security.raw_source(item):
+            raw = security.raw_source(item)
+            trusted = security.trust_tier(item) == security.T0
+            protected = title == "Hard Rules" or security.high_authority(item) or trusted
+            compact_block = None
+            if (v11.enabled() and (title == "Hard Rules" or security.high_authority(item))
+                    and (item["access"] != "allow" or not (item.get("summary") or "").strip()
+                         or raw or item.get("quarantined"))):
+                if "rule_unavailable" not in reasons:
+                    reasons.append("rule_unavailable")
+                rules_incomplete = True
+                mark_filtered(item, title, "rule_unavailable")
+                continue
+            if auto_recall and raw:
+                kind = "external_stub"
                 block = [heading, security.reference_stub(item, nonce)]
             else:
                 summary = item.get("summary") or ""
-                if auto_recall and security.trust_tier(item) == security.T0:
-                    excerpt = security.rule_excerpt(summary)
+                kind = "reference" if item["access"] != "allow" else "summary" if summary else "metadata"
+                complete = unique_items[item["id"]].get("_complete", True)
+                if focused and trusted and title != "Hard Rules" and not security.high_authority(item) and not complete:
+                    # A trusted preference is optional, but never render a clipped
+                    # preference as an instruction.
+                    mark_filtered(item, title, "incomplete_preference")
+                    continue
+                if auto_recall and trusted:
                     rule_fields = [item.get(key) or "" for key in ("title", "applicability", "applies_when")]
-                    rule = not security.risk_flags(security.metadata_text([*rule_fields, excerpt]))
-                    if rule:
-                        summary = excerpt
+                    rule = not security.risk_flags(security.metadata_text([*rule_fields, summary]))
                 layer = f", {inline(item['layer'])}" if team[0] is not None else ""
                 block = [heading, f"- `{inline(item['id'])}` ({inline(item.get('type'))}, "
                          f"{inline(item.get('sensitivity'))}{layer}): {inline(item.get('title'))}"]
@@ -2970,9 +3352,14 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
                         block.append(f"  [CONFLICT: {inline(pair[0])} vs {inline(pair[1])} on topic "
                                      f"'{inline(item['topic_key'])}' — 同级记忆冲突，请人工裁决]")
                         break
+                short = focused and v11.brief(item, summary, protected, raw)
                 if item.get("access") == "allow":
-                    block.append(f"  verification: {inline(item.get('verification_kind', 'legacy_unchecked'))}; "
-                                 f"last_validated_at: {inline(item.get('last_validated_at') or 'unknown')}")
+                    verification = inline(item.get('verification_kind', 'legacy_unchecked'))
+                    validated = inline(item.get('last_validated_at') or 'unknown')
+                    if short:
+                        block.append(f"  verification: {verification}, checked={validated}")
+                    else:
+                        block.append(f"  verification: {verification}; last_validated_at: {validated}")
                     for field in ("applicability", "applies_when"):
                         if item.get(field):
                             block.append(f"  {field}: {inline(item[field])}")
@@ -2985,26 +3372,64 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
                         block.append("  [ANCHOR_INVALID: 请核实后再采信]")
                     if (warning := item.get("feedback_warning")) and not rule:
                         block.append(f"  [FEEDBACK_WARNING: {inline(warning['message'])}（{inline(warning['misleading'])} 次）]")
+                if rule:
+                    kind = "rule"
                 if summary:
-                    block.append("  " + escape(summary).replace("\n", "\n  "))
+                    # Snapshot the actual pointer and warnings before adding this item's text.
+                    if not (raw or protected) and item["access"] == "allow":
+                        compact_block = [*block, "  [compact reference: full summary omitted for budget; use memory.get]", ""]
+                    text = "  " + escape(summary).replace("\n", "\n  ")
+                    if focused and compact_block and not complete:
+                        block, compact_block, kind = compact_block[:-1], None, "compact"
+                    elif short:
+                        # Place the complete conclusion beside its title, keeping
+                        # applicability, conflicts and trust warnings intact.
+                        kind = "brief"
+                        block.insert(2, text)
+                    else:
+                        block.append(text)
             block.append("")
-            if fits(render(block, rule=rule, count=len(included_ids) + 1)):
+            stamp = delivery.stamp(item, block[1:], nonce)
+            if delivery.unchanged(stamp):
+                seen.add(item["id"])
+                continue
+            fitted = fits(render(block, rule=rule, count=len(included_ids) + 1))
+            if not fitted and compact_block is not None and fits(
+                    render(compact_block, count=len(included_ids) + 1)):
+                block, kind = compact_block, "compact"
+                stamp = delivery.stamp(item, block[1:], nonce)
+                if delivery.unchanged(stamp):
+                    seen.add(item["id"])
+                    continue
+                fitted = True
+            if (fitted and unsolicited and not protected and kind in ("compact", "reference")
+                    and not item.get("conflict_with")):
+                if pointer_count >= 2:
+                    mark_filtered(item, title, "pointer_limit")
+                    continue
+                pointer_count += 1
+            if fitted:
                 (rule_lines if rule else reference_lines).extend(block)
                 if pair:
                     warned_pairs.add(pair)
                 seen.add(item["id"])
                 included_ids.append(item["id"])
+                delivery.include(item, stamp, block, rule, kind)
                 if rule and item.get("review_required"):
                     rule_reviews.append({"id": item["id"], **item["feedback_warning"]})
                 if record_log:
                     source_hashes[item["id"]] = section_hashes[item["id"]]
                 if trace and "explanation" in item:
                     explanations.append({**item["explanation"], "section": title})
-            elif trace:
+            else:
+                if protected and (not v11.enabled() or title == "Hard Rules" or security.high_authority(item)):
+                    rules_incomplete = True
+                    if "rule_budget" not in reasons:
+                        reasons.append("rule_budget")
                 budget_omitted.setdefault(item["id"], (item, title))
     task_id = args.get("task_id", claims["task_id"] if claims else None)
     if task_id is not None and task_id != "":
-        board = task_read({"agent": agent, "task_id": task_id, "record_log": record_log})
+        board = task_read({"agent": agent, "task_id": task_id, "record_log": record_log, "project": project})
         denied_total += board["denied_count"]
         heading = ["", "## Task Workboard"]
         for entry in board["entries"]:
@@ -3024,9 +3449,20 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
             reference_lines.append(alert)
     content = render(count=len(included_ids))
     if not fits(content):
+        reasons.append("header_budget")
         content = ""  # even the header does not fit a very small budget
         included_ids = []
         explanations = []
+    blocked = bool(reasons) and v11.enabled()
+    if blocked:
+        # A partial pack must not advance receipts, feedback or delta state.
+        content = v11.reload_notice(budget_tokens, reasons)
+        included_ids, explanations, rule_reviews = [], [], []
+        source_hashes.clear()
+        delivery.items.clear()
+        delivery.seen.clear()
+        delivery.reset = True
+        rules_incomplete = True
     for ident, (item, section) in budget_omitted.items():
         if ident not in seen:
             mark_filtered(item, section, "budget_exceeded")
@@ -3040,10 +3476,11 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
         "task_type": task_type,
         "budget": budget,
         "memory_version": memory_version,
+        "engine_version": app_version(),
         "budget_tokens": budget_tokens,
         "content": content,
         "source_ids": sorted(set(included_ids)),
-        "retrieval": {"mode": "hybrid", "model": memory_embeddings.MODEL} if vector is not None
+        "retrieval": {"mode": "hybrid", **memory_embeddings.identity(ROOT)} if vector is not None
                      else {"mode": "lexical"},
         "budget_estimator": "conservative_utf8_bytes",
         "estimated_tokens": len(content.encode("utf-8")),
@@ -3052,13 +3489,21 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
     }
     if auto_recall:
         pack.update(mode="auto_recall", nonce=nonce)
+    pack.update(delivery.result(len(content.encode()), window), rules_incomplete=rules_incomplete or not content)
+    if invalid_scope_count:
+        pack["invalid_scope_count"] = invalid_scope_count
+    if blocked:
+        pack["action"] = "reload_required"
     if rule_reviews:
         pack["feedback_reviews"] = rule_reviews
     ids = [ident for ident in pack["source_ids"] if unique_items[ident]["layer"] == "personal"
            and unique_items[ident]["access"] == "allow" and memory_feedback.canonical(unique_items[ident], ROOT)]
     session = memory_feedback.valid_session(args.get("session_key"), strict=False)
-    security_state.save_ticket(ROOT, recall_id, agent=canonical_agent_id(agent), project=project,
-                               session=session, source_ids=pack["source_ids"], feedback_ids=[] if claims else ids)
+    if not args.get("strict_read"):
+        security_state.save_ticket(ROOT, recall_id, agent=canonical_agent_id(agent), project=project,
+                                   session=session, source_ids=pack["source_ids"], feedback_ids=[] if claims else ids)
+    else:
+        pack["receipt_available"] = False
     if team[0] is not None:
         pack["team_firewall_blocked"] = team[1]
     if trace:
@@ -3069,56 +3514,73 @@ def context_pack(args: Dict[str, Any]) -> Dict[str, Any]:
             "anchor_demoted_count": counts["anchor_missing"] + counts["anchor_invalid"],
             "feedback_demoted_count": counts["feedback_demoted"],
             "budget_omitted_count": counts["budget_exceeded"],
+            "budget_compacted_count": sum(i["render_kind"] == "compact" for i in delivery.items),
         }
+        if v11.enabled():
+            summary["legacy_exposure_only_count"] = exposure_only
         if suppressed:
             summary["suppressed_low_utility_count"] = len(suppressed)
         if explain:
             pack.update(explanations=explanations, filtered_items=list(filtered.values()), filtered_summary=summary,
                         suppressed_low_utility_ids=sorted(suppressed))
-        if record_log:
-            from memory_trace import append_pack
-            entry = {key: pack[key] for key in (
-                "pack_id", "agent", "project", "task", "task_type", "memory_version",
-                "budget_tokens", "estimated_tokens", "source_ids",
-            )}
-            if claims:
-                entry["delegation_jti"] = claims["jti"]
-                entry["worker"] = claims["worker"]
-            for key in ("agent", "project", "task"):
-                if entry[key] is None:
-                    continue
-                entry[key] = redact_urls_in_text(str(entry[key]))
-                if any(hit["rule"] != "high_entropy" for hit in secret_scan_text(entry[key])):
-                    entry[key] = "[redacted likely secret]"
-            logged_explanations = explanations if team[0] is not None else [
-                {key: value for key, value in explanation.items() if key != "layer"}
-                for explanation in explanations
-            ]
-            usage = {}
-            if not claims:
-                tracked = [ident for ident in pack["source_ids"] if unique_items[ident]["layer"] == "personal"
-                           and (ROOT / unique_items[ident]["path"]).resolve() == ROOT / unique_items[ident]["path"]]
-                usage = {
-                    "pack_allowed_ids": [ident for ident in tracked if unique_items[ident]["access"] == "allow"],
-                    "pack_reference_ids": [ident for ident in tracked if unique_items[ident]["access"] == "reference"],
-                }
-            append_pack(ROOT, dict(entry, session_key=session, telemetry_source_ids=[] if claims else ids,
-                                   created_at=now_iso(), explanations=logged_explanations,
-                                   source_hashes={ident: source_hashes[ident] for ident in pack["source_ids"]},
-                                   filtered_summary=summary, **usage))
-            if not claims and any(usage.values()):
-                memory_feedback.log_recall(ROOT, args, canonical_agent_id(agent), entry["project"], ids,
-                                           "context_pack", recall_id=pack["pack_id"], pack_usage=usage)
+    if v11.enabled():
+        if v11.MCP_CALL.get():
+            pack["content_sha256"] = text_hash(content)
+        v11.annotate(pack, strict=args.get("strict_read") is True, delegated=bool(claims),
+                     auto=auto_recall, reasons=reasons, encode_metadata=pack_metadata)
+    if record_log:
+        from memory_trace import append_pack
+        entry = {key: pack[key] for key in (
+            "pack_id", "agent", "project", "task", "task_type", "memory_version",
+            "budget_tokens", "estimated_tokens", "source_ids",
+        )}
+        if v11.enabled():
+            entry.update({key: pack[key] for key in v11.LOG_KEYS if key in pack})
+        if claims:
+            entry["delegation_jti"] = claims["jti"]
+            entry["worker"] = claims["worker"]
+        for key in ("agent", "project", "task"):
+            if entry[key] is None:
+                continue
+            entry[key] = redact_urls_in_text(str(entry[key]))
+            if any(hit["rule"] != "high_entropy" for hit in secret_scan_text(entry[key])):
+                entry[key] = "[redacted likely secret]"
+        logged_explanations = explanations if team[0] is not None else [
+            {key: value for key, value in explanation.items() if key != "layer"}
+            for explanation in explanations
+        ]
+        usage = {}
+        if not claims:
+            tracked = [ident for ident in pack["source_ids"] if unique_items[ident]["layer"] == "personal"
+                       and (ROOT / unique_items[ident]["path"]).resolve() == ROOT / unique_items[ident]["path"]]
+            usage = {
+                "pack_allowed_ids": [ident for ident in tracked if unique_items[ident]["access"] == "allow"],
+                "pack_reference_ids": [ident for ident in tracked if unique_items[ident]["access"] == "reference"],
+            }
+        if not claims:
+            entry["rules_incomplete"] = pack["rules_incomplete"]
+            entry["conflict_warnings"] = len(warned_pairs)
+            entry["feedback_handle_hash"] = text_hash(recall_id.rsplit("_", 1)[0])
+            entry["delivery_items"] = [{k: i[k] for k in ("id", "revision", "source_revision", "render_kind")}
+                                       for i in pack["items"] if i["id"] in usage["pack_allowed_ids"]]
+        append_pack(ROOT, dict(entry, session_key=session, telemetry_source_ids=[] if claims else ids,
+                               created_at=now_iso(), explanations=logged_explanations,
+                               source_hashes={ident: source_hashes[ident] for ident in pack["source_ids"]},
+                               filtered_summary=summary, **usage))
+        if not claims and any(usage.values()):
+            memory_feedback.log_recall(ROOT, args, canonical_agent_id(agent), entry["project"], ids,
+                                       "context_pack", recall_id=pack["pack_id"], pack_usage=usage)
     return pack
 
 
 @memory_delegation.guarded(lambda: ROOT, read=True)
 def answer_memory(args: Dict[str, Any]) -> Dict[str, Any]:
     require_agent_access()
-    refresh_index()
     agent = str(args.get("agent") or "codex")
     query = str(args.get("query") or "").strip()
-    project = args.get("project")
+    project = read_scope(args)
+    if project is None:
+        project = (memory_delegation.active.get() or {}).get("project") or project_for_cwd(args.get("cwd") or "")
     max_results = int(args.get("max_results") or args.get("limit") or 6)
     budget_tokens = int(args.get("budget_tokens") or args.get("budget") or 1200)
     if not query:
@@ -3128,15 +3590,18 @@ def answer_memory(args: Dict[str, Any]) -> Dict[str, Any]:
         {
             "agent": agent,
             "query": query,
-            "project": project,
             "limit": max_results,
+            "status": "active", "_formal": True,
+            **({"project": ""} if project == "" else {}),
+            **({"_context_project": project or ""} if project or not memory_delegation.active.get() else {}),
             "record_log": False,
         }
     )
     items = result.get("items", [])
     lines = [f"Answer for: {query}", ""]
+    presented = []
     if not items:
-        lines.append("No matching memory found.")
+        lines.append("No matching approved memory found. 暂无已批准依据。")
     else:
         lines.append("Relevant memory:")
         for item in items:
@@ -3144,9 +3609,13 @@ def answer_memory(args: Dict[str, Any]) -> Dict[str, Any]:
             summary = item.get("summary") or ""
             if item.get("access") == "reference":
                 summary = "Reference available; full content requires explicit authorization."
-            lines.append(f"- `{item.get('id')}`: {title}")
+            block = ["- " + chr(96) + item["id"] + chr(96) + ": " + title]
             if summary:
-                lines.append(f"  {summary[:360]}")
+                block.append("  " + summary[:360])
+            if len("\n".join(lines + block)) <= max(800, budget_tokens * 4):
+                lines.extend(block)
+                presented.append(item)
+    items = presented
     source_ids = [item["id"] for item in items]
     answer = truncate("\n".join(lines), max(800, budget_tokens * 4))
     return {
@@ -3582,6 +4051,11 @@ def process_captures(args: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def app_version():
+    version = Path(__file__).resolve().parents[1] / "VERSION"
+    return version.read_text(encoding="utf-8").strip() if version.is_file() else "0.1.0"
+
+
 def current_git_version() -> str:
     try:
         import subprocess
@@ -3604,6 +4078,17 @@ def json_response(result: Any) -> None:
 def content_result(payload: Dict[str, Any]) -> Dict[str, Any]:
     text = payload.get("content") or json.dumps(payload, ensure_ascii=False, indent=2)
     return {"content": [{"type": "text", "text": text}]}
+
+
+def pack_metadata(pack):
+    data = {"action": pack["action"]} if pack.get("action") else {}
+    omit = {"content"}
+    if v11.enabled():
+        omit.update(("task", "budget"))
+    data.update({key: value for key, value in pack.items() if key not in omit})
+    if "content_sha256" not in data:
+        data["content_sha256"] = text_hash(pack["content"])
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
 DELEGATED_READ_TOOLS = {"memory.search", "memory.get", "memory.context_pack", "memory.answer", "memory.task_read"}
@@ -3635,8 +4120,9 @@ def tool_schemas() -> List[Dict[str, Any]]:
     from memory_review import scope_schema
     from memory_inference import output_schema
     from memory_den_query import tool_schemas as den_schemas
+    from memory_client_relations import schema as relation_schema
     schemas = [
-        *den_schemas(),
+        *den_schemas(), relation_schema(),
         {
             "name": "memory.delegate_pack",
             "description": "Issue a scoped read-only worker token and its audited context pack.",
@@ -3765,6 +4251,15 @@ def tool_schemas() -> List[Dict[str, Any]]:
                     "project": {"type": "string"},
                     "cwd": {"type": "string"},
                     "session_key": {"type": "string"},
+                    "expected_revision": {"type": "string"},
+                    **({"minify": {"type": "boolean", "default": False,
+                                   "description": "Omit JSON formatting whitespace only. All access checks still apply."}}
+                       if v11.enabled() else {}),
+                    **({"view": {"type": "string", "enum": ["full", "compact"], "default": "full",
+                                  "description": "Compact returns the complete indexed body of a governed "
+                                                 "personal pointer with less metadata. Use the same agent, project "
+                                                 "and expected_revision=source_revision. Use full for all metadata."}}
+                       if memory_expand.enabled() else {}),
                     "id_or_path": {"type": "string"},
                     "agent": {"type": "string", "default": "codex"},
                 },
@@ -3795,6 +4290,15 @@ def tool_schemas() -> List[Dict[str, Any]]:
                         ],
                         "description": "Optional scenario hint selecting a budget template; inferred from the task when omitted.",
                     },
+                    **({"intent_terms": {"type": "array", "maxItems": 8,
+                                         "items": {"type": "string", "maxLength": 24,
+                                                   "pattern": memory_intent.WORD.pattern},
+                                         "description": "Up to 8 non-sensitive topic words omitted by task from this turn "
+                                                        "only (2-12 Chinese characters or 2-24 English letters each). "
+                                                        "Never include messages, paths or credentials."}}
+                       if v11.enabled() else {}),
+                    "strict_read": {"type": "boolean", "default": False},
+                    "window_bytes": {"type": "integer", "minimum": 0, "maximum": 96000},
                     "budget_tokens": {"type": "integer", "default": 6000},
                     "include_demoted": {"type": "boolean", "default": False,
                                         "description": "Include low-utility memories and blind references in this pack."},
@@ -3974,6 +4478,9 @@ def tool_schemas() -> List[Dict[str, Any]]:
     default_agent = (mcp_session_agent("AGENT_MEMORY_BOUND_AGENT")
                      or mcp_session_agent("AGENT_MEMORY_DEFAULT_AGENT"))
     for schema in schemas:
+        if schema["name"] in {"memory.task_read", "memory.dream_read", "memory.dream_refine",
+                              "memory.dream_submit", "memory.handoff_read", "memory.handoff_ack"}:
+            schema["inputSchema"]["properties"]["project"] = {"type": "string"}
         if schema["name"] in {"memory.handoff_read", "memory.handoff_ack"}:
             continue
         inputs = schema["inputSchema"]
@@ -3991,7 +4498,7 @@ def tool_schemas() -> List[Dict[str, Any]]:
 READ_TOOLS = {
     "memory.search", "memory.get", "memory.context_pack", "memory.answer", "memory.task_read",
     "memory.navigation", "memory.episodes_search", "memory.episodes_get", "memory.episodes_status", "memory.dream_read",
-    "memory.handoff_read", "memory.den_query", "memory.den_compare",
+    "memory.handoff_read", "memory.den_query", "memory.den_compare", "memory.den_relations",
 }
 
 
@@ -4008,7 +4515,8 @@ def call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
             check_mcp_bound_agent(arguments.get("recipient"), bound)
             arguments = {**arguments, "recipient": bound}
     read = isinstance(name, str) and name in DELEGATED_READ_TOOLS
-    with memory_delegation.bind(ROOT, arguments, read=read) as scoped:
+    can_register = registration_allowed if name in ("memory.context_pack", "memory.search") else None
+    with memory_delegation.bind(ROOT, arguments, read=read, can_register=can_register) as scoped:
         # A delegation token can replace the requested agent with its issuer.
         if bound:
             check_mcp_bound_agent(scoped.get("agent"), bound)
@@ -4039,6 +4547,13 @@ def den_operation(action, args, *, local=False):
         import memory_den_export
         return memory_den_export.export(adapter, project=project, agent=agent, question=args["question"],
                                         format=args["format"], out=args.get("out"), local=local)
+    if action == "relations":
+        # Project manifests are authoritative. Never synchronize a preview into the live index.
+        import memory_client_relations
+        with closing(sqlite3.connect(":memory:")) as preview, vault_lock(ROOT):
+            preview.row_factory = sqlite3.Row
+            memory_den.sync_from_disk(preview, ROOT, project=project)
+            return memory_client_relations.handoff(preview, adapter, args)
     with closing(connect_db()) as conn:
         with vault_lock(ROOT):
             memory_den.sync_from_disk(conn, ROOT, project=project)
@@ -4049,15 +4564,24 @@ def den_operation(action, args, *, local=False):
                                                     as_of=args.get("as_of"))
         return memory_den_query.query(conn, adapter, args["question"], project=project, agent=agent,
                                       **{key: args[key] for key in ("as_of", "source_id", "max_hops", "per_source",
-                                                                   "use_reranker", "sensitivity") if key in args})
+                                                                   "use_reranker", "review_conflicts", "relation_audit", "sensitivity") if key in args})
 
 
 def dispatch_tool(name, arguments):
+    project = arguments.get("project")
+    if project is None and (os.getenv("AMH_AUTO_PROJECT_POLICY") == "bound" or "AMH_WORKSPACE_LOCK" in os.environ):
+        project = ""
+        arguments = dict(arguments, project="")
+    if project is not None and name in ("memory.episodes_status", "memory.process_captures"):
+        raise PermissionError("vault-wide operation unavailable in project scope")
+    if project == "" and name in ("memory.dream_next", "memory.delegate_pack",
+                                  "memory.capture_text", "memory.capture_link"):
+        raise PermissionError("a bound project is required")
     if name == "memory.delegate_pack":
         return content_result(delegate_pack(arguments))
     require_agent_access(write=not isinstance(name, str) or name not in READ_TOOLS)
     if name in {"memory.den_ingest", "memory.den_query", "memory.den_compare", "memory.den_compile",
-                "memory.den_compile_commit", "memory.den_export"}:
+                "memory.den_compile_commit", "memory.den_export", "memory.den_relations"}:
         return content_result(den_operation(name.removeprefix("memory.den_"), arguments))
     if name == "memory.episodes_status":
         import memory_harvester
@@ -4069,7 +4593,8 @@ def dispatch_tool(name, arguments):
     if name in {"memory.handoff_read", "memory.handoff_ack"}:
         operation = memory_handoff.read if name == "memory.handoff_read" else memory_handoff.ack
         from types import SimpleNamespace
-        return content_result(operation(ROOT, SimpleNamespace(**globals()), **arguments))
+        return content_result(operation(ROOT, SimpleNamespace(**globals()),
+                                        **{k: v for k, v in arguments.items() if k != "cwd"}))
     if name in {"memory.dream_next", "memory.dream_read", "memory.dream_refine", "memory.dream_submit"}:
         import memory_native_task
         from types import SimpleNamespace
@@ -4079,13 +4604,13 @@ def dispatch_tool(name, arguments):
             result = memory_native_task.next_job(ROOT, reader, arguments.get("project"), arguments.get("agent", "codex"))
         elif name == "memory.dream_read":
             result = memory_native_task.read_page(ROOT, reader, arguments["run_id"], arguments.get("cursor", 0),
-                                                  arguments.get("limit", 3000), arguments.get("input_hash"), agent=bound)
+                                                  arguments.get("limit", 3000), arguments.get("input_hash"), project=project, agent=bound)
         elif name == "memory.dream_refine":
             result = memory_native_task.refine(ROOT, reader, arguments["run_id"], arguments["input_hash"],
-                                               arguments["queries"], agent=bound)
+                                               arguments["queries"], project=project, agent=bound)
         else:
             result = memory_native_task.submit(ROOT, reader, arguments["run_id"], arguments["input_hash"],
-                                               arguments["response"], agent=bound)
+                                               arguments["response"], project=project, agent=bound)
         return content_result(result)
     if name == "memory.feedback":
         return content_result(submit_feedback(arguments))
@@ -4117,13 +4642,21 @@ def dispatch_tool(name, arguments):
     if name == "memory.search":
         return content_result(search_memories(arguments))
     if name == "memory.get":
-        return content_result(get_memory(arguments))
+        minify = arguments.get("minify", v11.enabled())
+        if type(minify) is not bool or (minify and not v11.enabled()):
+            raise ValueError("unsupported memory formatting")
+        result = get_memory(arguments)
+        if result.get("view") == "compact" or minify:
+            return content_result({"content": json.dumps(result, ensure_ascii=False, separators=(",", ":"))})
+        return content_result(result)
     if name == "memory.context_pack":
-        pack = context_pack(arguments)
-        markdown = pack.pop("content")
-        pack["content_sha256"] = text_hash(markdown)
-        # Keep the legacy Markdown first and always expose its machine-readable revision.
-        metadata = content_result(pack)["content"]
+        token = v11.MCP_CALL.set(True)
+        try:
+            pack = context_pack(arguments)
+        finally:
+            v11.MCP_CALL.reset(token)
+        markdown = pack["content"]
+        metadata = [{"type": "text", "text": pack_metadata(pack)}]
         return {"content": ([{"type": "text", "text": markdown}] if markdown else []) + metadata}
     if name == "memory.task_post":
         return content_result(task_post(arguments))
@@ -4194,7 +4727,7 @@ def handle_mcp(message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             result = {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "agent-memory", "version": "0.1.0"},
+                "serverInfo": {"name": "agent-memory", "version": app_version()},
             }
         elif method == "tools/list":
             result = {"tools": tool_schemas()}
@@ -4432,6 +4965,10 @@ def main() -> int:
                     if not value.strip():
                         parser.error(f"--{field.replace('_', '-')} must be nonempty")
                     os.environ["AGENT_MEMORY_" + field.upper()] = value
+        bound = mcp_session_agent("AGENT_MEMORY_BOUND_AGENT")
+        default = mcp_session_agent("AGENT_MEMORY_DEFAULT_AGENT")
+        if bound and default and bound != default:
+            parser.error("conflicting MCP identities")
         serve()
     return 0
 

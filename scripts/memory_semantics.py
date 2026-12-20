@@ -114,7 +114,7 @@ def identity(value):
 # Terms observed in the vault. Generic workflow tags such as "proposed" stay out.
 VOCABULARY = {
     '信息安全': ('topic', 'information security', 'information-security', 'infosec'),
-    'AI-security': ('topic', 'AI&Security', 'AI security', 'AI 安全', 'AI安全', '大模型安全'),
+    'AI-security': ('topic', 'AI security', 'AI 安全', 'AI安全', '大模型安全'),
     'Agent 安全': ('topic', 'agent-security', 'agent security', 'Agent安全', '智能体安全'),
     'Web 安全': ('topic', 'web-security', 'web security', 'Web安全'),
     '云安全': ('topic', 'cloud-security', 'cloud security'),

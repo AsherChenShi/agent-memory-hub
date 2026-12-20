@@ -1,56 +1,57 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Agent Memory Hub · Governance Console</title>
+  <meta name="description" content="查看本机记忆、审阅提案和核对证据。">
+  <title>Agent Memory Hub · 治理中心</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <div class="shell">
-    <aside class="sidebar">
+  <a class="skip-link" href="#view">跳到主内容</a>
+  <header class="topbar">
+    <div class="top-title">
+      <button type="button" id="menu-toggle" class="ghost-btn" aria-controls="navigation" aria-expanded="false">菜单</button>
       <div class="brand">
         <span class="brand-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="5" r="2.5"/>
             <circle cx="5.5" cy="17.5" r="2.5"/>
             <circle cx="18.5" cy="17.5" r="2.5"/>
             <path d="M10.5 7.2L6.8 15.2M13.5 7.2l3.7 8M8 17.5h8"/>
           </svg>
         </span>
-        <div class="brand-text">
-          <strong>Agent Memory Hub</strong>
-          <small id="brand-sub">Governance Console</small>
-        </div>
+        <strong lang="en">Agent Memory Hub</strong>
+        <span class="brand-sub">控制台 · 治理中心</span>
       </div>
-      <nav id="navigation" aria-label="Governance navigation"></nav>
-      <div id="connection" class="connection">
-        <span class="status-dot"></span>
-        <span id="connection-label">127.0.0.1 · Local Vault</span>
+    </div>
+    <div class="top-actions">
+      <button type="button" id="conflict-shortcut" class="ghost-btn" disabled>冲突裁决 <span id="conflict-count" class="conflict-count"></span></button>
+      <button type="button" id="search-notes" class="ghost-btn" aria-keyshortcuts="Meta+K Control+K" disabled>查找记忆 <kbd>⌘K</kbd></button>
+      <button type="button" id="refresh" class="ghost-btn">刷新</button>
+      <button type="button" id="theme" class="ghost-btn">切换深色</button>
+    </div>
+  </header>
+  <div class="shell">
+    <aside class="sidebar" aria-label="导航与连接">
+      <nav id="navigation" aria-label="治理中心导航"></nav>
+      <div class="connection" aria-label="本机访问状态">
+        <span>仅本机访问</span>
+        <span id="emergency-state"></span>
       </div>
     </aside>
     <div class="workspace">
-      <header class="topbar">
-        <div class="top-title">
-          <button type="button" id="menu-toggle" aria-controls="navigation" aria-expanded="false">☰</button>
-          <span id="workspace-title">Agent Memory Hub</span>
-          <span id="emergency-state"></span>
-        </div>
-        <div class="top-actions">
-          <button type="button" id="conflict-shortcut" class="ghost-btn" disabled>冲突裁决 <span id="conflict-count" class="conflict-count"></span></button>
-          <button type="button" id="search-notes" class="ghost-btn">⌘K 查找记忆</button>
-          <button type="button" id="refresh" class="ghost-btn">刷新</button>
-          <button type="button" id="theme" class="ghost-btn">浅色</button>
-          <button type="button" id="locale" class="ghost-btn" aria-label="Switch language">EN</button>
-        </div>
-      </header>
-      <div id="notice" role="status" hidden></div>
-      <main id="view" tabindex="-1">正在加载本地知识库快照…</main>
+      <div id="notice" role="status" aria-live="polite" aria-atomic="true"></div>
+      <main id="view" tabindex="-1" aria-busy="true">
+        <h1>总览</h1>
+        <p class="muted">正在读取本机记忆快照…</p>
+      </main>
     </div>
   </div>
   <aside id="inspector" aria-labelledby="inspector-title" hidden></aside>
   <dialog id="confirm-dialog"></dialog>
-  <dialog id="studio-dialog"></dialog>
+  <dialog id="studio-dialog" aria-labelledby="studio-title"></dialog>
 </body>
 </html>

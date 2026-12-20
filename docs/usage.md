@@ -1,8 +1,22 @@
 # Usage / Command Reference
 
 Deep command reference for the Memory Hub. For the high-level map see
-[`/AGENTS.md`](../AGENTS.md); for phase status see the implementation plan under
-`~/Documents/AI&Security/02-architecture-review/`.
+[`/AGENTS.md`](../AGENTS.md) and the [implementation map](implementation-map.md).
+
+## Workspace registration
+
+V1.2 enables Clean Core by default. To bind a known workspace, run
+`python3 scripts/memory_workspace.py register /work/example-project --project example-project --by operator`.
+Check the mapping with `python3 scripts/memory_workspace.py preview /work/example-project`.
+Use `serve /work/example-project` on the same script for a dedicated MCP process.
+
+For automatic registration, set `AMH_AUTO_REGISTER=1` before the first registry is
+created. For an existing `indexes/projects.local.json`, set its top-level
+`auto_register` to `true` and list excluded absolute directories under
+`ignored_roots`. Only pass trusted workspace paths. A qualifying Git root may
+be registered on first search or context pack. Strict reads and web previews
+leave the registry unchanged. Conflicting bindings are rejected. If a pack
+reports `rules_incomplete`, stop and check the reason before retrying.
 
 ## Index & query (read-only Memory Hub)
 
@@ -138,7 +152,7 @@ stay under ignored paths in `indexes/`. [Model card](https://huggingface.co/intf
 
 ```bash
 bin/agent-memory-cli episodes normalize --file /path/to/session.jsonl --out /path/to/normalized.jsonl
-bin/agent-memory-cli episodes import --file /path/to/session.jsonl --format workbuddy --project ai-security
+bin/agent-memory-cli episodes import --file /path/to/session.jsonl --format workbuddy --project example-project
 ```
 
 Omit `--out` to print normalized JSONL. Import defaults to `--format auto`, which
@@ -204,9 +218,9 @@ automatically. Fetching blocks local/private network targets by default; use
 just the URL and note.
 
 ```bash
-bin/agent-memory-mcp capture-link "https://example.com/article" --note "Read later" --project ai-security
-bin/agent-memory-mcp capture-link "https://example.com/article" --note "Read later" --project ai-security --no-fetch
-bin/agent-memory-mcp capture-text "A useful note to review later" --project ai-security
+bin/agent-memory-mcp capture-link "https://example.com/article" --note "Read later" --project example-project
+bin/agent-memory-mcp capture-link "https://example.com/article" --note "Read later" --project example-project --no-fetch
+bin/agent-memory-mcp capture-text "A useful note to review later" --project example-project
 bin/agent-memory-mcp process-captures --limit 20
 bin/agent-memory-mcp process-captures --capture-id cap_YYYYMMDDTHHMMSS_xxxxxxxx
 ```

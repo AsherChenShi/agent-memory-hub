@@ -519,6 +519,24 @@ def event_view(mcp,event,agent):
         return {k:event[k] for k in ('session_id','event_id','project','timestamp','kind','sensitivity')} | {'access':'reference'}
     return dict(event,access='allow')
 
+def verify_local_ref(root, mcp, project, ref, agent, expected):
+    """Owner-only comparison. Never declassify a reference in an agent view."""
+    session, event_id = ref.split(":", 1)
+    if not expected:
+        raise ValueError("evidence hash required")
+    for event in mark_recall_echoes(read_session(root, project, session)):
+        if event["event_id"] == event_id:
+            permitted = access(mcp, event, agent)
+            if event.get("is_recall_echo"):
+                raise ValueError("RECALL_FEEDBACK_LOOP: non_independent_evidence")
+            if permitted == "deny":
+                raise PermissionError("episode denied")
+            if (permitted == "allow" or event.get("origin") == HARVEST_ORIGIN) and event.get("content_hash") == expected:
+                return True
+            break
+    raise ValueError("evidence unavailable or changed")
+
+
 def get_event(root,mcp,project,ref,agent='codex'):
     session,event=ref.split(':',1)
     identifier(session);identifier(event)

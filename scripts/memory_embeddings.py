@@ -16,6 +16,7 @@ from threading import Lock
 import time
 
 from memory_overlay import local_path
+from memory_similarity import content_parts
 
 MODEL = "intfloat/multilingual-e5-small"
 MODEL_VERSION = MODEL + "@xenova-761b726-int8-384-v2"
@@ -86,6 +87,9 @@ class LocalEmbedder:
         return python, model
 
     def available(self):
+        from memory_inference_policy import client_only
+        if client_only(self.root):
+            return False
         try:
             python, model = self.paths()
             return (time.monotonic() >= self.retry_at and python.is_file()
@@ -183,13 +187,32 @@ def status(conn, embedder):
             "available": available, "indexed": indexed, "eligible": eligible}
 
 
-def passage(title, summary, body):
-    # Feed title, summary and additional detail without evicting the title from
+def passage(title, summary, body, applies_when=""):
+    # Feed title, trigger condition, summary and additional detail without evicting the title from
     # the model window or repeatedly feeding an identical Markdown summary.
+    applies_when = (applies_when or "").strip()
     summary = (summary or "").strip()
     body = (body or "").strip()
     tail = body.removeprefix(summary).strip() if summary else body
-    return "\n".join(dict.fromkeys((title or "", summary[:650], tail[:1300]))).strip() or "(empty)"
+    parts = [part for part in (title or "", applies_when[:300], summary[:650], tail[:1300]) if part]
+    return "\n".join(dict.fromkeys(parts)).strip() or "(empty)"
+
+
+def _applies_when(evidence_meta):
+    if not evidence_meta:
+        return ""
+    try:
+        meta = json.loads(evidence_meta) if isinstance(evidence_meta, str) else evidence_meta
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(meta, dict):
+        return ""
+    parts = [
+        str(meta.get(field)).strip()
+        for field in ("applies_when", "applicability")
+        if isinstance(meta.get(field), str) and str(meta.get(field)).strip()
+    ]
+    return "\n".join(dict.fromkeys(parts))
 
 
 def sync(conn, embedder):
@@ -197,16 +220,17 @@ def sync(conn, embedder):
         return {"computed": 0}
     model_version = getattr(embedder, "model_version", MODEL_VERSION)
     dims = getattr(embedder, "dimensions", DIMENSIONS)
-    candidates = conn.execute(f"""SELECT m.id, m.title, m.summary, m.body, f.file_hash,
+    candidates = conn.execute(f"""SELECT m.id, m.title, m.summary, m.body, m.evidence_meta, f.file_hash,
        v.content_hash, v.model_name, v.source_hash
        FROM memories m JOIN files f ON f.path = m.path
        LEFT JOIN memory_embeddings v ON v.doc_id = m.id WHERE {ELIGIBLE}
        AND (v.doc_id IS NULL OR v.model_name <> ? OR v.source_hash <> f.file_hash)
        ORDER BY m.id""", (model_version,)).fetchall()
     pending = []
-    for ident, title, summary, body, source_hash, old_hash, version, previous_source in candidates:
-        text = passage(title, summary, body)
-        content = json.dumps([title, summary, body], ensure_ascii=False, separators=(",", ":"))
+    for ident, title, summary, body, evidence_meta, source_hash, old_hash, version, previous_source in candidates:
+        applies_when = _applies_when(evidence_meta)
+        text = passage(title, summary, body, applies_when=applies_when)
+        content = json.dumps([title, applies_when, summary, body], ensure_ascii=False, separators=(",", ":"))
         digest = hashlib.sha256(content.encode()).hexdigest()
         if version == model_version and old_hash == digest:
             with conn:
@@ -239,40 +263,45 @@ def prune(conn):
         SELECT 1 FROM memories m WHERE m.id = doc_id AND {ELIGIBLE})""")
 
 
-def review_similarity(conn, embedder, items):
-    """Reuse canonical E5 vectors and keep pending-card vectors in process memory."""
-    sync(conn, embedder)
-    eligible = {item["path"] for item in items if item["path"].startswith("wiki/")}
-    vectors = {
-        path: struct.unpack(f"<{DIMENSIONS}f", blob)
-        for path, blob in conn.execute(f"""SELECT m.path, v.embedding FROM memories m {VECTOR_JOIN}
-            WHERE v.model_name = ? AND m.path GLOB 'wiki/*'""", (MODEL_VERSION,))
-        if path in eligible and len(blob) == DIMENSIONS * 4
-    }
-    drafts = {item["path"]: passage(item["title"], item["summary"], item["body"]) for item in items
-              if item["status"] == "proposed"}
-    if drafts and embedder.available():
-        cache = embedder.review_cache
-        missing = list(dict.fromkeys(text for text in drafts.values() if text not in cache))
-        for start in range(0, len(missing), 8):
-            batch = missing[start:start + 8]
-            results = embedder.embed(batch, "passage")
-            if results is None:
-                break
-            cache.update(zip(batch, results))
-        for path, text in drafts.items():
+def review_similarity(embedder, items):
+    """Embed cleaned passages only for pairs admitted by the content checks."""
+    items_by_path = {item["path"]: item for item in items}
+    cache = embedder.review_cache
+    vectors = {}
+
+    def compare(left, right):
+        pending = {}
+        for path in (left, right):
+            if path in vectors:
+                continue
+            title, body = content_parts(items_by_path[path])
+            text = "\n".join((title[:500], body[:1950])).strip()
             if text in cache:
                 vectors[path] = cache[text]
                 cache.move_to_end(text)
-        while len(cache) > 512:
-            cache.popitem(last=False)
-
-    def compare(left, right):
-        if left in vectors and right in vectors:
-            return min(1.0, math.fsum(a * b for a, b in zip(vectors[left], vectors[right])))
-        return None
+            elif text:
+                pending.setdefault(text, []).append(path)
+            vectors.setdefault(path, None)
+        if pending and embedder.available():
+            results = embedder.embed(list(pending), "passage") or ()
+            for (text, paths), vector in zip(pending.items(), results):
+                cache[text] = vector
+                for path in paths:
+                    vectors[path] = vector
+            while len(cache) > 512:
+                cache.popitem(last=False)
+        a, b = vectors[left], vectors[right]
+        return min(1.0, math.fsum(x * y for x, y in zip(a, b))) if a is not None and b is not None else None
 
     return compare
+
+
+def identity(root):
+    model = runtime(root)
+    spec = resolve_spec(root)
+    return {"model": getattr(model, "model_name", spec["model"]),
+            "model_version": getattr(model, "model_version", spec["version"]),
+            "dimensions": getattr(model, "dimensions", spec["dimensions"])}
 
 
 def copy_cache(root, path, destination):
@@ -282,7 +311,9 @@ def copy_cache(root, path, destination):
         if not path.is_file():
             return
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source:
-            rows = source.execute("SELECT * FROM memory_embeddings WHERE model_name = ?", (MODEL_VERSION,))
+            info = identity(root)
+            rows = source.execute("SELECT * FROM memory_embeddings WHERE model_name=? AND length(embedding)=?",
+                                  (info["model_version"], 4 * info["dimensions"]))
             with destination:
                 destination.executemany("INSERT INTO memory_embeddings VALUES (?, ?, ?, ?, ?)", rows)
     except (OSError, ValueError, sqlite3.Error):

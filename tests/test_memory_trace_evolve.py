@@ -202,9 +202,9 @@ class TraceEvolveTests(unittest.TestCase):
     def test_impact_aggregates_recalls_and_navigation_manifests(self):
         self.install_cli()
         self.memory("tracked-note")
-        first = self.pack(task="first recall")
-        self.pack(task="excluded test", record_log=False)
-        second = self.pack(task="second recall")
+        first = self.pack(task="sharedneedle first recall")
+        self.pack(task="sharedneedle excluded test", record_log=False)
+        second = self.pack(task="sharedneedle second recall")
         self.write("exports/codex/example/MEMORY.json", json.dumps({
             "source_ids": ["tracked-note"], "agent": "codex", "project": "example",
         }))

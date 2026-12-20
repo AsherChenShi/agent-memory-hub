@@ -147,7 +147,10 @@ class DelegationTests(unittest.TestCase):
             self.error("DELEGATION_READ_ONLY", "memory." + name, **args)
         with self.assertRaisesRegex(PermissionError, "scoped memory reads"):
             self.mcp.propose_write(args)
-        self.assertIn("private", {item["id"] for item in self.mcp.search_memories({"query": "delegationneedle"})["items"]})
+        unscoped = self.mcp.search_memories({"query": "delegationneedle"})
+        self.assertNotIn("private", {item["id"] for item in unscoped["items"]})
+        scoped = self.mcp.search_memories({"query": "delegationneedle", "project": "alpha"})
+        self.assertEqual("reference", next(item["access"] for item in scoped["items"] if item["id"] == "private"))
 
     def test_project_and_task_binding_across_read_entrypoints(self):
         self.note("alpha_note")

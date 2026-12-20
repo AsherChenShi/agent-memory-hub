@@ -5,7 +5,10 @@ belong to each user's local vault; they are not inherited from the maintainer.
 
 | Capability | Implementation |
 |---|---|
-| Public MCP server (20 tools over stdio) | `bin/agent-memory-mcp` |
+| Public MCP server (29 tools over stdio) | `bin/agent-memory-mcp` |
+| Clean Core indexing and packing | `scripts/memory_lexicon.py`, `scripts/memory_projection.py`, `scripts/memory_v11.py` |
+| [Workspace registration](usage.md#workspace-registration) and process binding | `scripts/memory_projects.py`, `scripts/memory_workspace.py` |
+| Chinese governance console | `scripts/memory_web.py`, `web/app.js`, `web/review.js`, `web/graph-space.js` |
 | Policy-filtered event search/read and WorkBuddy session normalization/import | `scripts/memory_episodes.py` |
 | Expiring Workboard notes and recipient-bound delivery receipts | `scripts/memory_workboard.py`, `scripts/memory_handoff.py`, `reports/workboard/` |
 | Isolated Dreaming snapshots and plan validation | `scripts/memory_dream.py` |

@@ -227,7 +227,7 @@ def _pdf_pages(path):
             raise ValueError("Install pypdf or import OCR output via .spans.jsonl") from None
         try:
             result = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", QUARTZ_PDF, str(path)],
-                                    capture_output=True, check=True, text=True, timeout=60)
+                                    capture_output=True, check=True, text=True, encoding="utf-8", timeout=60)
             return json.loads(result.stdout)
         except (OSError, subprocess.SubprocessError, ValueError):
             raise ValueError("Quartz could not extract the PDF; use pypdf or .spans.jsonl") from None

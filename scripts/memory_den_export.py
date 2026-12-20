@@ -68,15 +68,18 @@ def card_evidence(conn, mcp, memory_id, *, agent):
     cards = query._records(conn, "SELECT * FROM memories WHERE id = ? AND status = 'active'", (memory_id,))
     if len(cards) != 1 or mcp.authorize(cards[0], agent, "read") != "allow":
         raise LookupError("DEN card evidence is unavailable")
-    claims = query._records(conn, """SELECT c.*, x.dirty_flag, x.dirty_reason
+    claims = query._records(conn, """SELECT c.*, x.dirty_flag, x.dirty_reason, x.card_revision
         FROM den_card_claims x JOIN memory_claims c USING(claim_id) WHERE x.memory_id = ?
         AND c.project = ? ORDER BY c.claim_id""", (memory_id, cards[0]["project"]))
+    revision = sha256(local_path(mcp.ROOT, cards[0]["path"]).read_bytes()).hexdigest()
     visible = []
     counts = Counter()
     for claim in claims:
         pins = list(conn.execute("SELECT span_id, quote_hash_at_compile FROM den_claim_spans WHERE claim_id = ?",
                                  (claim["claim_id"],)))
         status = claim["support_status"]
+        if claim["card_revision"] != revision:
+            claim.update(dirty_flag=True, dirty_reason="card changed or missing revision")
         refs = []
         if not pins:
             visibility = (json.loads(claim["compiler_meta_json"] or "{}")).get("visibility")

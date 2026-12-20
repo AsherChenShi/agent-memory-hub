@@ -219,7 +219,10 @@ def check_index(root, mcp):
     pack = mcp.context_pack({'agent': 'codex', 'task': 'doctor smoke check'})
     if not pack.get('content') or pack.get('agent') != 'codex':
         raise ValueError('context pack smoke check failed')
-    return {'total': stats['total'], 'recalled': len(pack['source_ids'])}
+    # An empty focused pack is normal in a new vault with only the agent registry.
+    registry = mcp.search_memories(dict(agent="codex", query="registry", status="active", record_log=False))
+    return {'total': stats['total'], 'recalled': len(set(pack['source_ids']) |
+                                                    {item['id'] for item in registry['items']})}
 
 
 def check_secrets(root, mcp):

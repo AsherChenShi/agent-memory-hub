@@ -130,7 +130,7 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(
             mcp_cfg['mcpServers']['agent_memory'],
             {'command': str(self.root / 'bin/agent-memory-mcp'),
-             'args': ['serve', '--default-agent', 'antigravity']},
+             'args': ['serve', '--bound-agent', 'antigravity']},
         )
         skill_text = (plugin_dir / 'skills/agent-memory/SKILL.md').read_text(encoding='utf-8')
         self.assertIn('name: agent-memory', skill_text)
@@ -174,7 +174,7 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(
             parsed['mcpServers']['agent_memory'],
             {'command': str(self.root / 'bin/agent-memory-mcp'),
-             'args': ['serve', '--default-agent', 'gemini_cli']},
+             'args': ['serve', '--bound-agent', 'gemini_cli']},
         )
         self.assertFalse(startup.gemini_mcp_sync(self.root, settings)['changed'])
         # Invalid JSON is flagged by check

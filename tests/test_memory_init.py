@@ -450,7 +450,7 @@ class MemoryInitTests(unittest.TestCase):
                           for n, (method, args) in enumerate(requests, 1))
         for agent, config in configs.items():
             with self.subTest(agent=agent):
-                self.assertEqual(config['args'][-3:], ['serve', '--default-agent', agent])
+                self.assertEqual(config['args'][-3:], ['serve', '--bound-agent', agent])
                 result = subprocess.run([config['command'], *config['args']], cwd=self.root, env=self.env,
                                         input=payload, capture_output=True, text=True, timeout=15)
                 self.assertEqual(result.returncode, 0, result.stderr)

@@ -5,7 +5,7 @@ import re
 
 from memory_episodes import LEVELS, identifier
 from memory_conflicts import active_canonical, governing_rule, topic_conflicts
-from memory_review import rank_candidates
+from memory_review import rank_similar
 
 TIERS = ("L1", "L2", "L3")
 STRICT_SCOPES = {"repo", "repo-wide", "cross-project"}
@@ -19,6 +19,7 @@ TYPE_TARGET_DIR = {
     "pitfall": "wiki/pitfalls",
     "project_rule": "wiki/project-rules",
     "rule": "wiki/project-rules",
+    "hard_rule": "wiki/project-rules",
 }
 
 
@@ -34,21 +35,38 @@ def _strict_review_scope(value):
             or isinstance(value.get("projects"), list) and len(value["projects"]) > 1)
 
 
-def classify_proposal_tier(meta, similar, agent_policy, *, conflicts=()):
-    if (governing_rule(meta) or any(governing_rule(item) for item in conflicts)
-            or meta.get("source_trust") == "external"
-            or _strict_scope(meta.get("scope"))
-            or _strict_review_scope(meta.get("review_scope"))):
-        return "L3"
+def classification(meta, similar, agent_policy, *, conflicts=()):
+    reasons = []
+    if governing_rule(meta):
+        reasons.append("governing_rule")
+    if any(governing_rule(item) for item in conflicts):
+        reasons.append("governing_conflict")
+    if meta.get("source_trust") == "external":
+        reasons.append("external_source")
+    if _strict_scope(meta.get("scope")) or _strict_review_scope(meta.get("review_scope")):
+        reasons.append("wide_scope")
+    if reasons:
+        return "L3", reasons
+
+    if meta.get("type") != "preference":
+        reasons.append("individual_type")
+    if meta.get("scope") not in ("global", "personal"):
+        reasons.append("scoped_memory")
+    if similar:
+        reasons.append("similar_memory")
+    if conflicts or meta.get("topic_conflicts"):
+        reasons.append("topic_conflict")
     sensitivity = meta.get("sensitivity")
+    if not isinstance(sensitivity, str) or LEVELS.get(sensitivity, float("inf")) > LEVELS["local-private"]:
+        reasons.append("sensitive_memory")
     proposer = meta.get("proposed_by")
-    if (meta.get("type") == "preference" and meta.get("scope") in ("global", "personal")
-            and isinstance(proposer, str) and proposer.strip() and not similar
-            and not conflicts and not meta.get("topic_conflicts")
-            and isinstance(sensitivity, str) and LEVELS.get(sensitivity, float("inf")) <= LEVELS["local-private"]
-            and agent_policy(proposer).get("write_mode") == "proposal_only"):
-        return "L1"
-    return "L2"
+    if not isinstance(proposer, str) or not proposer.strip() or agent_policy(proposer).get("write_mode") != "proposal_only":
+        reasons.append("proposer_policy")
+    return ("L2", reasons) if reasons else ("L1", ["personal_preference"])
+
+
+def classify_proposal_tier(meta, similar, agent_policy, *, conflicts=()):
+    return classification(meta, similar, agent_policy, conflicts=conflicts)[0]
 
 
 def resolve_approval_target(root, target, mem_type):
@@ -94,29 +112,33 @@ def proposal_text(meta, body):
     return template.group(1).strip() if template else body.strip() or str(meta.get("summary") or "").strip()
 
 
-def proposal_tier(conn, mcp, meta, body, pool, *, conflicts=None):
+def proposal_risk(conn, mcp, meta, body, pool, *, conflicts=None):
     def policy(agent):
         return mcp.configured_agent_policy(agent, allow_fallback=False)
 
     try:
         conflicts = topic_conflicts(meta, pool) if conflicts is None else conflicts
     except ValueError:
-        return "L3"  # malformed hand-edited topic metadata requires individual review
-    tier = classify_proposal_tier(meta, (), policy, conflicts=conflicts)
+        return "L3", ["invalid_topic"]
+    tier, reasons = classification(meta, (), policy, conflicts=conflicts)
     if tier != "L1":
-        return tier
-    # Targeted corrections change existing memories and need individual review.
+        return tier, reasons
     try:
         plan = json.loads(meta.get("change_plan") or "{}")
     except (TypeError, ValueError):
-        return "L2"
+        return "L2", ["invalid_change_plan"]
     if not isinstance(plan, dict) or plan.get("operation", "create") != "create" or plan.get("targets"):
-        return "L2"
+        return "L2", ["targeted_change"]
     if any(item["id"] == meta.get("id") for item in pool):
-        return "L2"
-    candidates = rank_candidates(conn, mcp, pool,
-                                 [str(meta.get("title") or ""), proposal_text(meta, body)], source=meta, limit=1)
-    return classify_proposal_tier(meta, candidates, policy)
+        return "L2", ["existing_id"]
+    candidates = rank_similar(pool, {**meta, "body": body}, limit=1, include_subject=True)
+    if candidates and candidates[0]["signals"] == ["subject"]:
+        return "L2", ["topic_conflict"]
+    return classification(meta, candidates, policy)
+
+
+def proposal_tier(conn, mcp, meta, body, pool, *, conflicts=None):
+    return proposal_risk(conn, mcp, meta, body, pool, conflicts=conflicts)[0]
 
 
 def feishu_card(entries):

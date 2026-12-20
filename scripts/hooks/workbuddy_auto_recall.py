@@ -47,41 +47,14 @@ def load_state(path):
         return json.load(handle)
 
 
-def save_state(path, task_hash, source_ids):
+def save_state(path, delivery):
     fd, name = tempfile.mkstemp(prefix=".recall-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"last_task_sha256": task_hash, "seen_source_ids": sorted(source_ids)}, handle)
+            json.dump(delivery, handle)
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
-
-
-def new_context(path, task_hash, content, source_ids):
-    if path is None:
-        return content if source_ids else ""
-    # Serialize the state update so overlapping invocations do not re-emit a
-    # source or overwrite each other's additions. Never wait on a stuck hook.
-    lock = path.with_suffix(".lock")
-    if os.name == "nt":
-        if lock.resolve() != lock:
-            raise OSError("unsafe recall lock")
-        sys.path.insert(0, str(Path(MCP_BIN).resolve().parents[1] / "scripts"))
-        import memory_runtime_lock as file_lock
-    else:
-        import fcntl as file_lock
-    fd = os.open(lock, os.O_WRONLY | os.O_CREAT | NO_FOLLOW, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise OSError("unsafe recall lock")
-        file_lock.flock(handle, file_lock.LOCK_EX | file_lock.LOCK_NB)
-        previous = load_state(path)
-        if previous.get("last_task_sha256") == task_hash:
-            return ""
-        seen = set(previous.get("seen_source_ids", []))
-        unseen = source_ids - seen if content else set()
-        save_state(path, task_hash, seen | unseen)
-        return content if unseen else ""
 
 
 def recall(payload):
@@ -92,37 +65,53 @@ def recall(payload):
         return ""
     session_id = payload.get("session_id")
     path = state_path(session_id) if isinstance(session_id, str) and session_id.strip() else None
-    task_hash = sha256(task)
-    if load_state(path).get("last_task_sha256") == task_hash:
-        return ""
+    lock = None
+    if path:
+        lock_path = path.with_suffix(".lock")
+        if os.name == "nt" and lock_path.resolve() != lock_path:
+            raise OSError("unsafe recall lock")
+        fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | NO_FOLLOW, 0o600)
+        lock = os.fdopen(fd, "wb")
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("unsafe recall lock")
+        if os.name == "nt":
+            sys.path.insert(0, str(Path(MCP_BIN).resolve().parents[1] / "scripts"))
+            import memory_runtime_lock as fcntl
+        else:
+            import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    previous = load_state(path)
+    if not isinstance(previous.get("seen"), dict) or payload.get("context_reset"):
+        previous = {}
 
     command = [sys.executable, "-X", "utf8", MCP_BIN, "context-pack", f"--task={task}", "--agent", "workbuddy",
-               "--budget-tokens", "2500", "--no-record-log", "--mode", "auto_recall"]
+               "--budget-tokens", "6000", "--no-record-log", "--mode", "auto_recall"]
     cwd = payload.get("cwd")
     if isinstance(cwd, str) and cwd:
         command.append(f"--cwd={cwd}")
-    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=7, check=True)
+    result = subprocess.run(command, env=dict(os.environ, AMH_DELIVERY=json.dumps(previous)), capture_output=True, text=True, encoding="utf-8", timeout=7, check=True)
     pack = json.loads(result.stdout)
-    if pack.get("mode") != "auto_recall":
-        return ""
     if pack.get("mode") != "auto_recall":
         return ""
     content = pack.get("content") or ""
     sources = pack.get("source_ids") or []
     if not isinstance(content, str) or not isinstance(sources, list):
         return ""
-    source_ids = {source for source in sources if isinstance(source, str) and source}
-    return new_context(path, task_hash, content.strip(), source_ids)
+    if pack.get("rules_incomplete"):
+        content = "Required memory rules incomplete. Reload the context before proceeding."
+    elif not (sources or pack.get("reset_required")) or not content.strip():
+        return ""
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": EVENT,
+        "additionalContext": "<agent-memory-auto-recall>\n" + content.strip() + "\n</agent-memory-auto-recall>",
+    }}), flush=True)
+    if path and pack.get("delivery") and not pack.get("rules_incomplete"):
+        save_state(path, pack["delivery"])
 
 
 def main():
     try:
-        content = recall(json.load(sys.stdin.buffer))
-        if content:
-            print(json.dumps({"hookSpecificOutput": {
-                "hookEventName": EVENT,
-                "additionalContext": "<agent-memory-auto-recall>\n" + content + "\n</agent-memory-auto-recall>",
-            }}))
+        recall(json.load(sys.stdin))
     except Exception:
         # WorkBuddy AI 5.7.6 injects even {} as prompt context. Every failure
         # and no-op must leave stdout entirely empty and exit successfully.

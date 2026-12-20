@@ -1,39 +1,118 @@
 import {mountGraph} from "./graph.js";
 import {diffView, openStudio} from "./studio.js";
+import {renderMarkdown} from "./markdown.js";
+import {compareMemory, comparisonRefs, decisionCard, groupedProposals, kindGuide, nextProposal,
+    proposalEditor, queuePreview} from "./review.js";
 
 export const TABS = [
-    ["overview", "◈", "总览驾驶舱", "Overview"], ["health", "◷", "健康与维护", "Health & maintenance"],
-    ["review", "▤", "待审审批台", "Review inbox"], ["conflicts", "⇄", "冲突裁决台", "Conflicts"],
-    ["dreaming", "◇", "Dreaming 待审", "Dreaming review"],
-    ["graph", "◎", "知识图谱与血缘", "Knowledge graph"], ["active", "▱", "正式记忆库", "Canonical memory"],
-    ["timeline", "↝", "演化时间线", "Timeline"], ["debugger", "⌘", "召回调试台", "Recall debugger"],
-    ["exposure", "◉", "Agent 暴露面", "Agent exposure"], ["workboard", "⊞", "临时任务工作板", "Task workboard"],
+    ["overview", "◈", "总览"], ["health", "◷", "健康与维护"],
+    ["review", "▤", "提案与采集"], ["conflicts", "⇄", "冲突裁决"],
+    ["dreaming", "◇", "Dreaming 待审"],
+    ["graph", "◎", "知识图谱"], ["active", "▱", "正式记忆库"],
+    ["timeline", "↝", "演化时间线"], ["debugger", "⌘", "召回调试台"],
+    ["exposure", "◉", "智能体访问权限"], ["workboard", "⊞", "任务看板"],
 ];
 const GROUPS = {
-    overview: ["态势与维护", "Monitor"], review: ["审批与治理", "Govern"],
-    graph: ["图谱与知识库", "Explore"], debugger: ["调试与权限", "Inspect"],
-    workboard: ["任务协作", "Collaborate"],
+    overview: "态势与维护", review: "审批与治理",
+    graph: "图谱与知识库", debugger: "调试与权限",
+    workboard: "任务协作",
 };
 const FILTERED = {
-    denied_count: ["权限拦截", "Access denied"],
-    redacted_count: ["引用脱敏", "Reference redacted"],
-    anchor_demoted_count: ["锚点降权", "Anchor demotion"],
-    feedback_demoted_count: ["反馈降权", "Feedback demotion"],
-    budget_omitted_count: ["超出预算", "Over token budget"],
-    suppressed_low_utility_count: ["默认包低效抑制", "Low-utility suppression"],
+    denied_count: "权限拦截",
+    redacted_count: "引用脱敏",
+    anchor_demoted_count: "锚点降权",
+    feedback_demoted_count: "反馈降权",
+    budget_omitted_count: "超出预算",
+    budget_compacted_count: "压缩为引用",
+    legacy_exposure_only_count: "仅记录历史曝光",
+    suppressed_low_utility_count: "默认包低效抑制",
 };
-const ACCESS = {allow: ["全文", "Full"], reference: ["引用", "Reference"], deny: ["拒绝", "Denied"]};
+const RULE_REASONS = {
+    rule_unavailable: "存在不可用的硬规则或项目规则（因敏感度被限制为仅引用、正文为空或已隔离）",
+    rule_budget: "硬规则总字节数超出当前预算上限，拒绝截断下发",
+    rule_count: "硬规则数量超出单包上限",
+};
+const ACCESS = {allow: "全文", reference: "引用", deny: "拒绝"};
 const EVENTS = {
-    created: ["创建", "Created"], approved: ["批准", "Approved"], updated: ["更新", "Updated"],
-    superseded: ["被替代", "Superseded"], recalled: ["撤回", "Recalled"], expired: ["已标记过期", "Expired"], feedback: ["反馈", "Feedback"],
+    created: "创建", approved: "批准", updated: "更新",
+    superseded: "被替代", recalled: "撤回", feedback: "反馈",
 };
 const AGES = ["0–30", "31–90", "91–180", "181+", "unknown"];
 const STALE = {
-    decay: ["衰减降权", "Decay-ranked"], protected: ["排序保护", "Rank-protected"], other: ["其他超期", "Other stale"],
+    decay: "衰减降权", protected: "排序保护", other: "其他超期",
 };
-const VERIFY = {verified: ["已验证", "Verified"], inferred: ["推断", "Inferred"], unverified: ["待验证", "Unverified"]};
+const VERIFY = {verified: "已验证", inferred: "推断", unverified: "待验证"};
+const STATUSES = {
+    proposed: ["待审", "warn"], pending: ["待审", "warn"], active: ["已入库", "good"],
+    approved: ["已入库", "good"], rejected: ["已拒绝", "risk"], superseded: ["已被替代"],
+    expired: ["已标记过期", "warn"], recalled: ["已撤回"], captured: ["已采集"], queued: ["排队中"], processed: ["已处理"],
+    failed: ["处理失败", "risk"], normal: ["运行正常", "good"],
+    restricted: ["访问受限", "warn"], shutdown: ["紧急停用", "risk"],
+};
+const LABELS = {
+    status: Object.fromEntries(Object.entries(STATUSES).map(([key, [name]]) => [key, name])),
+    type: {
+        preference: "偏好", project_rule: "项目规则", decision: "决策", pitfall: "避坑记录",
+        profile: "个人资料", procedural: "操作流程", knowledge_node: "知识节点",
+        source: "来源", episode: "事件片段", capture: "采集", agent: "智能体",
+        runbook: "操作手册", rule: "规则", fact: "事实", unknown: "其他记忆", evidence: "证据", topic: "主题", hard_rule: "硬性规则",
+    },
+    sensitivity: {
+        public: "公开", "project-public": "项目内公开", "local-private": "本机私有",
+        confidential: "机密", secret: "绝密",
+    },
+    layer: {personal: "个人", team: "团队只读"},
+    scope: {global: "全局", project: "项目"},
+    authority_level: {
+        hard_rule: "硬性规则", project_rule: "项目规则", accepted_decision: "已采纳决策",
+        trusted_source: "可信来源", external_source: "外部来源", inferred: "推断",
+    },
+    verification: VERIFY,
+    risk: {
+        prompt_boundary: "提示词边界", possible_pii: "可能含个人信息", instruction_override: "试图覆盖已有指令",
+        approval_command: "包含审批命令", permission_escalation: "尝试提升权限", possible_egress: "可能向外传输数据",
+        existing_risk_flags: "原有风险标记格式异常", risk_flags: "含风险标记", requires_human_approval: "需要人工审批",
+        scope: "未限定到单个项目", cross_project: "跨项目", rule: "高优先级规则", external_or_tainted: "外部或受污染来源",
+        imperative_rule: "命令式规则", shell_command: "包含终端命令", path_override: "尝试覆盖路径",
+        governing_rule: "涉及治理级规则",
+        governing_conflict: "同一主题涉及已有治理级规则",
+        external_source: "来自外部来源",
+        wide_scope: "涉及仓库级或跨项目范围",
+        invalid_topic: "冲突主题格式异常，需要人工检查",
+        individual_type: "此类型需要逐条审批",
+        scoped_memory: "偏好限定于特定范围",
+        similar_memory: "已有相似记忆",
+        topic_conflict: "检测到同主题记忆",
+        sensitive_memory: "敏感度较高或有待核实",
+        proposer_policy: "提案者策略未满足低风险批审条件",
+        personal_preference: "个人偏好，满足低风险批审条件",
+        invalid_change_plan: "变更计划格式异常",
+        targeted_change: "涉及替换、合并或撤回现有记忆",
+        existing_id: "已有同标识符的正式记忆",
+    },
+    reason: {
+        ...RULE_REASONS, pointer_limit: "摘要引用数量已达上限", incomplete_preference: "偏好内容不完整",
+        denied: "权限不足", redacted: "内容已脱敏", budget: "超出预算", budget_exceeded: "超出预算",
+        suppressed_low_utility: "低效记忆已暂停注入", auto_demoted_from_pack: "已自动移出默认召回包",
+        reference_only: "仅允许引用", anchor_missing: "缺少锚点", anchor_invalid: "锚点无效",
+        feedback_demoted: "因反馈降权", staleness_demoted: "因超期降权", stale: "已超期",
+        outside_validity_window: "不在有效期内", superseded_by_newer_evidence: "已被更新的证据替代",
+        overridden_by_authority: "高优先级记忆已覆盖", overridden_by_team_rule: "团队规则已覆盖",
+    },
+    section: {
+        "Hard Rules": "硬规则", "Agent Context": "智能体上下文", "Task Memory": "任务记忆", "External References": "外部引用",
+        "Project Context": "项目上下文", "Relevant Decisions": "相关决策", "Known Pitfalls": "已知问题",
+        "User Profile References": "个人资料引用", "User Preference References": "偏好引用",
+    },
+    verdict: {helpful: "有用", misleading: "误导", verified: "已验证"},
+    operation: {create: "新建提案", supersede: "替代现有记忆", keep: "保留现有记忆",
+        merge: "合并记忆", resolve: "冲突裁决"},
+    backend: {auto: "自动选择", "rule-assist": "本机规则辅助", local: "本机模型",
+        "codex-cli": "Codex CLI", "responses-api": "Responses API"},
+    handoff: {published: "已交接", accepted: "已接收", expired: "已过期"},
+};
 const state = {
-    tab: "overview", locale: "zh", queue: "proposals", queues: {proposals: {}, captures: {}},
+    tab: "overview", queue: "proposals", queues: {proposals: {}, captures: {}},
     filters: {}, graph: {}, debugger: {}, data: null, token: null,
 };
 let disposeGraph;
@@ -58,11 +137,11 @@ export function approvalEntries(selected, available) {
 }
 
 const $ = id => document.getElementById(id);
-const t = (zh, en) => state.locale === "en" ? en : zh;
-const localized = (mapping, key) => mapping[key] ? t(...mapping[key]) : key;
+const localized = (mapping, key) => mapping && Object.hasOwn(mapping, key) ? mapping[key] : key;
+export const labelFor = (field, value) => localized(LABELS[field], value);
 const string = value => value == null || value === "" ? "—" : typeof value === "object" ? JSON.stringify(value) : String(value);
 const unique = (rows, key) => [...new Set(rows.map(item => item[key]).filter(Boolean))].sort();
-const fmt = value => Number(value ?? 0).toLocaleString(state.locale === "en" ? "en" : "zh-CN");
+const fmt = value => Number(value ?? 0).toLocaleString("zh-CN");
 const pct = value => value == null ? "—" : (value * 100).toFixed(1) + "%";
 const noteKey = item => item.type === "episode" ? item.id : item.path ?? item.key ?? item.id;
 
@@ -78,13 +157,19 @@ function button(text, callback, className = "") {
     node.type = "button";
     node.addEventListener("click", async event => {
         try { await callback(event); }
-        catch (error) { notify(error.message, true); }
+        catch (error) { notify(error, true); }
     });
     return node;
 }
 
 function field(label, control, className = "") {
     const node = el("label", "", "field" + (className ? " " + className : ""));
+    control.name ||= label;
+    if (["project", "cwd", "task_id"].includes(control.name)) {
+        control.setAttribute("autocorrect", "off");
+        control.setAttribute("autocapitalize", "none");
+        control.setAttribute("spellcheck", "false");
+    }
     node.append(el("span", label, "field-label"), control);
     return node;
 }
@@ -120,7 +205,7 @@ function badge(text, tone = "") {
     return el("span", text, "badge " + tone);
 }
 
-function empty(parent, text = t("暂无条目。", "No items.")) {
+function empty(parent, text = "暂无条目。") {
     parent.append(el("p", text, "empty"));
 }
 
@@ -129,6 +214,11 @@ function section(title, container, className = "") {
     if (title) node.append(el("h2", title));
     if (container) container.append(node);
     return node;
+}
+
+function statusBadge(status) {
+    const [name, tone] = Object.hasOwn(STATUSES, status) ? STATUSES[status] : [status];
+    return badge(name, tone);
 }
 
 function addActions(parent, ...buttons) {
@@ -149,6 +239,9 @@ function details(values) {
 function table(parent, headers, rows) {
     if (!rows.length) return empty(parent);
     const wrap = el("div", "", "scroll-table");
+    wrap.tabIndex = 0;
+    wrap.setAttribute("role", "region");
+    wrap.setAttribute("aria-label", headers.join("、"));
     const result = el("table");
     const head = result.createTHead().insertRow();
     for (const header of headers) {
@@ -179,58 +272,81 @@ function confirmationText(item) {
 
 function decorate(item) {
     const row = el("div", "", "badges");
-    for (const value of [item.type, item.project, item.sensitivity, item.status, item.tier].filter(Boolean)) {
-        row.append(badge(value, value === "L3" ? "risk" : ""));
+    for (const field of ["type", "project", "sensitivity", "status", "tier"]) {
+        const value = item[field];
+        if (!value) continue;
+        if (field === "status") row.append(statusBadge(value));
+        else if (field === "tier") row.append(badge(value, value === "L3" ? "risk" : value === "L2" ? "warn" : "good"));
+        else row.append(el("span", labelFor(field, value), "metadata"));
     }
     return row;
 }
 
 export function previewMarkdown(markdown) {
-    const root = el("div", "", "markdown");
-    let code = null;
-    let list = null;
-    for (const line of String(markdown ?? "").split("\n")) {
-        if (/^ *(\x60{3,}|~{3,})/.test(line)) {
-            if (code) code = null;
-            else {
-                code = el("pre");
-                root.append(code);
-            }
-            list = null;
-            continue;
-        }
-        if (code) {
-            code.append(document.createTextNode(line + "\n"));
-            continue;
-        }
-        const heading = line.match(/^#{1,6}\s+(.+)$/);
-        const bullet = line.match(/^\s*[-*+]\s+(.+)$/);
-        if (bullet) {
-            if (!list) {
-                list = el("ul");
-                root.append(list);
-            }
-            list.append(el("li", bullet[1]));
-        } else {
-            list = null;
-            if (heading) root.append(el("h3", heading[1]));
-            else if (line.startsWith("> ")) root.append(el("blockquote", line.slice(2)));
-            else if (line.trim()) root.append(el("p", line));
-        }
+    return renderMarkdown(markdown, el);
+}
+
+export function apiErrorMessage(status, detail = "") {
+    if (detail.startsWith("REVISION_CONFLICT:")) return "磁盘上的版本已变化，请核对最新版本后重试。";
+    const messages = {
+        "launch the console from its local CLI session": "请使用终端提供的一次性链接打开治理中心。",
+        "invalid or expired launch link": "启动链接已失效，请重新运行 agent-memory-cli ui。",
+        "note not found": "找不到这条记忆，可能已移动或移除。",
+        "ambiguous note identifier; use its exact path": "有多个条目使用此标识符，请使用完整路径。",
+        "proposal is no longer pending": "该提案已离开待审队列，请刷新后核对。",
+        "batch contains a proposal that is no longer L1": "批次中有提案已不属于 L1，请刷新队列后重新选择。",
+        "draft saved; its risk tier or approval destination changed. Review and confirm again":
+            "草稿已保存。风险等级或入库位置已变化，请核对后重新确认。",
+        "conflict peers changed since review": "待裁决的条目已变化，请刷新后重新核对。",
+        "workboard entry changed since it was opened": "便笺已更新，请刷新后重试。",
+        "draft title and body are required": "请填写草稿标题和正文。",
+        "edited proposal requires confirmation of the current preview": "变更后的风险、目标或内容已变化，请重新预览确认。",
+        "sensitive-looking content refused; sanitize the source locally first": "检测到疑似密钥或敏感内容，请移除后再保存。",
+        "co-authoring refused likely secret content": "检测到疑似密钥，请移除后再保存。",
+        "summary uses a reserved template heading": "摘要中请使用三级或更低层级的标题，避免与模板标题重复。",
+        "invalid project": "请填写有效的项目标签，最多 128 个字符，不能包含路径分隔符。",
+        "invalid cwd": "请填写绝对路径，最多 1024 个字符，不能包含上级目录跳转或控制字符。",
+        "invalid task_id": "请核对任务标识符，只能使用英文字母、数字、点、下划线或连字符。",
+        "unknown or conflicting project": "项目未登记或与目录绑定不符。请核对项目和工作目录。",
+        "project scope requires a valid project": "请为项目范围填写有效的项目。",
+        "team vault is detached": "团队记忆库当前未连接。",
+        "invalid Origin or request token": "当前会话校验失败，请刷新后重试。",
+    };
+    if (Object.hasOwn(messages, detail)) return messages[detail];
+    if (status === 400) return "请求内容未通过校验。";
+    if (status === 403) return "当前操作受访问策略限制。";
+    if (status === 404) return "找不到所请求的条目。";
+    if (status === 409) return "当前状态已变化或操作存在冲突，请核对后重试。";
+    return "本机服务暂时无法完成请求，请稍后重试。";
+}
+
+function renderError(parent, error, prefix = "") {
+    parent.replaceChildren(el("p", prefix + error.message));
+    if (error.detail) {
+        const info = el("details");
+        info.append(el("summary", "技术详情"), el("pre", error.detail));
+        parent.append(info);
     }
-    return root;
 }
 
 async function api(path, payload) {
     const headers = payload === undefined ? {} : {"Content-Type": "application/json", "X-AMH-Token": state.token ?? ""};
-    const response = await fetch(path, {
-        method: payload === undefined ? "GET" : "POST", headers,
-        body: payload === undefined ? undefined : JSON.stringify(payload),
-        credentials: "same-origin", cache: "no-store",
-    });
-    const data = await response.json();
+    let response, data;
+    try {
+        response = await fetch(path, {
+            method: payload === undefined ? "GET" : "POST", headers,
+            body: payload === undefined ? undefined : JSON.stringify(payload),
+            credentials: "same-origin", cache: "no-store",
+        });
+        data = await response.json();
+    } catch (error) {
+        if (error.name === "AbortError") throw error;
+        throw new Error("无法读取本机服务，请确认 agent-memory-cli ui 仍在运行。");
+    }
     if (!response.ok) {
-        const error = new Error(data.error ?? data.message ?? String(response.status));
+        const detail = data.error ?? data.message ?? "";
+        const error = new Error(apiErrorMessage(response.status, detail));
+        error.detail = detail;
         error.status = response.status;
         error.data = data;
         throw error;
@@ -254,12 +370,12 @@ function fetchNote(item) {
 function notify(message, error = false) {
     if (message?.name === "AbortError") return;
     const panel = $("notice");
-    panel.hidden = !message;
-    panel.className = "banner" + (error ? " error" : "");
-    panel.textContent = message ?? "";
+    panel.className = message ? "banner" + (error ? " error" : "") : "";
+    if (message instanceof Error) renderError(panel, message);
+    else panel.textContent = message ?? "";
 }
 
-function ask(title, {description, items, content, fields = [], action, danger = false} = {}) {
+function ask(title, {description, items, content, fields = [], action = "确认", danger = false} = {}) {
     const dialog = $("confirm-dialog");
     if (dialog.open) return Promise.resolve(null);
     dialog.replaceChildren();
@@ -269,7 +385,13 @@ function ask(title, {description, items, content, fields = [], action, danger = 
     dialog.setAttribute("aria-labelledby", heading.id);
     const form = el("form", "", "stack");
     form.append(heading);
-    if (description) form.append(el("p", description));
+    dialog.removeAttribute("aria-describedby");
+    if (description) {
+        const summary = el("p", description);
+        summary.id = "confirm-description";
+        dialog.setAttribute("aria-describedby", summary.id);
+        form.append(summary);
+    }
     if (items?.length) {
         const list = el("ul", "", "dialog-list");
         for (const item of items) list.append(el("li", item));
@@ -280,15 +402,19 @@ function ask(title, {description, items, content, fields = [], action, danger = 
         control.name = key;
         form.append(field(label, control));
     }
-    const cancel = button(t("取消", "Cancel"), () => dialog.close("cancel"));
-    const submit = el("button", action ?? t("确认", "Confirm"), danger ? "danger" : "primary");
-    submit.type = "submit";
-    addActions(form, cancel, submit);
+    const cancel = button(action ? "取消" : "关闭", () => dialog.close("cancel"));
+    const actions = addActions(form, cancel);
+    if (action) {
+        const submit = el("button", action, danger ? "danger" : "primary");
+        submit.type = "submit";
+        actions.append(submit);
+    }
     dialog.append(form);
     return new Promise(resolve => {
         let result = null;
         form.addEventListener("submit", event => {
             event.preventDefault();
+            if (!action) return;
             result = Object.fromEntries(new FormData(form));
             dialog.close("confirmed");
         });
@@ -303,7 +429,8 @@ function required(control) {
     return control;
 }
 
-const ui = {el, t, input, select, textarea, field, badge, button, empty, ask, api};
+const ui = {el, input, select, textarea, field, badge, button, empty, ask, api, labelFor, renderError,
+    markdown: previewMarkdown, fetchNote};
 
 function openPage(tab, options = {}) {
     if (tab === "studio") tab = "review";
@@ -311,7 +438,9 @@ function openPage(tab, options = {}) {
     state.tab = tab;
     if (options.queue) state.queue = options.queue;
     if (options.allConflicts) state.filters.conflicts = "all";
-    if (options.filters) Object.assign(state.queues[state.queue], options.filters);
+    if (tab === "active" && options.filters) state.filters.active = {cards: state.filters.active?.cards, ...options.filters};
+    else if (options.filters) Object.assign(state.queues[state.queue], options.filters);
+    if (tab === "review") state.queues[state.queue].showDetail = Boolean(options.showDetail);
     if (options.focus) Object.assign(state.graph, {focus: options.focus, search: "", mode: "network"});
     if (location.hash !== "#" + tab) history.replaceState(null, "", "#" + tab);
     $("navigation").dataset.open = "false";
@@ -340,13 +469,14 @@ async function refresh(message) {
             const host = location.hostname.replace(/^\[|\]$/g, "");
             const command = `./bin/agent-memory-cli ui --reopen --host ${host} --port ${location.port}`;
             const panel = state.data ? $("notice") : $("view");
-            panel.hidden = false;
-            panel.replaceChildren(el(state.data ? "strong" : "h1", t("请先打开本机控制台会话", "Open a local console session")),
-                el("p", t("在终端进入安装目录并运行以下命令，然后即可刷新所选页面。",
-                    "Run this from the installation directory in Terminal, then refresh the page.")), el("pre", command));
+            panel.replaceChildren(el(state.data ? "strong" : "h1", "请先打开本机控制台会话"),
+                el("p", "在终端进入安装目录并运行以下命令，然后即可刷新所选页面。", "muted"),
+                el("pre", command));
             return;
         }
-        notify(error.message, true);
+        notify(error, true);
+        if (!state.data) $("view").replaceChildren(el("h1", "无法读取记忆库"),
+            el("p", "连接恢复后，可点击顶栏的「刷新」重新读取。", "muted"));
     } finally {
         loading = false;
         $("refresh").disabled = false;
@@ -361,12 +491,12 @@ function nav() {
     conflictShortcut.disabled = conflictCount === undefined;
     $("conflict-count").textContent = conflictCount ?? "";
     navigation.replaceChildren();
-    for (const [id, icon, zh, en] of TABS) {
-        if (GROUPS[id]) navigation.append(el("div", t(...GROUPS[id]), "nav-group"));
+    for (const [id, icon, label] of TABS) {
+        if (GROUPS[id]) navigation.append(el("div", GROUPS[id], "nav-group"));
         const node = button("", () => openPage(id), "nav-button");
         const symbol = el("span", icon, "nav-icon");
         symbol.setAttribute("aria-hidden", "true");
-        node.append(symbol, el("span", t(zh, en)));
+        node.append(symbol, el("span", label));
         node.dataset.tab = id;
         if (id === state.tab) node.setAttribute("aria-current", "page");
         const count = id === "review" ? state.data?.counts.proposals + state.data?.counts.captures :
@@ -375,17 +505,11 @@ function nav() {
         if (count) node.append(el("span", count, "nav-count"));
         navigation.append(node);
     }
-    const currentTab = TABS.find(([id]) => id === state.tab) ?? TABS[0];
-    $("refresh").textContent = t("↻ 刷新", "↻ Refresh");
-    $("search-notes").textContent = t("⌘K 查找记忆", "⌘K Find");
     $("search-notes").disabled = !state.data;
-    $("locale").textContent = t("EN", "中文");
-    $("theme").textContent = document.documentElement.dataset.theme === "dark" ? t("☀ 浅色", "☀ Light") : t("☾ 深色", "☾ Dark");
-    $("workspace-title").textContent = "Agent Memory Hub / " + t(currentTab[2], currentTab[3]);
-    $("connection-label").textContent = t("127.0.0.1 · 仅本机受控访问", "127.0.0.1 · Local Vault Only");
+    $("theme").textContent = document.documentElement.dataset.theme === "dark" ? "切换浅色" : "切换深色";
     const status = $("emergency-state");
     status.replaceChildren();
-    if (state.data) status.append(badge(state.data.emergency.mode, state.data.emergency.mode === "normal" ? "good" : "risk"));
+    if (state.data) status.append(statusBadge(state.data.emergency.mode));
 }
 
 function render() {
@@ -394,19 +518,18 @@ function render() {
     nav();
     if (!state.data) return;
     const main = $("view");
-    const [, , zh, en] = TABS.find(([id]) => id === state.tab);
+    const [, , label] = TABS.find(([id]) => id === state.tab);
     const heading = el("div", "", "page-heading");
-    heading.append(el("h1", t(zh, en)));
+    heading.append(el("h1", label));
     main.replaceChildren(heading);
     if (state.data.section_errors?.[state.tab] && state.tab !== "workboard") {
-        main.append(el("p", t("此页面暂时无法读取。请点击「刷新」重试。", "This page is unavailable. Select Refresh to retry."), "banner error"));
+        main.append(el("p", "此页面暂时无法读取。请点击「刷新」重试。", "banner error"));
         return;
     }
     try {
         pages[state.tab](main, state.data, heading);
     } catch (error) {
-        main.replaceChildren(heading, el("p", t("此页面暂时无法显示。请点击「刷新」重试。",
-            "This page could not be displayed. Select Refresh to retry."), "banner error"));
+        main.replaceChildren(heading, el("p", "此页面暂时无法显示。请点击「刷新」重试。", "banner error"));
         console.error("Console page rendering failed", state.tab, error.name);
     }
 }
@@ -419,19 +542,15 @@ function chart(parent, values, clicked) {
         const track = el("div", "", "meter-track");
         const fill = el("div", "", "meter-fill");
         const ratio = Math.max(0, Math.min(100, ((Number(count) || 0) / maximum) * 100));
-        fill.style.width = "0%";
+        fill.style.width = ratio.toFixed(1) + "%";
         track.setAttribute("role", "meter");
         track.setAttribute("aria-label", key);
+        track.setAttribute("aria-valuemin", "0");
         track.setAttribute("aria-valuenow", String(count));
         track.setAttribute("aria-valuemax", String(maximum));
         track.append(fill);
         row.append(clicked ? button(key, () => clicked(key), "note-link") : el("span", key), track, el("span", fmt(count), "chart-val"));
         parent.append(row);
-        if (typeof requestAnimationFrame === "function") {
-            requestAnimationFrame(() => { fill.style.width = ratio.toFixed(1) + "%"; });
-        } else {
-            fill.style.width = ratio.toFixed(1) + "%";
-        }
     }
     if (!entries.length) empty(parent);
 }
@@ -444,32 +563,32 @@ function gauge(label, value, note, tone, callback) {
 
 function overview(main, data, heading) {
     const {counts, action_summary: actions, diagnostics, emergency, telemetry} = data;
-    heading.append(button(t("◎ 打开交互知识图谱", "◎ Open Knowledge Graph"), () => openPage("graph"), "primary"));
+    heading.append(button("打开知识图谱", () => openPage("graph"), "primary"));
     if (emergency.mode !== "normal" || emergency.reason) {
         const banner = el("div", "", "banner error");
-        banner.append(el("strong", t("紧急制动模式", "Emergency mode") + " · " + emergency.mode));
+        banner.append(el("strong", "紧急制动 · " + labelFor("status", emergency.mode)));
         if (emergency.reason) banner.append(el("p", emergency.reason));
         main.append(banner);
     }
-    const gauges = el("div", "", "grid four");
+    const gauges = el("div", "", "metrics four");
     gauges.append(
-        gauge(t("L3 待审", "L3 pending"), fmt(actions.pending_by_tier.L3),
-            t("全部提案 ", "All proposals ") + counts.proposals, "risk",
-            () => openPage("review", {queue: "proposals", filters: {tier: "L3", search: "", project: ""}})),
-        gauge(t("待裁决记忆", "Active conflicts"), fmt(actions.conflicts_count), t("待人工裁决", "Awaiting resolution"),
+        gauge("L3 待审", fmt(actions.pending_by_tier.L3),
+            "全部提案 " + counts.proposals, "risk",
+            () => openPage("review", {queue: "proposals", filters: {tier: "L3", search: "", project: "", type: ""}})),
+        gauge("待裁决记忆", fmt(actions.conflicts_count), "待人工裁决",
             "warn", () => openPage("conflicts")),
-        gauge(t("超期 / 标记", "Stale / flagged"), counts.stale + " / " + counts.flagged, t("健康巡检", "Health checks"),
+        gauge("超期 / 标记", counts.stale + " / " + counts.flagged, "健康巡检",
             "warn", () => openPage("health")),
-        gauge(t("正式记忆健康", "Canonical memory health"), counts.active ? pct((counts.active - counts.flagged) / counts.active) : "—",
-            t("正式记忆 ", "Active memories ") + counts.active, "good", () => openPage("active")),
+        gauge("正式记忆健康", counts.active ? pct((counts.active - counts.flagged) / counts.active) : "—",
+            "正式记忆 " + counts.active, "good", () => openPage("active")),
     );
     main.append(gauges);
-    const queues = section(t("待处理队列", "Work queues"), main);
-    const queueCards = el("div", "", "grid three");
+    const queues = section("待处理队列", main);
+    const queueCards = el("div", "", "grid three work-queues");
     for (const [title, items, tab, queue] of [
-        [t("近期提案", "Pending proposals"), data.proposals.slice().sort((a, b) => b.tier.localeCompare(a.tier)), "review", "proposals"],
-        [t("采集条目", "Captured items"), data.captures, "review", "captures"],
-        [t("待裁决组", "Conflict groups"), data.conflicts, "conflicts", null],
+        ["近期提案", data.proposals.slice().sort((a, b) => b.tier.localeCompare(a.tier)), "review", "proposals"],
+        ["采集条目", data.captures, "review", "captures"],
+        ["待裁决组", data.conflicts, "conflicts", null],
     ]) {
         const card = el("article", "", "card");
         card.append(el("h3", title + " · " + items.length));
@@ -477,27 +596,27 @@ function overview(main, data, heading) {
             const row = el("p");
             row.append(button(item.title ?? conflictTitle(item), () => {
                 if (queue) state.queues[queue] = {selected: item.path};
-                openPage(tab, {queue, allConflicts: !queue});
+                openPage(tab, {queue, showDetail: Boolean(queue), allConflicts: !queue});
                 if (!queue) document.getElementById("conflict-" + item.id)?.scrollIntoView();
             }, "note-link"));
             if (item.tier) row.append(" ", badge(item.tier, item.tier === "L3" ? "risk" : ""));
             card.append(row);
         }
         if (!items.length) empty(card);
-        card.append(button(t("查看队列", "Open queue"), () => openPage(tab, {queue})));
+        card.append(button("查看队列", () => openPage(tab, {queue})));
         queueCards.append(card);
     }
     queues.append(queueCards);
     const charts = el("div", "", "grid three");
-    chart(section(t("记忆分层", "Memory layers"), charts), {
-        [t("正式", "Canonical")]: counts.active, [t("待审", "Proposed")]: counts.proposals,
-        [t("采集", "Captured")]: counts.captures, [t("来源", "Sources")]: telemetry.source_notes,
+    chart(section("记忆分层", charts), {
+        ["正式"]: counts.active, ["待审"]: counts.proposals,
+        ["采集"]: counts.captures, ["来源"]: telemetry.source_notes,
     });
-    chart(section(t("Agent 召回流量", "Agent recall traffic"), charts), telemetry.packs_by_agent);
-    chart(section(t("验证反馈", "Verification feedback"), charts), {
-        [t("有用", "Helpful")]: diagnostics.feedback_counts?.helpful ?? 0,
-        [t("误导", "Misleading")]: diagnostics.feedback_counts?.misleading ?? 0,
-        [t("实测验证", "Verified")]: diagnostics.feedback_counts?.verified ?? 0,
+    chart(section("各智能体的召回次数", charts), telemetry.packs_by_agent);
+    chart(section("验证反馈", charts), {
+        ["有用"]: diagnostics.feedback_counts?.helpful ?? 0,
+        ["误导"]: diagnostics.feedback_counts?.misleading ?? 0,
+        ["实测验证"]: diagnostics.feedback_counts?.verified ?? 0,
     });
     main.append(charts);
 }
@@ -510,145 +629,278 @@ function review(main, data) {
     for (const id of selection) if (!data.proposals.some(item => item.proposal_key === id && item.tier === "L1")) selection.delete(id);
     const tabs = el("div", "", "page-heading");
     const seg = el("div", "", "segmented");
-    for (const [key, name] of [["proposals", t("提案队列", "Proposals")], ["captures", t("采集收件箱", "Captures")]]) {
-        const tab = button(name + " · " + data[key].length, () => openPage("review", {queue: key}),
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", "待审队列");
+    for (const [key, name] of [["proposals", "待审提案"], ["captures", "采集收件箱"]]) {
+        const tab = button(name + " · " + fmt(data[key].length), () => openPage("review", {queue: key}),
             key === state.queue ? "selected" : "");
         tab.setAttribute("aria-pressed", String(key === state.queue));
         seg.append(tab);
     }
     tabs.append(seg);
-    const batch = button(t("批量批准所选 L1", "Batch approve selected L1"), async () => {
+    const batch = button("批量批准所选 L1", async () => {
         const confirmed = approvalEntries(selection, data.proposals);
-        if (!confirmed.length) throw new Error(t("请选择仍有效的 L1 提案。", "Select current L1 proposals."));
-        if (!await ask(t("确认批量批准", "Confirm batch approval"), {
-            description: t("系统只批准下列精确版本。相似性重判可能跳过个别提案。",
-                "Approval is limited to the exact revisions listed. Similarity checks can skip individual entries."),
+        if (!confirmed.length) throw new Error("请选择仍有效的 L1 提案。");
+        if (!await ask("确认批量批准", {
+            description: "系统只批准下列精确版本。相似性重判可能跳过个别提案。",
             items: confirmed.map(item => item.title + " · " + item.id),
-            action: t("批准清单", "Approve listed items"), danger: true,
+            action: "批准清单", danger: true,
         })) return;
         const result = await api("/api/proposals/action", {action: "batch-approve", entries: confirmed, confirmed: true});
         selection.clear();
-        await refresh(t("已批准 ", "Approved ") + result.count + (result.skipped.length
-            ? "\n" + result.skipped.map(item => item.id + " · " + item.reason).join("\n") : ""));
+        await refresh("已批准 " + result.count + (result.skipped.length
+            ? "\n" + result.skipped.map(item => item.id + " · " + localized({
+                "tier changed after a preceding approval": "前序提案入库后，风险等级已变化",
+                "batch stopped": "批次已停止",
+            }, item.reason)).join("\n") : ""));
     }, "primary");
     if (isProposal) tabs.append(batch);
     main.append(tabs);
     const toolbar = el("div", "", "toolbar");
-    const split = el("div", "", "split");
-    const queue = section("", split, "queue");
-    const detail = section("", split, "stack");
-    main.append(toolbar, split);
-    const rows = isProposal ? items : items.map(item => ({...item, tier: item.tier ?? "L3"}));
+    const split = el("div", "", "split review-split");
+    const list = section("", split, "review-list");
+    list.setAttribute("aria-label", "待审条目");
+    const queue = el("div", "", "queue");
+    const detail = section("", split, "review-detail stack");
+    detail.setAttribute("aria-label", "审阅详情");
+    list.append(toolbar, queue);
+    main.append(split);
+    const rows = isProposal ? items.map(item => ({...item, type: item.type || "unknown"})) :
+        items.map(item => ({...item, tier: item.tier ?? "L3"}));
+    const compact = matchMedia("(max-width: 900px)");
+    const collapsed = settings.collapsed ??= new Set();
+    let pageScroll = settings.pageScroll ?? 0;
     let detailRequest = 0;
-    filters(toolbar, settings, [
-        ["search", t("搜索", "Search")], ["tier", t("风险等级", "Risk tier"), ["L1", "L2", "L3"]],
-        ["project", t("项目", "Project"), unique(rows, "project")],
+    let visible = [];
+    queue.addEventListener("scroll", () => {
+        if (queue.clientHeight) settings.scroll = queue.scrollTop;
+    });
+    const clearFilters = filters(toolbar, settings, [
+        ["search", "搜索队列"], ["tier", "风险等级", ["L1", "L2", "L3"]],
+        ["project", "项目", unique(rows, "project")],
+        ...(isProposal ? [["type", "类型", unique(rows, "type").map(kind => [kind, labelFor("type", kind)])]] : []),
     ], showQueue);
     showQueue();
 
     function showQueue() {
-        const visible = filterRows(rows, {search: settings.search, tier: settings.tier, project: settings.project});
+        const filtered = filterRows(rows, {search: settings.search, tier: settings.tier,
+            project: settings.project, type: isProposal ? settings.type : undefined});
+        const groups = isProposal ? groupedProposals(filtered) : new Map([["", filtered]]);
+        visible = [...groups.values()].flat();
         if (!visible.some(item => item.path === settings.selected)) settings.selected = visible[0]?.path;
-        const scroll = queue.scrollTop;
+        split.dataset.detail = settings.showDetail && Boolean(settings.selected) ? "true" : "false";
         queue.replaceChildren();
-        for (const item of visible) {
-            const line = el("div", "", "review-queue-line");
-            const row = button("", () => {
-                settings.selected = item.path;
-                showQueue();
-                queue.querySelector(".selected")?.focus();
-            }, "queue-item" + (item.path === settings.selected ? " selected" : ""));
-            row.append(el("strong", item.title), el("small", [item.tier, item.project, item.sensitivity].filter(Boolean).join(" · "), "muted"));
-            if (item.path === settings.selected) row.setAttribute("aria-current", "true");
-            if (isProposal && item.tier === "L1") {
-                const choose = input("checkbox");
-                choose.checked = selection.has(item.proposal_key);
-                choose.setAttribute("aria-label", t("纳入批处理", "Select for batch") + " · " + item.title);
-                choose.addEventListener("change", () => {
-                    if (choose.checked) selection.add(item.proposal_key);
-                    else selection.delete(item.proposal_key);
-                    batch.disabled = !selection.size;
-                });
-                line.append(choose);
+        for (const [kind, group] of groups) {
+            if (!kind) {
+                queue.append(...group.map(queueRow));
+                continue;
             }
-            line.append(row);
-            queue.append(line);
+            const partition = el("details", "", "review-group");
+            partition.open = !collapsed.has(kind);
+            const title = el("summary");
+            title.append(el("strong", labelFor("type", kind)), badge(fmt(group.length)),
+                el("span", kindGuide(kind)[0], "metadata"));
+            partition.append(title, ...group.map(queueRow));
+            partition.addEventListener("toggle", () => {
+                if (partition.open) collapsed.delete(kind);
+                else collapsed.add(kind);
+            });
+            queue.append(partition);
         }
-        if (!visible.length) empty(queue, t("没有匹配的待审条目。", "No matching review items."));
-        queue.scrollTop = scroll;
+        if (!visible.length) empty(queue, "没有匹配的待审条目。");
+        if (queue.clientHeight) queue.scrollTop = settings.scroll ?? 0;
         batch.disabled = !selection.size;
         showDetail(visible.find(item => item.path === settings.selected));
+        if (settings.advance) {
+            settings.advance = false;
+            const heading = detail.querySelector("h2");
+            if (heading) {
+                heading.focus({preventScroll: true});
+                split.scrollIntoView({block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches
+                    ? "instant" : "smooth"});
+            } else toolbar.querySelector("input")?.focus({preventScroll: true});
+        }
+    }
+
+    function openPending(path) {
+        const target = rows.find(row => row.path === path);
+        if (!target) return;
+        if (!visible.some(row => row.path === path)) {
+            clearFilters();
+        }
+        settings.selected = path;
+        settings.showDetail = true;
+        collapsed.delete(target.type);
+        settings.advance = true;
+        showQueue();
+    }
+
+    function queueRow(item) {
+        const line = el("div", "", "review-queue-line");
+        const row = button("", () => {
+            settings.selected = item.path;
+            if (compact.matches) {
+                settings.showDetail = true;
+                settings.scroll = queue.scrollTop;
+                settings.pageScroll = pageScroll = window.scrollY;
+            }
+            showQueue();
+            if (compact.matches) {
+                detail.querySelector("h2")?.focus({preventScroll: true});
+                split.scrollIntoView({block: "start"});
+            } else queue.querySelector(".selected")?.focus({preventScroll: true});
+        }, "queue-item" + (item.path === settings.selected ? " selected" : ""));
+        row.append(el("strong", item.title));
+        if (isProposal) row.append(el("small", queuePreview(item), "queue-preview"));
+        row.append(el("small", [item.tier, item.project, labelFor("sensitivity", item.sensitivity)]
+            .filter(Boolean).join(" · "), "muted"));
+        if (item.path === settings.selected) row.setAttribute("aria-current", "true");
+        if (isProposal && item.tier === "L1") {
+            const choose = input("checkbox");
+            choose.checked = selection.has(item.proposal_key);
+            choose.setAttribute("aria-label", "纳入批处理 · " + item.title);
+            choose.addEventListener("change", () => {
+                if (choose.checked) selection.add(item.proposal_key);
+                else selection.delete(item.proposal_key);
+                batch.disabled = !selection.size;
+            });
+            line.append(choose);
+        }
+        line.append(row);
+        return line;
+    }
+
+    async function advance(item, message) {
+        const next = nextProposal(visible, item.path);
+        settings.selected = next;
+        settings.advance = true;
+        if (next) collapsed.delete(visible.find(row => row.path === next)?.type);
+        await refresh(message);
     }
 
     async function showDetail(item) {
         const request = ++detailRequest;
         detail.replaceChildren();
         if (!item) return empty(detail);
-        detail.append(el("h2", item.title), decorate(item));
-        if (item.tier === "L3") detail.append(el("div", t("高风险 · 请先检查根证据与写入目标。", "High risk · Review root evidence and the destination."), "banner warn"));
-        if (item.approval_target) detail.append(el("p", t("批准目标", "Approval target") + " · " + item.approval_target));
-        if (item.similar?.length) {
-            const related = el("div", "", "banner warn stack");
-            related.append(el("strong", t("相似记忆", "Similar memories")));
-            for (const memory of item.similar) {
-                const row = el("p");
-                row.append(link(memory));
-                related.append(row);
-            }
-            detail.append(related);
-        }
-        const evidence = el("div", "", "stack");
-        evidence.append(el("h3", t("根证据", "Root evidence")));
-        for (const source of item.evidence ?? []) {
-            const row = el("p");
-            if (source.path) row.append(link(source));
-            else row.textContent = source.title + " · " + t("未解析为本地笔记", "No local note resolved");
-            evidence.append(row);
-        }
-        if (!item.evidence?.length) empty(evidence, t("没有已解析证据。", "No evidence resolved."));
-        detail.append(evidence);
-        const content = el("div", t("正在读取原文…", "Loading source…"), "muted");
-        detail.append(content);
+        const heading = el("h2", item.title);
+        heading.tabIndex = -1;
+        const back = button("返回队列", () => {
+            settings.showDetail = false;
+            split.dataset.detail = "false";
+            queue.scrollTop = settings.scroll ?? 0;
+            window.scrollTo(0, pageScroll);
+            const active = queue.querySelector(".selected");
+            (active?.closest("details:not([open])")?.querySelector("summary") ?? active)?.focus({preventScroll: true});
+        }, "queue-return");
+        const actions = el("div", "", isProposal ? "actions review-actions" : "actions");
+        const content = el("div", "正在读取原文…", "review-body");
+        content.setAttribute("aria-busy", "true");
+        detail.append(back, heading, actions, content);
         try {
             const note = await fetchNote(item);
             if (request !== detailRequest || !detail.isConnected) return;
-            content.replaceChildren(previewMarkdown(note.body));
-            const actions = addActions(detail, button(t("打开检查器", "Open Inspector"), event => inspect(item, event.currentTarget)));
-            if (note.studio) actions.append(button(t("AI 协同修订", "AI co-author"), () => studio(item,
-                isProposal ? undefined : "promote-capture")));
-            if (isProposal && item.revision === note.sha256) {
-                actions.append(
-                    button(t("批准", "Approve"), () => reviewAction(item, note, "approve"), item.tier === "L3" ? "danger" : "primary"),
-                    button(t("驳回", "Reject"), () => reviewAction(item, note, "reject"), "danger"),
-                );
-            } else if (isProposal) {
-                actions.append(button(t("版本已变化，刷新队列", "Revision changed, refresh queue"), () => refresh()));
+            const inspector = button("打开检查器", event => inspect(item, event.currentTarget));
+            const ai = button("AI 协同修订", () => studio(item, isProposal ? undefined : "promote-capture"));
+            if (!isProposal) {
+                const evidence = el("div", "", "stack");
+                evidence.append(decorate(item));
+                if (item.tier === "L3") {
+                    evidence.append(el("div", "高风险 · 请先检查根证据与写入目标。", "banner warn"));
+                }
+                if (item.similar?.length) {
+                    const related = el("div", "", "banner warn stack");
+                    related.append(el("strong", "相似记忆"), ...item.similar.map(memory => link(memory)));
+                    evidence.append(related);
+                }
+                evidence.append(el("h3", "根证据"));
+                for (const source of item.evidence ?? []) {
+                    evidence.append(source.path ? link(source) : el("p", source.title + " · 未解析为本地笔记"));
+                }
+                if (!item.evidence?.length) empty(evidence, "没有已解析证据。");
+                content.replaceChildren(evidence, previewMarkdown(note.body));
+                actions.append(inspector, ...(note.studio ? [ai] : []));
+                return;
+            }
+            const comparison = el("div", "", "review-comparisons stack");
+            const card = decisionCard(ui, item, note, {link});
+            const modify = button("微调 / 编辑", () => {
+                const knownProjects = [...new Set([
+                    ...(data.proposals ?? []).map(row => row.project),
+                    ...(data.graph?.nodes ?? []).map(node => node.project),
+                ].filter(Boolean).map(name => name.includes("/") ? name.replace(/\/+$/u, "").split("/").pop() : name))].sort();
+                const editor = proposalEditor(ui, item, note, data.server.proposal_types, actions, {
+                    saved: () => refresh("修改已保存，提案仍在待审队列。"),
+                    reload: () => refresh(),
+                    approved: () => advance(item, "已保存微调并批准入库。"),
+                    cancel: () => {
+                        showCard();
+                        modify.focus();
+                    },
+                }, {projects: knownProjects});
+                content.replaceChildren(editor.panel);
+                editor.focus();
+            });
+            const approve = button("批准", () => reviewAction(item, note, "approve", advance),
+                item.tier === "L3" ? "danger" : "primary");
+            const reject = button("拒绝", () => reviewAction(item, note, "reject", advance), "danger");
+            function showCard() {
+                content.replaceChildren(card, comparison);
+                actions.replaceChildren();
+                if (item.revision === note.sha256 && note.status === "proposed") {
+                    actions.append(approve, reject);
+                    if (note.review?.editable) actions.append(modify);
+                } else actions.append(button("版本已变化，刷新队列", () => refresh()));
+                actions.append(inspector, ...(note.studio ? [ai] : []));
+            }
+            showCard();
+            const peers = comparisonRefs(item, note, data);
+            if (peers.length) {
+                comparison.append(el("h3", "现有记忆与候选对比"));
+                const results = await Promise.allSettled(peers.map(peer => peer.path ? fetchNote(peer) :
+                    Promise.reject(new Error("unresolved"))));
+                if (request !== detailRequest || !detail.isConnected) return;
+                results.forEach((result, index) => {
+                    const peer = peers[index];
+                    if (result.status === "fulfilled") {
+                        const jump = peer.reason === "相似待审候选" ? () => openPending(peer.path) : undefined;
+                        comparison.append(compareMemory(ui, peer, note, result.value, jump));
+                    }
+                    else comparison.append(el("p", peer.title + " · 无法读取对比版本", "muted"));
+                });
+                if (results.length === 1 && comparison.lastElementChild?.tagName === "DETAILS") {
+                    comparison.lastElementChild.open = true;
+                }
+            } else if (!data.section_errors?.conflicts) {
+                comparison.append(el("p", "未检索到同主题的正式记忆或待审候选。", "muted"));
             }
         } catch (error) {
-            if (error.name !== "AbortError" && request === detailRequest && detail.isConnected) content.textContent = error.message;
+            if (error.name !== "AbortError" && request === detailRequest && detail.isConnected) renderError(content, error);
+        } finally {
+            content.setAttribute("aria-busy", "false");
         }
     }
 }
 
-async function reviewAction(item, note, action) {
+async function reviewAction(item, note, action, advance) {
     const approves = action === "approve";
     const reason = required(textarea("", 3));
     reason.maxLength = 2000;
-    const response = await ask(approves ? t("确认批准此版本", "Confirm exact approval") : t("确认驳回", "Confirm rejection"), {
-        description: approves ? t("批准会将这一精确版本归档到正式记忆。", "Approval files this exact revision in canonical memory.") : "",
+    const response = await ask(approves ? "确认批准此版本" : "确认拒绝此提案", {
+        description: approves ? "批准会将这一精确版本归档到正式记忆。" : "",
         items: [confirmationText(item), item.approval_target].filter(Boolean),
-        fields: approves ? [] : [["reason", t("驳回理由", "Reason"), reason]],
-        action: approves ? t("批准并归档", "Approve and file") : t("驳回提案", "Reject proposal"), danger: true,
+        fields: approves ? [] : [["reason", "拒绝理由", reason]],
+        action: approves ? "批准并归档" : "拒绝提案", danger: true,
     });
     if (!response) return;
     await api("/api/proposals/action", {action, id: item.proposal_key, revision: note.sha256, ...response});
-    await refresh(approves ? t("已批准并归档。", "Proposal approved and filed.") : t("提案已驳回。", "Proposal rejected."));
+    await advance(item, approves ? "已批准并归档。" : "提案已拒绝。");
 }
 
 function filters(toolbar, settings, definitions, changed) {
     const controls = new Map();
     for (const [key, label, values] of definitions) {
-        const node = values ? select(values, settings[key], t("全部", "All")) : input("search", settings[key] ?? "");
+        const node = values ? select(values, settings[key], "全部") : input("search", settings[key] ?? "");
+        if (!values) node.placeholder = "输入标题、标识符或路径";
         node.addEventListener(values ? "change" : "input", () => {
             settings[key] = node.value;
             changed();
@@ -656,10 +908,14 @@ function filters(toolbar, settings, definitions, changed) {
         controls.set(key, node);
         toolbar.append(field(label, node, values ? "" : "search"));
     }
-    toolbar.append(button(t("清除筛选", "Clear filters"), () => {
+    function clear() {
         for (const [key, node] of controls) settings[key] = node.value = "";
+    }
+    toolbar.append(button("清除筛选", () => {
+        clear();
         changed();
     }));
+    return clear;
 }
 
 function ageGroup(days) {
@@ -670,40 +926,87 @@ function ageGroup(days) {
     return AGES[3];
 }
 
+function renderProjectRegistry(main, registry) {
+    const panel = section("项目范围与目录绑定", main, "stack project-registry");
+    if (!registry) return empty(panel, "暂时无法读取项目登记信息。");
+    const {projects, ignored_roots: ignored, unregistered_projects: drift} = registry;
+    panel.append(el("p", "已登记 " + fmt(projects.length) + " 个项目 · 新 Git 仓库自动注册：" +
+        (registry.auto_register ? "已开启" : "未开启") + (ignored.length ? " · 已忽略目录 " + fmt(ignored.length) + " 个" : "")));
+    const inspectProject = project => openPage("active", {filters: {project}});
+    if (projects.length) {
+        table(panel, ["项目", "绑定目录", "正式记忆", "待审提案", "确认方式", "操作"], projects.map(row => {
+            const paths = el("div");
+            for (const path of row.roots) paths.append(el("p", path));
+            const method = localized({"auto:git-root": "Git 仓库自动注册", user: "用户确认"}, row.confirmed_by);
+            return [button(row.id, () => inspectProject(row.id), "note-link"), paths,
+                fmt(row.active_count), fmt(row.proposal_count), method, button("调试召回", () => {
+                    state.debugger = {...state.debugger, project: row.id, cwd: "", task_id: "", result: null};
+                    openPage("debugger");
+                })];
+        }));
+    }
+    if (ignored.length) panel.append(el("p", "已排除目录：" + ignored.join(" · "), "muted"));
+    if (drift.length) {
+        const warning = el("div", "", "banner warn");
+        for (const row of drift) {
+            const line = el("p", "发现未登记的历史项目标签：" + row.project + "（" + fmt(row.active_count) + " 条正式记忆） ");
+            const inspect = button("查看正式记忆", () => inspectProject(row.project), "note-link");
+            inspect.setAttribute("aria-label", "查看正式记忆：" + row.project);
+            line.append(inspect);
+            warning.append(line);
+        }
+        panel.append(warning);
+    }
+}
+
+function renderPackSummary(main, summary, observed) {
+    const panel = section("召回包运行监控", main, "stack");
+    if (!summary) return empty(panel, "暂无召回包统计。");
+    table(panel, ["已记录召回包", "硬规则阻断次数", "平均下发字节", "含压缩或脱敏引用的包数", "支持回执签收包数"], [[
+        fmt(summary.total_packs), fmt(summary.rules_blocked_count),
+        summary.avg_content_bytes == null ? "—" : fmt(summary.avg_content_bytes),
+        fmt(summary.pointer_packs_count), fmt(summary.receipt_capable_count),
+    ]]);
+    panel.append(el("p", "仅统计非委托召回包。摘要二次展开读取：" +
+        (observed == null ? "暂无数据" : observed ? "已有记录" : "尚未观察到"), "muted"));
+}
+
 function health(main, data, heading) {
     const diagnostics = data.diagnostics;
-    heading.append(button(t("预览续期", "Preview renewals"), renew, "primary"));
-    const metrics = el("div", "", "grid three");
+    heading.append(button("预览续期", renew, "primary"));
+    const metrics = el("div", "", "metrics three");
     metrics.append(
-        gauge(t("误导反馈率", "Misleading feedback rate"),
+        gauge("误导反馈率",
             diagnostics.feedback_counts?.helpful || diagnostics.feedback_counts?.misleading
             ? pct(diagnostics.misleading_recall_rate) : "—",
-        t("有用与误导反馈", "Helpful and misleading feedback"), "warn"),
-        gauge(t("近 30 天生命周期改动率", "30-day lifecycle churn"), pct(diagnostics.churn_rate_30d),
-            fmt(diagnostics.churn_count_30d) + t(" 条替代、撤回或驳回", " replacements, recalls or rejections"), ""),
-        gauge(t("默认包暂停注入", "Default pack suppressions"), fmt(diagnostics.auto_suppressed_from_pack?.length),
-            t("按需搜索仍可用", "Available in on-demand search"), "good"),
+        "有用与误导反馈", "warn"),
+        gauge("近 30 天生命周期改动率", pct(diagnostics.churn_rate_30d),
+            fmt(diagnostics.churn_count_30d) + " 条替代、撤回或驳回", ""),
+        gauge("默认包暂停注入", fmt(diagnostics.auto_suppressed_from_pack?.length),
+            "按需搜索仍可用", "good"),
     );
     main.append(metrics);
+    renderProjectRegistry(main, data.project_registry);
+    renderPackSummary(main, data.telemetry?.pack_summary, diagnostics.followup_reads_observed);
     const active = data.active_memories.filter(item => item.layer === "personal");
     const charts = el("div", "", "grid");
-    const agePanel = section(t("记忆年龄", "Memory age"), charts);
-    const verifyPanel = section(t("验证情况", "Verification status"), charts);
-    const facet = section(t("年龄与验证明细", "Age and verification details"));
-    const ageLabel = key => key === "unknown" ? t("未知", "Unknown") : key + t(" 天", " days");
+    const agePanel = section("记忆年龄", charts);
+    const verifyPanel = section("验证情况", charts);
+    const facet = section("年龄与验证明细");
+    const ageLabel = key => key === "unknown" ? "未知" : key + " 天";
     const ages = Object.fromEntries(AGES.map(key => [ageLabel(key), active.filter(item => ageGroup(item.age_days) === key).length]));
     const verification = Object.fromEntries(Object.keys(VERIFY).map(key => [
         localized(VERIFY, key), active.filter(item => item.verification === key).length,
     ]));
     const results = el("div");
     const filtersRow = el("div", "", "toolbar");
-    const selectedAge = select(AGES.map(key => [key, ageLabel(key)]), "", t("全部年龄", "All ages"));
-    const selectedVerification = select(Object.keys(VERIFY).map(key => [key, localized(VERIFY, key)]), "", t("全部验证状态", "All verification states"));
+    const selectedAge = select(AGES.map(key => [key, ageLabel(key)]), "", "全部年龄");
+    const selectedVerification = select(Object.keys(VERIFY).map(key => [key, localized(VERIFY, key)]), "", "全部验证状态");
     function drill() {
         results.replaceChildren();
         const matches = active.filter(item => (!selectedAge.value || ageGroup(item.age_days) === selectedAge.value)
             && (!selectedVerification.value || item.verification === selectedVerification.value));
-        table(results, [t("记忆", "Memory"), t("年龄", "Age"), t("验证", "Verification")],
+        table(results, ["记忆", "年龄", "验证"],
             matches.map(item => [link(item), item.age_days ?? "—", localized(VERIFY, item.verification)]));
     }
     selectedAge.addEventListener("change", drill);
@@ -713,143 +1016,186 @@ function health(main, data, heading) {
         selectedVerification.value = Object.keys(VERIFY).find(key => localized(VERIFY, key) === label);
         drill();
     });
-    filtersRow.append(field(t("年龄", "Age"), selectedAge), field(t("验证", "Verification"), selectedVerification));
+    filtersRow.append(field("年龄", selectedAge), field("验证", selectedVerification));
     facet.append(filtersRow, results);
     drill();
     main.append(charts, facet);
-    const stale = section(t("超期巡检", "Stale review"), main);
+    const stale = section("超期巡检", main);
     const groups = el("div", "", "grid three");
     for (const [key, names] of Object.entries(STALE)) {
         const panel = el("div", "", "card");
         const notes = active.filter(item => item.stale_warning && item.stale_group === key);
-        panel.append(el("h3", t(...names) + " · " + notes.length));
+        panel.append(el("h3", names + " · " + fmt(notes.length)));
         for (const note of notes) {
             const row = el("p");
-            row.append(link(note), " · " + note.stale_warning.days_since + t(" 天", " days"));
+            row.append(link(note), " · " + note.stale_warning.days_since + " 天");
             panel.append(row);
         }
         if (!notes.length) empty(panel);
         groups.append(panel);
     }
     stale.append(groups);
-    const suppressed = section(t("默认包注入管理", "Default pack injections"), main, "stack");
+    const suppressed = section("默认包注入管理", main, "stack");
     for (const item of diagnostics.auto_suppressed_from_pack ?? []) {
         const line = el("div", "", "card");
-        line.append(link(item), el("p", state.locale === "zh" ? item.explanation : Object.keys(item.reasons).join(", ")));
-        addActions(line, button(t("恢复默认注入", "Restore injection"), () => toggleInjection(item, true)));
+        line.append(link(item), el("p", item.explanation));
+        addActions(line, button("恢复默认注入", () => toggleInjection(item, true)));
         suppressed.append(line);
     }
     for (const item of active.filter(item => item.pack_pin)) {
         const line = el("div", "", "card");
-        line.append(link(item), " ", badge(t("注入已固定", "Pinned inclusion"), "good"));
-        addActions(line, button(t("恢复自动判定", "Restore automatic evaluation"), () => toggleInjection(item, false)));
+        line.append(link(item), " ", badge("注入已固定", "good"));
+        addActions(line, button("恢复自动判定", () => toggleInjection(item, false)));
         suppressed.append(line);
     }
     if (suppressed.children.length === 1) empty(suppressed);
-    const evidence = section(t("反馈证据与 Episode 归因", "Feedback evidence and episode attribution"), main);
-    addActions(evidence, button(t("预览 Episode 归因", "Preview episode attribution"), reviewEpisodes));
-    table(evidence, [t("条目", "Memory"), t("信号", "Signal"), t("证据", "Evidence"), t("时间", "Time")],
+    const evidence = section("反馈证据与事件归因", main);
+    addActions(evidence, button("预览事件归因", reviewEpisodes));
+    table(evidence, ["条目", "信号", "证据", "时间"],
         (diagnostics.evidence_stories ?? []).map(item => [
-            link(item), [item.verdict, item.signal_source, item.agent].filter(Boolean).join(" · "), item.evidence, item.created_at,
+            link(item), [labelFor("verdict", item.verdict), item.signal_source, item.agent].filter(Boolean).join(" · "),
+            item.evidence, item.created_at,
         ]));
 }
 
 async function reviewEpisodes() {
     const endpoint = "/api/hygiene";
     const preview = await api(endpoint, {action: "episode-preview"});
-    if (!preview.candidates.length) return notify(t("当前没有可归因的新反馈。", "No new feedback qualifies for attribution."));
-    const list = preview.candidates.map(item => [item.memory_id, item.verdict, item.evidence].join(" · "));
-    if (!await ask(t("确认记录 Episode 反馈", "Confirm episode feedback"), {
-        items: list, action: t("写入反馈", "Record feedback"),
+    if (!preview.candidates.length) return notify("当前没有可归因的新反馈。");
+    const list = preview.candidates.map(item => [item.memory_id, labelFor("verdict", item.verdict), item.evidence].join(" · "));
+    if (!await ask("确认记录归因反馈", {
+        items: list, action: "写入反馈",
     })) return;
     await api(endpoint, {action: "episode-apply", preview_revision: preview.preview_revision});
-    await refresh(t("Episode 反馈已记录。", "Episode feedback recorded."));
+    await refresh("归因反馈已记录。");
 }
 
 async function renew() {
     const result = await api("/api/hygiene", {action: "renew-preview"});
-    if (!result.eligible.length) return notify(t("当前没有符合条件的续期条目。", "No entries qualify for renewal."));
-    if (!await ask(t("确认续期", "Confirm renewal"), {
-        description: t("将核对本次预览的候选版本后更新验证日期。", "Validation dates will update after checking the reviewed candidate revisions."),
+    if (!result.eligible.length) return notify("当前没有符合条件的续期条目。");
+    if (!await ask("确认续期", {
+        description: "将核对本次预览的候选版本后更新验证日期。",
         items: result.eligible.map(item => item.id + " · " + item.path),
-        action: t("应用续期", "Apply renewal"),
+        action: "应用续期",
     })) return;
     const updated = await api("/api/hygiene", {action: "renew-apply", preview_revision: result.preview_revision});
-    await refresh(t("已续期 ", "Renewed ") + updated.updated_paths.length);
+    await refresh("已续期 " + updated.updated_paths.length);
 }
 
 async function toggleInjection(item, enabled) {
-    if (!await ask(enabled ? t("恢复默认注入", "Restore default injection") : t("恢复自动判定", "Restore automatic evaluation"), {
+    if (!await ask(enabled ? "恢复默认注入" : "恢复自动判定", {
         items: [item.title ?? item.id],
     })) return;
     await api("/api/hygiene", {action: enabled ? "restore-injection" : "reset-injection", id: noteKey(item)});
-    await refresh(t("默认包注入设置已更新。", "Default pack inclusion updated."));
+    await refresh("默认包注入设置已更新。");
 }
 
 function renderDebugger(main, data) {
     const saved = state.debugger;
-    const panel = section("", main);
+    const panel = section("", main, "stack");
     const form = el("form", "", "form");
     const toolbar = el("div", "", "grid four");
     const agent = select(data.agents.map(item => item.id), saved.agent ?? data.agents[0]?.id);
     const project = input("text", saved.project);
-    const cap = select(data.server.sensitivities.filter(level => level !== "secret"), saved.delegation_sensitivity ?? "", t("无委托对比", "No delegation comparison"));
+    project.placeholder = "留空则按工作目录匹配";
+    const list = el("datalist");
+    list.id = "debug-projects";
+    project.setAttribute("list", list.id);
+    const projects = new Set([...(data.project_registry?.projects ?? []).map(row => row.id),
+        ...unique(data.active_memories, "project")]);
+    for (const name of [...projects].sort()) {
+        const option = el("option");
+        option.value = name;
+        list.append(option);
+    }
+    const cwd = input("text", saved.cwd);
+    cwd.placeholder = "如 /work/example-project（可选）";
+    const taskId = input("text", saved.task_id);
+    taskId.placeholder = "可选，关联任务看板";
+    const cap = select(data.server.sensitivities.filter(level => level !== "secret")
+        .map(level => [level, labelFor("sensitivity", level)]), saved.delegation_sensitivity ?? "", "无委托对比");
     const budget = input("number", saved.budget ?? 6000);
     budget.min = 1;
     budget.max = 12000;
     const task = required(textarea(saved.task, 3));
-    const submit = el("button", t("模拟召回", "Simulate recall"), "primary");
-    const results = el("div", "", "grid");
+    const submit = el("button", "模拟召回", "primary");
+    const results = el("div", "", "grid pack-results");
     submit.type = "submit";
-    toolbar.append(field("Agent", agent), field(t("项目", "Project"), project), field(t("Token 预算", "Token budget"), budget),
-        field(t("委托敏感度上限", "Delegated sensitivity cap"), cap));
-    form.append(toolbar, field(t("任务", "Task"), task), submit);
-    panel.append(form);
+    for (const [key, control] of Object.entries({agent, project, cwd, task_id: taskId, budget, task, delegation_sensitivity: cap})) {
+        control.name = key;
+    }
+    toolbar.append(field("智能体", agent), field("项目", project), field("词元预算", budget),
+        field("委托敏感度上限", cap));
+    const scope = el("div", "", "grid");
+    scope.append(field("工作目录 (cwd)", cwd), field("任务标识符", taskId));
+    form.append(toolbar, list, scope, field("任务", task), submit);
+    panel.append(el("p", "只读模拟使用关键词检索，不会登记目录或写入召回记录。", "muted"), form);
     main.append(results);
 
     function showPack(title, pack) {
         const box = section(title, results, "stack");
-        box.append(badge(fmt(pack.estimated_tokens) + " / " + fmt(pack.budget_tokens) + " tokens", "good"));
+        const reasons = pack.rules_incomplete_reasons ?? [];
+        if (pack.action === "reload_required" || pack.rules_incomplete || reasons.length) {
+            const alert = el("div", "", "banner error");
+            alert.setAttribute("role", "alert");
+            alert.append(el("strong", "硬规则完整性保护已阻断下发。请核对规则和预算后重新召回。"));
+            for (const reason of reasons) alert.append(el("p", labelFor("reason", reason)));
+            box.append(alert);
+        }
+        const bytes = pack.content_bytes ?? new TextEncoder().encode(pack.content ?? "").length;
+        box.append(el("p", "命中项目：" + (pack.project || "全局（未命中特定项目）")),
+            el("p", "UTF-8 字节 " + fmt(bytes) + " / 预算上限 " + fmt(pack.budget_tokens) + " 词元", "muted"));
+        if (pack.recall_id) box.append(el("p", "召回标识符：" + pack.recall_id, "metadata"));
         const selected = el("div", "", "badges");
-        for (const id of pack.source_ids) {
+        for (const id of pack.source_ids ?? []) {
             const candidate = data.active_memories.find(item => item.id === id);
             selected.append(candidate ? link(candidate) : badge(id));
         }
         box.append(selected);
         const counters = Object.fromEntries(Object.entries(FILTERED).map(([key, value]) => [
-            t(...value), pack.filtered_summary?.[key] ?? 0,
+            value, pack.filtered_summary?.[key] ?? 0,
         ]));
         chart(box, counters);
         const explanations = el("details");
-        explanations.append(el("summary", t("查看选择与过滤原因", "Selection and filter details")));
-        table(explanations, [t("条目", "Item"), t("段落", "Section"), t("原因", "Reason")],
-            (pack.filtered_items ?? []).map(item => [item.id, item.section, item.reason]));
+        explanations.append(el("summary", "查看选择与过滤原因"));
+        table(explanations, ["条目", "段落", "原因"],
+            (pack.filtered_items ?? []).map(item => [item.id, labelFor("section", item.section), labelFor("reason", item.reason)]));
         for (const item of pack.explanations ?? []) {
-            explanations.append(el("pre", JSON.stringify(item, null, 2), "markdown"));
+            explanations.append(details([
+                ["入选条目", item.id], ["路径", item.path], ["段落", labelFor("section", item.section)],
+                ["分层", labelFor("layer", item.layer)], ["匹配词", item.matched_terms?.join("、")],
+                ["BM25 得分", item.bm25_score], ["降权", item.demoted ? "是" : "否"],
+                ["提示", item.warnings?.map(reason => labelFor("reason", reason)).join("、")],
+                ...[["关键词排名", item.lexical_rank], ["语义排名", item.semantic_rank], ["余弦相似度", item.cosine_similarity]]
+                    .filter(([, value]) => value != null),
+            ]));
         }
         box.append(explanations);
         const content = el("details");
-        content.append(el("summary", t("完整召回包", "Complete context pack")), el("pre", pack.content, "markdown"));
+        content.append(el("summary", "完整召回包"), el("pre", pack.content, "markdown"));
         box.append(content);
     }
 
     function draw() {
         results.replaceChildren();
         if (!saved.result) return;
-        showPack(t("完整 Agent 权限包", "Full Agent Pack"), saved.result.full);
-        if (saved.result.delegated) showPack(t("受限委托包", "Delegated Pack"), saved.result.delegated);
+        showPack("完整权限下的召回包", saved.result.full);
+        if (saved.result.delegated) showPack("受限委托包", saved.result.delegated);
     }
     form.addEventListener("submit", async event => {
         event.preventDefault();
         submit.disabled = true;
         const values = {agent: agent.value, project: project.value.trim(), budget: Number(budget.value), task: task.value,
-            delegation_sensitivity: cap.value};
+            cwd: cwd.value.trim(), task_id: taskId.value.trim(), delegation_sensitivity: cap.value};
+        saved.result = null;
+        notify("");
+        draw();
         try {
             saved.result = await api("/api/simulate-pack", values);
             Object.assign(saved, values);
             draw();
         } catch (error) {
-            notify(error.message, true);
+            notify(error, true);
         } finally {
             submit.disabled = false;
         }
@@ -986,14 +1332,13 @@ async function actOnConflict(group, action, chosen) {
 async function resolve(group, selected) {
     const reason = required(textarea("", 3));
     reason.maxLength = 2000;
-    const fields = [["reason", t("裁决理由", "Resolution reason"), reason]];
-    if (!selected) fields.push(["merge_title", t("合并后标题", "Merged title"), required(input("text", group.topic_key))],
-        ["merge_body", t("合并后正文", "Merged body"), required(textarea("", 6))]);
-    const values = await ask(t("确认拟定冲突裁决", "Confirm resolution proposal"), {
-        description: t("此操作生成待审提案。批准时才应用裁决。",
-            "This prepares a pending proposal. Approval applies the resolution."),
-        items: group.items.map(item => item.id + " · " + item.title + (item === selected ? t(" · 保留", " · Keep") : "")),
-        fields, action: t("创建裁决提案", "Create resolution proposal"), danger: true,
+    const fields = [["reason", "裁决理由", reason]];
+    if (!selected) fields.push(["merge_title", "合并后标题", required(input("text", group.topic_key))],
+        ["merge_body", "合并后正文", required(textarea("", 6))]);
+    const values = await ask("确认拟定冲突裁决", {
+        description: "此操作生成待审提案。批准时才应用裁决。",
+        items: group.items.map(item => item.id + " · " + item.title + (item === selected ? " · 保留" : "")),
+        fields, action: "创建裁决提案", danger: true,
     });
     if (!values) return;
     const result = await api("/api/conflicts/resolve", {
@@ -1002,7 +1347,7 @@ async function resolve(group, selected) {
     });
     state.queues.proposals = {selected: result.path ?? "inbox/proposals/" + result.proposal_id + ".md"};
     openPage("review", {queue: "proposals"});
-    await refresh(t("已生成裁决提案。", "Resolution proposal created."));
+    await refresh("已生成裁决提案。");
 }
 
 function exposure(main, data) {
@@ -1025,19 +1370,19 @@ function exposure(main, data) {
         roster.append(card);
     }
     main.append(roster);
-    const box = section(t("策略明细", "Policy decisions") + " · " + settings.agent, main);
+    const box = section("策略明细" + " · " + settings.agent, main);
     const controls = el("div", "", "toolbar");
     const body = el("div");
     box.append(controls, body);
     function draw() {
         body.replaceChildren();
         const items = filterRows(current.items, {search: settings.search, access: settings.access, project: settings.project});
-        table(body, [t("记忆", "Memory"), t("项目", "Project"), t("敏感度", "Sensitivity"), t("访问", "Access")],
-            items.map(item => [link(item), item.project, item.sensitivity, badge(localized(ACCESS, item.access),
+        table(body, ["记忆", "项目", "敏感度", "访问"],
+            items.map(item => [link(item), item.project, labelFor("sensitivity", item.sensitivity), badge(localized(ACCESS, item.access),
                 item.access === "allow" ? "good" : item.access === "deny" ? "risk" : "warn")]));
     }
-    filters(controls, settings, [["search", t("搜索", "Search")], ["access", t("访问", "Access"),
-        Object.keys(ACCESS).map(key => [key, localized(ACCESS, key)])], ["project", t("项目", "Project"), unique(current.items, "project")]], draw);
+    filters(controls, settings, [["search", "搜索"], ["access", "访问",
+        Object.keys(ACCESS).map(key => [key, localized(ACCESS, key)])], ["project", "项目", unique(current.items, "project")]], draw);
     draw();
 }
 
@@ -1046,22 +1391,22 @@ function active(main, data, heading) {
     const items = data.active_memories.map(item => ({...item, starter: item.pack_id ?? "none"}));
     const toolbar = el("div", "", "toolbar");
     const results = el("div");
-    const toggle = button(settings.cards ? t("表格视图", "Table view") : t("卡片视图", "Card view"), () => {
+    const toggle = button(settings.cards ? "表格视图" : "卡片视图", () => {
         settings.cards = !settings.cards;
         render();
     });
     heading.append(toggle);
     main.append(toolbar, results);
-    if (data.overlay.attached) main.append(el("p", t("团队只读记忆 ", "Read-only team memories ") +
-        fmt(data.overlay.team_memory_count) + " · " + t("防火墙拦截 ", "Firewall blocked ") + fmt(data.overlay.team_firewall_blocked), "muted"));
+    if (data.overlay.attached) main.append(el("p", "团队只读记忆 " +
+        fmt(data.overlay.team_memory_count) + " · " + "防火墙拦截 " + fmt(data.overlay.team_firewall_blocked), "muted"));
     function actionButtons(item) {
         const actions = el("div", "", "badges");
-        if (item.layer !== "personal") return badge(t("只读", "Read-only"));
-        actions.append(button("👍 " + t("有用", "Helpful"), () => feedback(item, "helpful")),
-            button("👎 " + t("误导", "Misleading"), () => feedback(item, "misleading")));
+        if (item.layer !== "personal") return badge("只读");
+        actions.append(button("有用", () => feedback(item, "helpful")),
+            button("误导", () => feedback(item, "misleading")));
         if (item.path.startsWith("wiki/")) actions.append(
-            button(t("编辑", "Edit"), event => inspect(item, event.currentTarget, true)),
-            button(t("撤回", "Recall"), () => recall(item), "danger"));
+            button("编辑", event => inspect(item, event.currentTarget, true)),
+            button("撤回", () => recall(item), "danger"));
         return actions;
     }
     function draw() {
@@ -1077,39 +1422,43 @@ function active(main, data, heading) {
             if (!filtered.length) empty(results);
         } else {
             results.className = "section";
-            table(results, [t("记忆", "Memory"), t("项目", "Project"), t("类型", "Type"),
-                t("敏感度", "Sensitivity"), t("分层", "Layer"), t("操作", "Actions")],
-            filtered.map(item => [link(item), item.project, item.type, item.sensitivity, item.layer, actionButtons(item)]));
+            table(results, ["记忆", "项目", "类型",
+                "敏感度", "分层", "操作"],
+            filtered.map(item => [link(item), item.project, labelFor("type", item.type),
+                labelFor("sensitivity", item.sensitivity), labelFor("layer", item.layer), actionButtons(item)]));
         }
     }
     function settingsFields() {
         const {cards, ...chosen} = settings;
         return chosen;
     }
+    const projects = unique(items, "project");
+    if (settings.project && !projects.includes(settings.project)) projects.push(settings.project);
     filters(toolbar, settings, [
-        ["search", t("搜索", "Search")], ["project", t("项目", "Project"), unique(items, "project")],
-        ["type", t("类型", "Type"), unique(items, "type")], ["sensitivity", t("敏感度", "Sensitivity"), unique(items, "sensitivity")],
-        ["layer", t("记忆分层", "Layer"), [["personal", t("个人", "Personal")], ["team", t("团队只读", "Team read-only")]]],
-        ["starter", "Starter Pack", unique(items, "starter").map(key => [key, key === "none" ? t("无", "None") : key])],
+        ["search", "搜索"], ["project", "项目", projects],
+        ["type", "类型", unique(items, "type").map(key => [key, labelFor("type", key)])],
+        ["sensitivity", "敏感度", unique(items, "sensitivity").map(key => [key, labelFor("sensitivity", key)])],
+        ["layer", "记忆分层", [["personal", "个人"], ["team", "团队只读"]]],
+        ["starter", "启动包", unique(items, "starter").map(key => [key, key === "none" ? "无" : key])],
     ], draw);
     draw();
 }
 
 async function feedback(item, signal) {
     await api("/api/hygiene", {action: "feedback", id: noteKey(item), signal});
-    await refresh(t("反馈已记录。", "Feedback recorded."));
+    await refresh("反馈已记录。");
 }
 
 async function recall(item) {
     const reason = required(textarea("", 3));
     reason.maxLength = 2000;
-    const values = await ask(t("确认撤回正式记忆", "Confirm memory recall"), {
-        items: [item.title, item.path].filter(Boolean), fields: [["reason", t("撤回理由", "Recall reason"), reason]],
-        action: t("撤回记忆", "Recall memory"), danger: true,
+    const values = await ask("确认撤回正式记忆", {
+        items: [item.title, item.path].filter(Boolean), fields: [["reason", "撤回理由", reason]],
+        action: "撤回记忆", danger: true,
     });
     if (!values) return;
     await api("/api/hygiene", {action: "recall", id: noteKey(item), ...values});
-    await refresh(t("记忆已撤回。", "Memory recalled."));
+    await refresh("记忆已撤回。");
     if (inspectorItem && noteKey(inspectorItem) === noteKey(item)) await inspect(item);
 }
 
@@ -1128,12 +1477,12 @@ function timeline(main, data) {
             const descriptor = el("div", "", "stack");
             descriptor.append(link(event), badge(localized(EVENTS, event.kind)), el("small",
                 [event.project, event.detail].filter(Boolean).join(" · "), "muted"));
-            row.append(time, descriptor, button(t("定位图谱", "Locate in graph"), () => openPage("graph", {focus: event.path})));
+            row.append(time, descriptor, button("定位图谱", () => openPage("graph", {focus: event.path})));
             stream.append(row);
         }
         if (!visible.length) empty(stream);
     }
-    filters(toolbar, settings, [["project", t("项目", "Project"), unique(data.timeline, "project")], ["kind", t("事件", "Event"),
+    filters(toolbar, settings, [["project", "项目", unique(data.timeline, "project")], ["kind", "事件",
         Object.keys(EVENTS).map(key => [key, localized(EVENTS, key)])]], draw);
     draw();
 }
@@ -1143,26 +1492,27 @@ function workboard(main, data, heading) {
     const settings = state.filters.workboard ??= {};
     const agent = select(agents, settings.agent ?? "codex");
     const toolbar = el("div", "", "toolbar");
-    toolbar.append(field(t("按 Agent 查看", "View as agent"), agent));
+    toolbar.append(field("以此智能体身份查看", agent));
     const board = el("div", "", "grid");
     main.append(toolbar, board);
-    heading.append(button(t("发布任务便笺", "Post a task note"), () => editTask(agent.value), "primary"));
+    heading.append(button("发布任务便笺", () => editTask(agent.value), "primary"));
     let request = 0;
 
     function draw(listing) {
         board.replaceChildren();
-        if (!listing.tasks.length) empty(board, t("没有有效期内的任务便笺。", "No unexpired task notes."));
+        if (!listing.tasks.length) empty(board, "没有有效期内的任务便笺。");
         for (const task of listing.tasks) {
             const card = section(task.task_id, board, "stack");
-            card.append(badge(task.active_count + t(" 条有效便笺", " active notes"), "good"));
-            if (task.denied_count) card.append(badge(task.denied_count + t(" 条无权查看", " hidden by policy"), "warn"));
+            card.append(badge(task.active_count + " 条有效便笺", "good"));
+            if (task.denied_count) card.append(badge(task.denied_count + " 条无权查看", "warn"));
             for (const entry of task.entries) {
                 const item = el("article", "", "card");
-                item.append(badge([entry.author_agent, entry.sensitivity, entry.project].filter(Boolean).join(" · ")),
+                item.append(el("p", [entry.author_agent, labelFor("sensitivity", entry.sensitivity), entry.project]
+                    .filter(Boolean).join(" · "), "muted"),
                     previewMarkdown(entry.note ?? entry.summary));
-                if (entry.expires_at) item.append(el("small", t("过期时间", "Expires") + " · " + entry.expires_at, "muted"));
+                if (entry.expires_at) item.append(el("small", "过期时间" + " · " + entry.expires_at, "muted"));
                 if (entry.author_agent === agent.value && entry.access === "allow") {
-                    addActions(item, button(t("更新便笺", "Update note"), () => editTask(agent.value, entry)));
+                    addActions(item, button("更新便笺", () => editTask(agent.value, entry)));
                 }
                 card.append(item);
             }
@@ -1170,16 +1520,16 @@ function workboard(main, data, heading) {
                 const record = task.handoff;
                 const box = el("details");
                 const expires = Date.parse(record.expires_at);
-                box.append(el("summary", t("交接记录", "Handoff record") + " · " + (expires < Date.now()
-                    ? t("已过期", "Expired") : record.status ?? t("有效", "Active"))), details([
-                    [t("接收方", "Recipient"), record.recipient], [t("到期", "Expires"), record.expires_at],
-                    [t("交付版本", "Delivery version"), record.delivery_version], [t("证据哈希", "Evidence hashes"), record.evidence_hashes],
+                box.append(el("summary", "交接记录" + " · " + (expires < Date.now()
+                    ? "已过期" : labelFor("handoff", record.status) ?? "有效")), details([
+                    ["接收方", record.recipient], ["到期", record.expires_at],
+                    ["证据哈希", record.evidence_hashes],
                 ]));
                 card.append(box);
             }
         }
         if (listing.expired_count) board.append(el("p",
-            t("已过期便笺 ", "Expired notes ") + listing.expired_count, "muted"));
+            "已过期便笺 " + listing.expired_count, "muted"));
     }
 
     async function change() {
@@ -1189,9 +1539,7 @@ function workboard(main, data, heading) {
             const result = await api("/api/workboard", {action: "list", agent: agent.value});
             if (request === current && board.isConnected) draw(result);
         } catch (error) {
-            if (error.name !== "AbortError" && request === current && board.isConnected) {
-                board.replaceChildren(el("p", error.message, "banner error"));
-            }
+            if (error.name !== "AbortError" && request === current && board.isConnected) renderError(board, error);
         }
     }
     agent.addEventListener("change", change);
@@ -1201,36 +1549,36 @@ function workboard(main, data, heading) {
 
 async function editTask(agent, entry) {
     const note = required(textarea(entry?.note, 5));
-    const fields = [["note", t("便笺内容", "Note"), note]];
+    const fields = [["note", "便笺内容", note]];
     if (!entry) {
         const ttl = input("number", 24);
         ttl.min = 1;
         ttl.max = 72;
-        fields.unshift(["task_id", "Task ID", required(input("text"))], ["project", t("项目", "Project"), input("text")]);
-        fields.push(["blockers", t("阻塞", "Blockers"), textarea("", 2)], ["next", t("下一步", "Next steps"), textarea("", 2)],
-            ["ttl", t("有效期（小时）", "TTL (hours)"), ttl]);
+        fields.unshift(["task_id", "任务标识符", required(input("text"))], ["project", "项目", input("text")]);
+        fields.push(["blockers", "阻塞", textarea("", 2)], ["next", "下一步", textarea("", 2)],
+            ["ttl", "有效期（小时）", ttl]);
     }
-    const values = await ask(entry ? t("更新任务便笺", "Update task note") : t("发布任务便笺", "Post task note"), {
-        description: agent, fields, action: t("保存便笺", "Save note"),
+    const values = await ask(entry ? "更新任务便笺" : "发布任务便笺", {
+        description: agent, fields, action: "保存便笺",
     });
     if (!values) return;
     if (entry) {
         await api("/api/workboard", {action: "update", agent, task_id: entry.task_id, entry_id: entry.entry_id,
             expected_updated_at: entry.updated_at ?? entry.created_at, note: values.note});
     } else {
-        const text = [values.note, values.blockers && "## " + t("阻塞", "Blockers") + "\n" + values.blockers,
-            values.next && "## " + t("下一步", "Next steps") + "\n" + values.next].filter(Boolean).join("\n\n");
+        const text = [values.note, values.blockers && "## " + "阻塞" + "\n" + values.blockers,
+            values.next && "## " + "下一步" + "\n" + values.next].filter(Boolean).join("\n\n");
         await api("/api/workboard", {action: "post", agent, task_id: values.task_id, project: values.project || null,
             ttl_hours: Number(values.ttl), note: text});
     }
-    await refresh(t("任务便笺已保存。", "Task note saved."));
+    await refresh("任务便笺已保存。");
 }
 
 async function canCloseInspector() {
     if (!dirtyEditor?.()) return true;
-    return !!await ask(t("离开未保存的编辑", "Leave unsaved edits"), {
-        description: t("离开会丢弃本次未保存的编辑。", "Leaving will discard the unsaved edits."),
-        action: t("丢弃", "Discard"), danger: true,
+    return !!await ask("离开未保存的编辑", {
+        description: "离开会丢弃本次未保存的编辑。",
+        action: "丢弃", danger: true,
     });
 }
 
@@ -1241,7 +1589,7 @@ async function closeInspector() {
     const trigger = inspectorItem?.trigger;
     inspectorItem = null;
     $("inspector").hidden = true;
-    if (trigger?.isConnected) trigger.focus();
+    (trigger?.isConnected ? trigger : $("view")).focus({preventScroll: true});
 }
 
 async function inspect(item, trigger, startEditing = false) {
@@ -1251,12 +1599,12 @@ async function inspect(item, trigger, startEditing = false) {
     inspectorItem = {...item, trigger};
     const drawer = $("inspector");
     const header = el("header", "", "drawer-header");
-    const title = el("h2", item.title ?? t("记忆检查器", "Note Inspector"));
+    const title = el("h2", item.title ?? "记忆检查器");
     title.id = "inspector-title";
     title.tabIndex = -1;
-    const close = button(t("关闭", "Close"), closeInspector);
+    const close = button("关闭", closeInspector);
     header.append(title, close);
-    const body = el("div", t("正在读取…", "Loading…"), "stack");
+    const body = el("div", "正在读取…", "stack");
     drawer.replaceChildren(header, body);
     drawer.hidden = false;
     title.focus({preventScroll: true});
@@ -1266,42 +1614,45 @@ async function inspect(item, trigger, startEditing = false) {
         title.textContent = note.title;
         drawInspector(body, item, note, startEditing);
     } catch (error) {
-        if (request === inspectorRequest) body.replaceChildren(el("p", error.message, "banner error"));
+        if (request === inspectorRequest) {
+            body.classList.add("banner", "error");
+            renderError(body, error);
+        }
     }
 }
 
 function drawInspector(body, item, note, startEditing) {
     body.replaceChildren(decorate(note), el("p", note.path, "muted"));
-    if (item.layer === "team") body.append(badge(t("团队只读", "Team read-only"), "warn"));
+    if (item.layer === "team") body.append(badge("团队只读", "warn"));
     const commands = addActions(body);
     const content = el("div", "", "stack");
     body.append(content);
     function showBody() {
         content.replaceChildren(previewMarkdown(note.body));
         const raw = el("details");
-        raw.append(el("summary", t("Markdown 原文", "Raw Markdown")), el("pre", note.markdown, "markdown"));
+        raw.append(el("summary", "Markdown 原文"), el("pre", note.markdown, "markdown"));
         content.append(raw);
     }
     showBody();
-    if (note.editable) commands.append(button(t("编辑 Markdown", "Edit Markdown"), startEditor));
-    if (note.studio) commands.append(button(t("AI 协同修订", "AI co-author"), () => studio(item)));
-    if (note.editable) commands.append(button(t("撤回", "Recall"), () => recall(note), "danger"));
+    if (note.editable) commands.append(button("编辑 Markdown", startEditor));
+    if (note.studio) commands.append(button("AI 协同修订", () => studio(item)));
+    if (note.editable) commands.append(button("撤回", () => recall(note), "danger"));
     if (note.agent_visibility?.length) {
-        const access = section(t("Agent 可见性", "Agent visibility"), body);
-        table(access, ["Agent", t("访问", "Access")], note.agent_visibility.map(row => [
+        const access = section("智能体可见性", body);
+        table(access, ["智能体", "访问"], note.agent_visibility.map(row => [
             row.agent, badge(localized(ACCESS, row.access), row.access === "allow" ? "good" : row.access === "deny" ? "risk" : "warn"),
         ]));
     }
     const warnings = [...(note.anchor_missing ?? []), ...(note.anchor_invalid ?? [])];
-    if (warnings.length) body.append(el("div", t("锚点需要核对", "Anchors need verification") + "\n" +
+    if (warnings.length) body.append(el("div", "锚点需要核对" + "\n" +
         warnings.map(string).join("\n"), "banner error"));
     const lineage = note.lineage ?? {};
     const paths = [
-        [t("上一个版本", "Predecessor"), lineage.supersedes],
-        [t("下一个版本", "Successor"), lineage.superseded_by],
-        [t("冲突条目", "Conflicting peers"), note.conflict_with],
-        [t("来源", "Source"), lineage.source_path ? [{path: lineage.source_path}] : []],
-        [t("归档目标", "Archive destination"), lineage.archive_path ? [{path: lineage.archive_path}] : []],
+        ["上一个版本", lineage.supersedes],
+        ["下一个版本", lineage.superseded_by],
+        ["冲突条目", note.conflict_with],
+        ["来源", lineage.source_path ? [{path: lineage.source_path}] : []],
+        ["归档目标", lineage.archive_path ? [{path: lineage.archive_path}] : []],
     ];
     for (const [label, refs] of paths) {
         if (!refs?.length) continue;
@@ -1316,8 +1667,8 @@ function drawInspector(body, item, note, startEditing) {
     }
     if (note.frontmatter && Object.keys(note.frontmatter).length) {
         const metadata = el("details");
-        metadata.append(el("summary", t("Frontmatter 字段", "Frontmatter")),
-            details(Object.entries(note.frontmatter)));
+        metadata.append(el("summary", "元数据字段"),
+            details(Object.entries(note.frontmatter).filter(([key]) => !/(^|_)version$/i.test(key))));
         body.append(metadata);
     }
     if (startEditing && note.editable) startEditor();
@@ -1330,7 +1681,7 @@ function drawInspector(body, item, note, startEditing) {
         const banner = el("div", "", "banner error");
         banner.hidden = true;
         const split = el("div", "", "grid");
-        split.append(field(t("Markdown 正文", "Markdown body"), editor), preview);
+        split.append(field("Markdown 正文", editor), preview);
         content.replaceChildren(banner, split);
         const redraw = () => preview.replaceChildren(previewMarkdown(editor.value));
         editor.addEventListener("input", redraw);
@@ -1338,22 +1689,22 @@ function drawInspector(body, item, note, startEditing) {
         dirtyEditor = () => editor.value !== current.body;
         let conflict = false;
         let busy = false;
-        const saveDirect = button(t("直接保存修改", "Save direct edit"), () => save("direct"), "primary");
-        const propose = button(t("发起替代提案", "Create supersede proposal"), () => save("supersede"));
-        const compare = button(t("比对磁盘版本", "Compare disk version"), async () => {
+        const saveDirect = button("直接保存修改", () => save("direct"), "primary");
+        const propose = button("发起替代提案", () => save("supersede"));
+        const compare = button("比对磁盘版本", async () => {
             const latest = await fetchNote(item);
-            if (!latest.editable) throw new Error(t("磁盘版本已不可编辑。", "Disk version is no longer editable."));
-            if (!await ask(t("比对磁盘版本", "Compare disk version"), {
-                description: t("你的编辑会保留。请合并差异后再保存。", "Your edit will stay in the editor. Merge the differences before saving."),
+            if (!latest.editable) throw new Error("磁盘版本已不可编辑。");
+            if (!await ask("比对磁盘版本", {
+                description: "你的编辑会保留。请合并差异后再保存。",
                 content: diffView(ui, latest.body, editor.value),
-                action: t("更新基线并保留编辑", "Update baseline and preserve edits"),
+                action: "更新基线并保留编辑",
             })) return;
             current = latest;
             conflict = false;
             banner.hidden = true;
             buttons();
         });
-        const cancel = button(t("退出编辑", "Close editor"), async () => {
+        const cancel = button("退出编辑", async () => {
             if (busy || !await canCloseInspector()) return;
             dirtyEditor = null;
             showBody();
@@ -1371,10 +1722,10 @@ function drawInspector(body, item, note, startEditing) {
         async function save(mode) {
             if (busy || conflict) return;
             const pending = editor.value;
-            if (mode === "direct" && !await ask(t("确认直接修改正式记忆", "Confirm direct canonical edit"), {
+            if (mode === "direct" && !await ask("确认直接修改正式记忆", {
                 items: [current.title, current.path],
-                description: t("保存正文并刷新本地索引。", "Save the body and refresh the local index."),
-                action: t("保存正式记忆", "Save canonical memory"),
+                description: "保存正文并刷新本地索引。",
+                action: "保存正式记忆",
             })) return;
             busy = true;
             buttons();
@@ -1387,12 +1738,12 @@ function drawInspector(body, item, note, startEditing) {
                     state.queues.proposals = {selected: result.path};
                     openPage("review", {queue: "proposals"});
                 }
-                await refresh(mode === "direct" ? t("笔记已保存。", "Note saved.") : t("已创建替代提案。", "Supersede proposal created."));
+                await refresh(mode === "direct" ? "笔记已保存。" : "已创建替代提案。");
                 await inspect(mode === "direct" ? item : result, inspectorItem?.trigger);
             } catch (error) {
                 conflict = error.status === 409;
                 banner.hidden = false;
-                banner.textContent = conflict ? t("磁盘文件已变化，编辑仍保留。", "The file changed on disk. Your edits are preserved.") : error.message;
+                renderError(banner, error, conflict ? "本次编辑仍保留。" : "");
             } finally {
                 busy = false;
                 buttons();
@@ -1471,7 +1822,7 @@ function remember(key, value) {
 }
 
 function searchNotes() {
-    if (!state.data) return;
+    if (!state.data || $("confirm-dialog").open || $("studio-dialog").open) return;
     const search = input("search");
     search.placeholder = "输入问题、关键词或记忆标识符";
     const results = el("div", "", "stack dialog-list");
@@ -1520,14 +1871,12 @@ function searchNotes() {
         clearTimeout(debounce);
         debounce = setTimeout(draw, 220);
     });
-    ask("全局查找记忆", {content, action: "关闭"});
+    ask("全局查找记忆", {content, action: null});
     search.focus();
 }
 
 function start() {
-    state.locale = preference("locale", "zh") === "en" ? "en" : "zh";
-    document.documentElement.lang = state.locale === "en" ? "en" : "zh-CN";
-    document.documentElement.dataset.theme = preference("theme", "dark") === "light" ? "light" : "dark";
+    document.documentElement.dataset.theme = preference("theme", "light") === "dark" ? "dark" : "light";
     const tab = location.hash === "#studio" ? "review" : location.hash.slice(1);
     if (TABS.some(([id]) => id === tab)) state.tab = tab;
     $("menu-toggle").addEventListener("click", () => {
@@ -1538,7 +1887,7 @@ function start() {
     $("theme").addEventListener("click", () => {
         const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
         document.documentElement.dataset.theme = next;
-        $("theme").textContent = next === "dark" ? t("☀ 浅色", "☀ Light") : t("☾ 深色", "☾ Dark");
+        $("theme").textContent = next === "dark" ? "切换浅色" : "切换深色";
         remember("theme", next);
     });
     window.addEventListener("keydown", event => {
@@ -1547,22 +1896,17 @@ function start() {
             searchNotes();
         }
     });
-    $("locale").addEventListener("click", async () => {
-        if (!await canCloseInspector()) return;
-        dirtyEditor = null;
-        state.locale = state.locale === "en" ? "zh" : "en";
-        document.documentElement.lang = state.locale === "en" ? "en" : "zh-CN";
-        remember("locale", state.locale);
-        render();
-        if (inspectorItem) await inspect(inspectorItem, inspectorItem.trigger);
-    });
     $("conflict-shortcut").addEventListener("click", () => openPage("conflicts", {allConflicts: true}));
-    $("refresh").addEventListener("click", () => refresh(t("本地快照已刷新。", "Local snapshot refreshed.")));
+    $("refresh").addEventListener("click", () => refresh("本地快照已刷新。"));
     $("search-notes").addEventListener("click", searchNotes);
     window.addEventListener("hashchange", () => openPage(location.hash.slice(1)));
     window.addEventListener("keydown", event => {
-        if (event.key === "Escape" && !event.defaultPrevented && !$("inspector").hidden &&
-            !$("confirm-dialog").open && !$("studio-dialog").open) closeInspector();
+        if (event.key !== "Escape" || event.defaultPrevented || $("confirm-dialog").open || $("studio-dialog").open) return;
+        if (!$("inspector").hidden) closeInspector();
+        else if ($("navigation").dataset.open === "true") {
+            $("menu-toggle").click();
+            $("menu-toggle").focus();
+        }
     });
     window.addEventListener("beforeunload", event => {
         if (dirtyEditor?.() || $("studio-dialog").open) {

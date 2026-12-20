@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 repo=https://github.com/AsherChenShi/agent-memory-hub
-version=v0.3.0
+version=v1.2.0
 export AGENT_MEMORY_HOME=${AGENT_MEMORY_HOME:-"$HOME/.agent-memory-hub"}
 if [[ $AGENT_MEMORY_HOME != /* ]]; then
   AGENT_MEMORY_HOME="$PWD/$AGENT_MEMORY_HOME"
@@ -72,7 +72,7 @@ nohup "$python" "$cli" ui --no-open >"$startup_log" 2>>"$web_log" </dev/null &
 web_pid=$!
 launch_url=
 for ((attempt=0; attempt<100; attempt++)); do
-  kill -0 "$web_pid" 2>/dev/null || fail "控制台启动失败。日志在 $web_log。"
+  kill -0 "$web_pid" 2>/dev/null || fail "控制台启动失败。日志在 ${web_log}。"
   launch_url=$(sed -n 's/^Open the local governance console: //p' "$startup_log")
   if [[ $launch_url =~ ^http://127\.0\.0\.1:[0-9]+/launch\?token=[A-Za-z0-9_-]+$ ]]; then
     console_url="${launch_url%%/launch*}/"
@@ -80,7 +80,7 @@ for ((attempt=0; attempt<100; attempt++)); do
   fi
   sleep .2
 done
-[[ $attempt -lt 100 ]] || fail "控制台未及时就绪。日志在 $web_log。"
+[[ $attempt -lt 100 ]] || fail "控制台未及时就绪。日志在 ${web_log}。"
 
 # The existing one-time link authorizes the browser and redirects to the root URL.
 if [[ ${AMH_INSTALL_NO_OPEN:-0} == 1 ]] || ! open "$launch_url"; then

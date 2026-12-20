@@ -132,13 +132,18 @@ from pathlib import Path
 
 assert sys.argv[1] == 'context-pack'
 assert sys.argv[2].startswith('--task=')
-assert sys.argv[3:10] == ['--agent', 'workbuddy', '--budget-tokens', '2500', '--no-record-log', '--mode', 'auto_recall']
+assert sys.argv[3:10] == ['--agent', 'workbuddy', '--budget-tokens', '6000', '--no-record-log', '--mode', 'auto_recall']
 assert not sys.argv[10:] or sys.argv[10].startswith('--cwd=')
 with Path(os.environ['BUDDY_TEST_CALLS']).open('a') as calls:
     calls.write('called\\n')
 if os.environ.get('BUDDY_TEST_TIMEOUT'):
     time.sleep(30)
-print(os.environ["BUDDY_TEST_PACK"])
+pack = json.loads(os.environ["BUDDY_TEST_PACK"])
+previous = json.loads(os.environ["AMH_DELIVERY"]).get("seen", {})
+current = {key: "r1" for key in pack["source_ids"]}
+pack["source_ids"] = sorted(set(current) - set(previous))
+pack["delivery"] = {"seen": dict(previous, **current)}
+print(json.dumps(pack))
 """)
         self.program.chmod(0o700)
         with mock.patch.dict(os.environ, WORKBUDDY_CONFIG_DIR=str(self.config)):
@@ -169,12 +174,12 @@ print(os.environ["BUDDY_TEST_PACK"])
             'hookEventName': 'UserPromptSubmit',
             'additionalContext': '<agent-memory-auto-recall>\nA memory pack\n</agent-memory-auto-recall>',
         }})
-        self.assertEqual(self.hook(prompt, ['a', 'unexpected']), '')
-        self.assertEqual(self.calls.read_text().splitlines(), ['called'])
+        self.assertEqual(self.hook(prompt, ['a']), '')
+        self.assertEqual(self.calls.read_text().splitlines(), ['called', 'called'])
         self.assertEqual(self.hook('second prompt', ['a']), '')
         self.assertIn('A memory pack', self.hook('third prompt', ['a', 'b']))
         self.assertEqual(self.hook('empty recall'), '')
-        self.assertEqual(self.hook('empty recall', ['c']), '')
+        self.assertIn('A memory pack', self.hook('empty recall', ['c']))
         state_files = list(self.state_dir.glob('recall_*.json'))
         self.assertEqual(len(state_files), 1)
         state = state_files[0]
@@ -183,9 +188,9 @@ print(os.environ["BUDDY_TEST_PACK"])
         self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o600)
         self.assertNotIn(prompt, state.read_text())
         self.assertEqual(json.loads(state.read_text()), {
-            'last_task_sha256': hashlib.sha256(b'empty recall').hexdigest(), 'seen_source_ids': ['a', 'b'],
+            'seen': {'a': 'r1', 'b': 'r1', 'c': 'r1'},
         })
-        self.assertEqual(len(self.calls.read_text().splitlines()), 4)
+        self.assertEqual(len(self.calls.read_text().splitlines()), 6)
 
     def test_invalid_internal_empty_and_missing_binary_are_silent(self):
         self.assertEqual(self.hook(is_internal_continuation=True, source_ids=['a']), '')

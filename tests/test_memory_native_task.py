@@ -101,4 +101,19 @@ class NativeTaskTests(unittest.TestCase):
         self.assertNotEqual(first['run_id'],second['run_id'])
         with self.assertRaises(ValueError):native.submit(self.root,self.m,first['run_id'],first['input_hash'],{'changes':[]})
 
+    def test_large_group_does_not_block_queue(self):
+        prepare = dream.prepare
+        def limited(*args, **kw):
+            if "huge" in kw["sessions"]:
+                raise ValueError("byte budget")
+            return prepare(*args, **kw)
+        events = native.read_events(self.root, "ours", include_harvest=False)
+        extra = dict(events[0], session_id="huge", kind="user_message")
+        with mock.patch.object(native, "read_events", return_value=[extra, *events]), mock.patch.object(dream, "prepare", limited):
+            job = native.next_job(self.root, self.m, "ours")
+        self.assertNotIn("huge", [e["session_id"] for e in self.read_all(job["run_id"])["events"]])
+        call = dict(extra, kind="tool_call", tool_call_id="one")
+        result = dict(call, kind="tool_result")
+        self.assertEqual([[call, extra, result]], list(native.groups([call, extra, result])))
+
 if __name__=='__main__':unittest.main()

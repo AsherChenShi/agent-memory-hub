@@ -187,3 +187,19 @@ class DENIngestTests(DENFixture):
         with self.conn:
             self.assertEqual(memory_embeddings.sync_span_embeddings(self.conn, model, source_id=sid)["computed"], 1)
             self.assertEqual(memory_embeddings.sync_span_embeddings(self.conn, model, source_id=sid)["computed"], 0)
+
+    def test_predecessor_restore(self):
+        old = self.source("old.md", "# Old\n30 days.")
+        new = self.source("new.md", "# New\n90 days.", supersedes=old)
+        path = next(self.project.rglob(old + ".spans.jsonl"))
+        raw = path.read_bytes()
+        def sync():
+            with self.conn:
+                den.sync_from_disk(self.conn, self.root)
+                return self.conn.execute("SELECT supersedes_source_id FROM den_sources WHERE source_id=?", (new,)).fetchone()[0]
+        self.assertEqual(old, sync())
+        path.unlink()
+        self.assertIsNone(sync())
+        path.write_bytes(raw)
+        self.assertEqual(old, sync())
+        self.assertEqual(old, sync())

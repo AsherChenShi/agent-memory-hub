@@ -20,17 +20,19 @@ from urllib.parse import unquote
 import memory_delegation
 import memory_feedback
 import memory_overlay
+import memory_projects
 import memory_episodes
 import memory_semantics
 import memory_embeddings
 from memory_captures import backfill_titles, bare_title, capture_title, readable_title, redact_urls_in_text
 from memory_coauthor import review_item
-from memory_conflicts import HISTORICAL_STATUSES, active_canonical, conflict_groups, governing_rule
+from memory_conflicts import HISTORICAL_STATUSES, active_canonical, conflict_groups, governing_rule, topic_conflicts
 from memory_episodes import private_write, vault_lock
 from memory_metrics import analyze
 from memory_provenance import EVENT_REF, RootProvenance, normalize_ref
-from memory_review import active_pool, rank_candidates
-from memory_tiers import governance_pool, proposal_tier
+from memory_review import local_review_pool, proposal_pool, rank_similar
+from memory_tiers import governance_pool, proposal_risk, proposal_tier
+from memory_review_card import proposal_sections, replacement_refs
 from memory_trace import pack_records, references
 
 
@@ -159,8 +161,8 @@ def similar_memories(conn, mcp, note, active_paths, pools):
     agent = str(meta.get("proposed_by") or meta.get("captured_by") or "codex")
     key = (project, agent)
     if key not in pools:
-        pools[key] = [item for item in active_pool(conn, mcp, project, agent) if item["path"] in active_paths]
-    candidates = rank_candidates(conn, mcp, pools[key], [note.title, note.review_text], source=meta, limit=3)
+        pools[key] = [item for item in proposal_pool(conn, mcp, project, agent) if item["path"] in active_paths]
+    candidates = rank_similar(pools[key], {**meta, "id": note.id, "title": note.title, "body": note.review_text})
     return [{field: item[field] for field in ("id", "path", "type", "title")} for item in candidates]
 
 
@@ -1270,9 +1272,61 @@ def event_time(value):
     return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
 
 
+def project_snapshot(root, active, proposals):
+    reg = memory_projects.registry(root)
+    counts = Counter(row["project"] for row in active if row["layer"] == "personal" and row["project"])
+    pending = Counter(row["project"] for row in proposals)
+    drift = Counter(row["project"] for row in active if reg and row["project"] and row["project"] != "global"
+                    and row["project"].casefold() not in reg.aliases)
+    projects = []
+    if reg:
+        for entry in reg.document["projects"]:
+            name = entry["id"]
+            projects.append({
+                "id": name, "roots": entry["roots"], "aliases": entry.get("aliases", []),
+                "confirmed_by": entry["confirmed_by"], "confirmed_at": entry["confirmed_at"],
+                "active_count": counts[name], "proposal_count": pending[name],
+            })
+    return {
+        "configured": bool(reg), "auto_register": bool(reg and reg.automatic),
+        "ignored_roots": [str(path) for path in reg.ignored] if reg else [],
+        "projects": projects,
+        "unregistered_projects": [
+            {"project": name, "active_count": count} for name, count in sorted(drift.items())
+        ],
+    }
+
+
+def has_pointers(pack):
+    if references(pack.get("pack_reference_ids")):
+        return True
+    summary = pack.get("filtered_summary")
+    compacted = summary.get("budget_compacted_count") if isinstance(summary, dict) else None
+    if type(compacted) is int and compacted > 0:
+        return True
+    items = pack.get("delivery_items", pack.get("items"))
+    return isinstance(items, list) and any(
+        isinstance(item, dict) and item.get("render_kind") in ("compact", "reference", "pointer")
+        for item in items
+    )
+
+
 def recall_stats(root):
     counts, latest, agents, seen = Counter(), {}, Counter(), set()
+    summary = dict(total_packs=0, rules_blocked_count=0, pointer_packs_count=0, receipt_capable_count=0)
+    byte_total = measured = 0
     for pack in pack_records(root):
+        if (not pack.get("delegation_jti") and not pack.get("worker") and pack.get("entry_point") != "delegated"
+                and pack.get("tool", "context_pack") in ("context_pack", "memory.context_pack")):
+            summary["total_packs"] += 1
+            if pack.get("action") == "reload_required" or pack.get("rules_incomplete_reasons"):
+                summary["rules_blocked_count"] += 1
+            summary["pointer_packs_count"] += has_pointers(pack)
+            summary["receipt_capable_count"] += pack.get("receipt_capable") is True
+            size = pack.get("content_bytes")
+            if type(size) is int and size >= 0:
+                byte_total += size
+                measured += 1
         if pack["pack_id"] in seen:
             continue
         seen.add(pack["pack_id"])
@@ -1284,7 +1338,8 @@ def recall_stats(root):
             counts[ident] += 1
             if stamp is not None and (ident not in latest or stamp > latest[ident][0]):
                 latest[ident] = (stamp, timestamp)
-    return counts, {ident: timestamp for ident, (_, timestamp) in latest.items()}, agents
+    summary["avg_content_bytes"] = byte_total // measured if measured else None
+    return counts, {ident: timestamp for ident, (_, timestamp) in latest.items()}, agents, summary
 
 
 def timeline_data(mcp, rows_by_path, lineage):
@@ -1402,7 +1457,7 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root, *,
     active_rows = [rows_by_path[path] for path in sorted(active_paths & rows_by_path.keys())
                    if rows_by_path[path]["status"] == "active"]
     hygiene = active_hygiene(conn, mcp, (active_by_path[row["path"]] for row in active_rows), repo_root)
-    recalled, last_recalled, packs_by_agent = recall_stats(root)
+    recalled, last_recalled, packs_by_agent, pack_summary = recall_stats(root)
     active = [
         {**{field: row[field] for field in NOTE_FIELDS},
          **{field: row[field] for field in ("authority_level", "updated_at", "last_validated_at", "summary")},
@@ -1438,14 +1493,49 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root, *,
         notes_by_id[note.id].append(note)
 
     proposals = []
-    for note in pending_notes(notes, "proposals"):
-        entry = review_data(conn, mcp, note, rows_by_path, active_paths, pools)
+    pending = pending_notes(notes, "proposals")
+    pending_paths = {note.path.as_posix() for note in pending}
+    review_notes = {path: notes_by_path[path] for path in active_paths | pending_paths}
+    owner_pools = {}
+    peer_fields = ("id", "path", "type", "title")
+    for note in pending:
         meta = note.meta
+        path = note.path.as_posix()
+        agent = str(meta.get("proposed_by") or "codex")
+        if agent not in owner_pools:
+            visible = list(local_review_pool(conn, mcp, review_notes, agent))
+            owner_pools[agent] = ([card for card in visible if card["path"] in active_paths],
+                                  [card for card in visible if card["path"] in pending_paths])
+        active_pool, pending_pool = owner_pools[agent]
+        row = rows_by_path.get(path)
+        source = {**meta, "id": note.id, "path": path, "title": note.title, "body": note.review_text}
+        active_matches = []
+        pending_matches = []
+        if row is not None and row["sensitivity"] != "secret":
+            active_matches = rank_similar(active_pool, source, limit=None, include_subject=True, review=True)
+            pending_matches = rank_similar(pending_pool, source, include_subject=True, review=True, pending=True)
+        subject_conflicts = [{key: card[key] for key in peer_fields}
+                             for card in active_matches if card["relation"] == "possible_conflict"]
+        try:
+            peers = topic_conflicts(meta, tier_pool)
+        except ValueError:
+            peers = None
+        tier, risk_reasons = proposal_risk(conn, mcp, meta, note.review_text, tier_pool, conflicts=peers)
+        parts = proposal_sections(meta, note.body)
         proposals.append({
-            **entry, "proposal_key": note.path.stem,
+            "id": note.id, "path": path, "title": note.title, "type": meta.get("type") or "source",
+            "project": str(meta.get("project") or ""), "sensitivity": meta.get("sensitivity") or "confidential",
+            "summary": row["summary"] if row else "", "proposal_key": note.path.stem,
+            "similar": [{key: card[key] for key in peer_fields} for card in active_matches
+                        if {"content", "reference"}.intersection(card["signals"])],
+            "similar_pending": [{key: card[key] for key in peer_fields} for card in pending_matches],
+            "review_summary": (parts["summary"] or parts["detail"])[:700],
             "approval_target": approval_path(root, resolve_approval_target, note.path, meta),
-            "evidence": review_evidence(note, notes_by_path, notes_by_id, sources.get(entry["path"], {})),
-            "tier": proposal_tier(conn, mcp, meta, note.review_text, tier_pool),
+            "evidence": review_evidence(note, notes_by_path, notes_by_id, sources.get(path, {})),
+            "tier": tier, "risk_reasons": risk_reasons,
+            "topic_peers": [{field: peer[field] for field in NOTE_FIELDS}
+                            for peer in peers or () if peer["path"] in active_paths
+                            and peer["sensitivity"] != "secret"] + subject_conflicts,
             "authority_level": meta.get("authority_level") or meta.get("authority") or "trusted_source",
             "proposed_by": meta.get("proposed_by"), "created_at": meta.get("created_at"),
         })
@@ -1477,6 +1567,17 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root, *,
         ) if derived else build_conflicts())
     else:
         conflicts = conflicts_data(conn)
+    conflict_peers = defaultdict(set)
+    for group in conflicts:
+        active_group = {card["path"] for card in group["items"] if card.get("status") == "active"}
+        for card in group["items"]:
+            conflict_peers[card["path"]].update(active_group)
+    for proposal in proposals:
+        excluded = conflict_peers[proposal["path"]] | {peer["path"] for peer in proposal["topic_peers"]}
+        replacements = set(replacement_refs(notes_by_path[proposal["path"]].meta))
+        excluded.update(replacements)
+        proposal["similar"] = [peer for peer in proposal["similar"]
+                               if peer["path"] not in excluded and peer["id"] not in replacements][:3]
     tiers = Counter(item["tier"] for item in proposals)
     emergency = mcp.emergency_state()
     flagged = sum(item["flagged"] for item in active)
@@ -1497,7 +1598,10 @@ def data_snapshot(root, mcp, conn, notes, resolve_approval_target, repo_root, *,
             **({"conflicts_by_type": dict(Counter(item["type"] for item in conflicts))} if include_graph else {}),
         },
         "vault_status": vault_status, "overlay": overlay,
+        "project_registry": optional_web_section(
+            errors, "project_registry", None, lambda: project_snapshot(root, active, proposals)),
         "telemetry": {
+            "pack_summary": pack_summary,
             "packs_by_agent": dict(packs_by_agent),
             "source_notes": sum(note.path.parts[0] in {"captures", "sources"} for note in notes),
             "dashboard_updated_at": dashboard_updated_at,
@@ -1537,10 +1641,13 @@ def simulate_pack(mcp, args):
     request = {
         "agent": args.agent, "task": args.task, "project": args.project, "cwd": args.cwd,
         "budget_tokens": args.budget, "task_id": args.task_id, "explain": True, "record_log": False,
+        "strict_read": True,
     }
     if args.delegation_sensitivity is None:
-        return mcp.context_pack(request)
-    project = args.project or mcp.detect_project(args.cwd or "")
+        return mcp.context_pack(request, local_preview=True)
+    # Resolve aliases before comparing the preview claims with the normalized request.
+    request = memory_projects.normalize(mcp.ROOT, request, register=False)
+    project = mcp.read_scope(request)
     worker = "obsidian-preview"
     memory_delegation.validate_scope(worker, project or None, args.task_id)
     preview = {
@@ -1551,7 +1658,7 @@ def simulate_pack(mcp, args):
     # Bind local, request-scoped claims without signing or issuing a token.
     state = memory_delegation.active.set(preview)
     try:
-        return mcp.context_pack(request)
+        return mcp.context_pack(request, local_preview=True)
     finally:
         memory_delegation.active.reset(state)
 
@@ -1585,7 +1692,7 @@ def inspect_note(root, mcp, resolve_approval_target, id_or_path, *, repo=None):
                          for peer in group["items"] if peer["path"] != path]
             notes = vault_notes(root, mcp)
             lineage = lineage_data(mcp, notes)
-            recalled, last_recalled, _ = recall_stats(root)
+            recalled, last_recalled, _, _ = recall_stats(root)
             result = {
                 **{field: row[field] for field in NOTE_FIELDS}, "found": True, "status": row["status"],
                 "topic_key": evidence.get("topic_key"),

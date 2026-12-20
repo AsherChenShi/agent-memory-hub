@@ -4,7 +4,11 @@ param([switch]$LaunchOnly)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $Repository = 'https://github.com/AsherChenShi/agent-memory-hub'
+# Keep the original fallback for callers importing the installer functions.
 $Version = 'v0.3.0'
+if ($MyInvocation.InvocationName -ne '.') {
+    $Version = 'v1.2.0'
+}
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 
 function Invoke-NativeQuiet {
@@ -88,7 +92,7 @@ function Initialize-Hub {
     param([string]$Target, [string]$Python)
     $sourceScript = Join-Path $Target 'scripts/install-windows.ps1'
     if (!(Test-Path -LiteralPath $sourceScript -PathType Leaf)) {
-        throw '下载的源码版本缺少 Windows 支持。请检查 GitHub Release v0.3.0 的源码资产。'
+        throw "下载的源码版本缺少 Windows 支持。请检查 GitHub Release $Version 的源码资产。"
     }
     Invoke-HubPython $Python (Join-Path $Target 'scripts/initialize_layout.py')
     Invoke-HubPython $Python (Join-Path $Target 'bin/agent-memory-mcp') @('index')

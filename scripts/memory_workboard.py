@@ -135,11 +135,16 @@ def post(root, mcp, agent, task_id, note, sensitivity=None, ttl_hours=DEFAULT_TT
     return entry
 
 
-def read(root, mcp, agent, task_id, *, now=None, prune=True):
+def read(root, mcp, agent, task_id, *, now=None, prune=True, project=None):
     _agent_policy(mcp, agent)
     path = _task_path(root, task_id)
     with vault_lock(root) if prune else nullcontext():
         entries, _ = _active_entries(path, now if now is not None else _now(), prune=prune)
+    if project is not None:
+        scoped = [entry for entry in entries if not entry.get("project") or entry["project"] == project]
+        if entries and not scoped:
+            raise PermissionError("task outside project scope")
+        entries = scoped
     visible = []
     denied_count = 0
     for entry in entries:

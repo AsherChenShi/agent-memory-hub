@@ -53,7 +53,8 @@ class AnchorsFeedbackTests(unittest.TestCase):
             columns = [row[1] for row in conn.execute("PRAGMA table_info(memories)")]
             self.assertEqual(columns, [
                 "id", "path", "title", "type", "status", "scope", "project", "sensitivity", "authority_level",
-                "source_trust", "agent_visibility", "summary", "body", "updated_at", "last_validated_at", "evidence_meta",
+                "source_trust", "agent_visibility", "summary", "body", "updated_at", "summary_complete",
+                "authored_body", "delivery_key", "last_validated_at", "evidence_meta",
             ])
             expected = {
                 "inline": {"anchors": ["src/module.py", "tests/test_module.py"], "evidence_refs": ["fixture:1"]},

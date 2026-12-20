@@ -10,6 +10,7 @@
 require "json"
 require "open3"
 require "fileutils"
+require "tmpdir"
 
 ROOT = File.expand_path("..", __dir__)
 MCP = File.join(ROOT, "bin", "agent-memory-mcp")
@@ -53,19 +54,29 @@ check("lint-policies passes on valid policies") do
 end
 
 check("broken policy is fail-closed (POLICY_LOAD_FAILED)") do
-  target = File.join(ROOT, "policies", "agent-permissions.yaml")
-  backup = "#{target}.safetybak"
-  FileUtils.cp(target, backup)
-  begin
-    File.write(target, ": : not valid yaml : [\n  unbalanced")
-    out, _err, status = run_soft("python3", MCP, "lint-policies")
+  # Other readers can run at the same time. Corrupt only the disposable copy.
+  source = File.join(ROOT, "policies", "agent-permissions.yaml")
+  before = File.stat(source)
+  Dir.mktmpdir("amh-policy-check") do |root|
+    %w[bin scripts policies].each { |sub| Dir.mkdir(File.join(root, sub)) }
+    probe = File.join(root, "bin", "agent-memory-mcp")
+    FileUtils.cp(MCP, probe)
+    %w[scripts/*.py policies/*.yaml].each do |pattern|
+      Dir.glob(File.join(ROOT, pattern)).each do |path|
+        FileUtils.cp(path, File.join(root, File.basename(File.dirname(path))))
+      end
+    end
+    valid, _err, status = run_soft("python3", "-B", probe, "lint-policies")
+    assert(status.success? && JSON.parse(valid)["ok"], "isolated valid policies failed")
+    File.write(File.join(root, "policies", "agent-permissions.yaml"), ": : not valid yaml : [\n  unbalanced")
+    out, _err, status = run_soft("python3", "-B", probe, "lint-policies")
     data = JSON.parse(out) rescue { "ok" => nil }
     assert(!status.success?, "broken policy should exit non-zero")
     assert(data["code"] == "POLICY_LOAD_FAILED" || data["ok"] == false,
            "expected POLICY_LOAD_FAILED, got #{out}")
-  ensure
-    FileUtils.mv(backup, target)
   end
+  after = File.stat(source)
+  assert(before.ino == after.ino && before.ctime == after.ctime, "shared policy changed during fault injection")
 end
 
 check("authorize() is fail-closed on exception") do

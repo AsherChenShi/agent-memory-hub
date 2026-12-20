@@ -72,6 +72,9 @@ ASSIGN_VALUE_RE = re.compile(
     re.VERBOSE,
 )
 
+# Only complete timestamped references, never arbitrary prefix matches or bearer tickets.
+AMH_REFERENCE = re.compile(r"(?:prop|src|pack|rc)_[0-9]{8}T[0-9]{6}_[0-9a-f]{8,32}")
+
 # High-entropy candidates: long contiguous base64/hex
 HIGH_ENTROPY_CANDIDATE = re.compile(r"[A-Za-z0-9+/=_\-]{24,}")
 ENTROPY_THRESHOLD = 4.5
@@ -156,7 +159,7 @@ def scan_text(text: str, source: str = "<text>", *, include_entropy: bool = True
             continue
         for m in ASSIGN_VALUE_RE.finditer(line):
             value = m.group(2)
-            if is_allowlisted(value):
+            if AMH_REFERENCE.fullmatch(value) or is_allowlisted(value):
                 continue
             if shannon_entropy(value) < 3.5:
                 continue  # likely a placeholder/word

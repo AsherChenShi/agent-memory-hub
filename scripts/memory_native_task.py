@@ -17,8 +17,10 @@ REFINEMENT_INSTRUCTIONS = (
 )
 
 
-def _assert_remote(root,mcp,run_id,*,agent=None,check_live=True):
+def _assert_remote(root,mcp,run_id,*,project=None,agent=None,check_live=True):
     directory,status,snapshot=dream.read_run(root,run_id)
+    if project is not None and (not project or snapshot["project"] != project):
+        raise PermissionError("run outside project scope")
     if agent is not None:
         agents=mcp.load_policy().get('agents',{})
         if resolve_agent(agents,snapshot['agent']) != agent:
@@ -27,6 +29,24 @@ def _assert_remote(root,mcp,run_id,*,agent=None,check_live=True):
         dream.assert_live(root,mcp,snapshot)
     authorize_remote(mcp,snapshot,load_config(root,mcp))
     return directory,status,snapshot
+
+
+def groups(events):
+    """Keep interleaved call/result ranges atomic. Defer incomplete calls."""
+    pending, batch = set(), []
+    for event in events:
+        batch.append(event)
+        if event['kind'] == 'tool_call':
+            pending.add(event.get('tool_call_id'))
+        if event['kind'] == 'tool_result':
+            pending.discard(event.get('tool_call_id'))
+        if not pending:
+            yield batch
+            batch = []
+
+
+def token(event):
+    return event['session_id'], event['event_id'], fingerprints([event])[event['session_id']]
 
 
 def next_job(root,mcp,project=None,agent='codex'):
@@ -45,6 +65,7 @@ def next_job(root,mcp,project=None,agent='codex'):
             status=json.loads(path.read_text(encoding="utf-8"))
             if status.get('agent')==agent and not status.get('case_keys'):
                 runs.append((path.parent.name,status))
+        deferred = 0
         for name in projects:
             all_events=read_events(root,name,include_harvest=False)
             grouped={}
@@ -61,34 +82,40 @@ def next_job(root,mcp,project=None,agent='codex'):
                 if status.get('state')=='analyzed':
                     _,_,snapshot=dream.read_run(root,run_id)
                     dream.show(root,run_id)
-                    seen.update(fingerprints(snapshot['events']).items())
+                    seen.update(map(token, snapshot['events']))
                 elif status.get('state')=='prepared':
                     pending_runs.append(run_id)
-            current=fingerprints([event for rows in eligible.values() for event in rows])
-            pending=[sid for sid,value in current.items() if (sid,value) not in seen]
+            batches = [group for rows in eligible.values() for group in groups(rows)
+                       if any(token(e) not in seen for e in group)]
+            pending = {token(e) for batch in batches for e in batch}
             if not pending:
                 continue
             for run_id in sorted(pending_runs):
                 try:
                     _,_,snapshot=_assert_remote(root,mcp,run_id)
-                    if all(sid in pending and current[sid]==value for sid,value in fingerprints(snapshot['events']).items()):
+                    if set(map(token, snapshot['events'])) <= pending:
                         return _offer(root,run_id)
                 except (ValueError,PermissionError,KeyError,FileNotFoundError):
-                    # A changed source needs a fresh snapshot, never a forced edit.
                     continue
-            # Try progressively smaller complete batches. Never split an event
-            # or a tool-result pair to fit a context window.
-            batch=pending[:5]
-            while batch:
-                try:
-                    result=dream.prepare(root,mcp,name,agent,max_bytes=config['max_input_bytes'],sessions=batch,
-                                         remote_sensitivities=config['remote_allowed_sensitivities'])
-                    _assert_remote(root,mcp,result['run_id'])
-                    return _offer(root,result['run_id'])
-                except ValueError as error:
-                    if 'byte budget' not in str(error) or len(batch)==1:
-                        raise
-                    batch=batch[:-1]
+            while batches:
+                size = min(100, len(batches))
+                while size:
+                    rows = [event for group in batches[:size] for event in group]
+                    keys = {(e['session_id'], e['event_id']) for e in rows}
+                    try:
+                        result=dream.prepare(root,mcp,name,agent,max_bytes=config['max_input_bytes'],
+                                             sessions={sid for sid, _ in keys}, event_keys=keys,
+                                             remote_sensitivities=config['remote_allowed_sensitivities'])
+                        _assert_remote(root,mcp,result['run_id'])
+                        return _offer(root,result['run_id'])
+                    except ValueError as error:
+                        if 'byte budget' not in str(error):
+                            raise
+                        size //= 2
+                deferred += 1
+                batches.pop(0)
+        if deferred:
+            return {'state':'deferred','oversize_groups':deferred,'eligible_jobs':0}
         return {'state':'unchanged','eligible_jobs':0}
 
 
@@ -103,9 +130,9 @@ def _offer(root,run_id):
             **({'refinement_instructions': REFINEMENT_INSTRUCTIONS} if can_refine else {})}
 
 
-def read_page(root,mcp,run_id,cursor=0,limit=3000,input_hash=None,*,agent=None):
+def read_page(root,mcp,run_id,cursor=0,limit=3000,input_hash=None,*,project=None,agent=None):
     mcp.require_agent_access()
-    directory,status,snapshot=_assert_remote(root,mcp,run_id,agent=agent)
+    directory,status,snapshot=_assert_remote(root,mcp,run_id,project=project,agent=agent)
     if input_hash is not None and input_hash != status['input_hash']:
         raise ValueError('input snapshot changed; restart reading at cursor zero')
     text=dream.snapshot_text(directory,status)
@@ -136,13 +163,13 @@ def _search_phrases(queries):
     return list(dict.fromkeys(terms))
 
 
-def refine(root, mcp, run_id, input_hash, queries, *, agent=None):
+def refine(root, mcp, run_id, input_hash, queries, *, project=None, agent=None):
     """Retrieve additional authorized candidates for one prepared run."""
     mcp.require_agent_access(write=True)
     phrases = _search_phrases(queries)
     query_hash = digest(json.dumps(phrases, ensure_ascii=False))
     with vault_lock(root):
-        directory, status, snapshot = _assert_remote(root, mcp, run_id, agent=agent)
+        directory, status, snapshot = _assert_remote(root, mcp, run_id, project=project, agent=agent)
         if status['state'] != 'prepared':
             raise ValueError('only a prepared run can be refined')
         previous = status.get('refinement')
@@ -185,12 +212,12 @@ def refine(root, mcp, run_id, input_hash, queries, *, agent=None):
         return {'run_id': run_id, 'input_hash': status['input_hash'], 'added': added, 'duplicate': False}
 
 
-def submit(root,mcp,run_id,input_hash,response,*,agent=None):
+def submit(root,mcp,run_id,input_hash,response,*,project=None,agent=None):
     with vault_lock(root):
         from memory_changes import recover
         recover(root)
         mcp.require_agent_access(write=True)
-        directory,status,snapshot=_assert_remote(root,mcp,run_id,agent=agent,check_live=False)
+        directory,status,snapshot=_assert_remote(root,mcp,run_id,project=project,agent=agent,check_live=False)
         if input_hash!=status['input_hash']:
             raise ValueError('response does not match the selected input snapshot')
         plan=dream.validate(snapshot,response,root=root,mcp=mcp,deduplicate=True)

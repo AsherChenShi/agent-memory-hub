@@ -34,7 +34,7 @@ URL = "https://github.com/AsherChenShi/agent-memory-hub.git"
 MARKER = ".amh-install"
 SOURCE_DIRS = ("agents", "bin", "docs", "exports", "gateway", "integrations", "packs",
                "policies", "scripts", "secrets", "web")
-ROOT_FILES = (".gitignore", "AGENTS.md", "LICENSE", "LICENSE-COMMERCIAL.md",
+ROOT_FILES = ("VERSION", ".gitignore", "AGENTS.md", "LICENSE", "LICENSE-COMMERCIAL.md",
               "README.md", "README.zh-CN.md", "install.sh")
 
 

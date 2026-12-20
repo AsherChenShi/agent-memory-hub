@@ -283,6 +283,7 @@ remote_allowed_sensitivities: [public, project-public]
         result = self.mutate("update", "merge", opened, {"body": authored, "title": "Merge rewrite"})
         result = self.mutate("update", "merge", result, {"body": authored})
         self.assertEqual(authored, result["draft"]["body"])
+        self.assertEqual(2, len(list((self.root / "inbox/transactions").glob("coauthor-update-*.json"))))
         meta, body = self.m.split_frontmatter(note.read_text(encoding="utf-8"))
         meta["retained_memory"] = json.dumps({"id": "previous", "path": "wiki/nodes/previous.md"})
         meta["change_plan"] = json.dumps({"operation": "supersede", "targets": {}})

@@ -14,6 +14,7 @@ import unicodedata
 
 from memory_episodes import LEVELS, clean_content, digest, identifier, safe_path
 from memory_security import high_authority
+from memory_similarity import ContentSimilarity, cleaned_text, compatible_projects, content_parts
 
 
 TOPIC_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_:./-]{0,127}"
@@ -483,7 +484,6 @@ def conflict_groups(active, project=None):
 
 DISMISSALS = "indexes/conflict-dismissals.json"
 GOVERNANCE_TYPES = ("policy_conflict", "stale_fact", "active_overlap", "inbox_redundant")
-FOOTER = re.compile(r"^## (?:Evidence|Lineage|Provenance|Review(?: Status)?|Rejection)\s*$", re.M)
 TERMS = re.compile(r"[a-z][a-z0-9+-]*|[\u3400-\u9fff]+")
 URL_OR_LINK = re.compile(r"https?://[^\s)\]>]+|\[[^\]]+\]\([^)]+\)|`[^\n`]*[/\\][^\n`]*`", re.I)
 VERSION = re.compile(r"\b\d+\.\d+(?:\.\d+)?\b")
@@ -511,10 +511,6 @@ def normalized_title(value):
     return re.sub(r"[^\w]+", "", unicodedata.normalize("NFKC", value).casefold())
 
 
-def substantive_text(body):
-    return FOOTER.split(body, maxsplit=1)[0].strip()
-
-
 def _terms(text):
     result = set()
     text = URL_OR_LINK.sub("", text)
@@ -531,8 +527,9 @@ def _coverage(left, right):
     return len(left & right) / max(1, min(len(left), len(right)))
 
 
-def _sentences(item):
-    text = item["title"] + "\n" + substantive_text(item["body"])
+def _sentences(item, *, keep_refs=False):
+    title = item["title"]
+    text = title + "\n" + cleaned_text(item["body"], title, keep_refs=keep_refs, ident=item.get("id"))
     return list(dict.fromkeys(line.strip(" -#*\t") for line in re.split(r"[\n。；!?]+", text)
                               if 8 <= len(line.strip()) <= 550))
 
@@ -595,7 +592,7 @@ def _opposing_statements(left, right, left_lines, right_lines):
     for old, new in ((left, right), (right, left)):
         newer = (new.get("created_at") or "") > (old.get("created_at") or "")
         same_subject = _title_phrases(old["title"]) & _title_phrases(new["title"])
-        for line in _sentences(new):
+        for line in _sentences(new, keep_refs=True):
             if ((old["id"] in line and REVISION_CUE.search(line))
                     or (newer and same_subject and OLD_RULE_CUE.search(line))):
                 return [line if item is new else old["title"] for item in (left, right)]
@@ -663,14 +660,18 @@ def governance_groups(root, items, similarity, *, exact_groups=None, web_approva
             note, sentence = fact
             groups.append(review_group("stale_fact", [item], note, excerpts=[(item["id"], sentence)]))
 
-    summaries = {item["path"]: _terms(item["summary"] or substantive_text(item["body"])[:1000])
-                 for item in items}
+    contents = {item["path"]: content_parts(item) for item in items}
+    content_similarity = ContentSimilarity(items)
+    summaries = {path: _terms(body[:1000]) for path, (_, body) in contents.items()}
     titles = {item["path"]: _terms(item["title"]) for item in items}
     phrases = {item["path"]: _title_phrases(item["title"]) for item in items}
     lines = {item["path"]: [(line, _terms(line)) for line in _sentences(item)] for item in items}
+    linked_sentences = {item["path"]: _sentences(item, keep_refs=True) for item in wiki}
     for left, right in combinations(wiki, 2):
         a, b = left["path"], right["path"]
         if frozenset((a, b)) in exact or _relation(left, right):
+            continue
+        if not compatible_projects(left, right) or not content_similarity.score(a, b):
             continue
         score = similarity(a, b)
         if score is None or score < .90:
@@ -702,10 +703,13 @@ def governance_groups(root, items, similarity, *, exact_groups=None, web_approva
         matches = []
         for other in wiki:
             a, b = proposal["path"], other["path"]
-            score = similarity(a, b)
             declared = proposal["id"] in other.get("supersedes", ()) or any(
                 proposal["id"] in line and re.search(r"取代|替代|替换|覆盖|supersedes|replaces", line, re.I)
-                for line in _sentences(other))
+                for line in linked_sentences[b])
+            related = compatible_projects(proposal, other) and content_similarity.score(a, b)
+            if not declared and not related:
+                continue
+            score = similarity(a, b) if related else None
             same_title = normalized_title(proposal["title"]) == normalized_title(other["title"])
             aligned = bool(phrases[a] & phrases[b]) and _aligned_excerpt(lines[a], lines[b])[0] >= 1.5
             if declared or (score is not None and score >= .92 and (same_title or aligned)):
@@ -719,16 +723,19 @@ def governance_groups(root, items, similarity, *, exact_groups=None, web_approva
     captures = [item for item in items if item["path"].startswith("inbox/needs-review/")]
     for left, right in combinations(captures, 2):
         a, b = left["path"], right["path"]
+        if not compatible_projects(left, right):
+            continue
         left_versions, right_versions = (set(VERSION.findall(item["title"])) for item in (left, right))
         if left_versions and right_versions and left_versions.isdisjoint(right_versions):
             continue
-        score = similarity(a, b)
-        left_core, right_core = (substantive_text(item["body"]) for item in (left, right))
+        left_core, right_core = contents[a][1], contents[b][1]
         left_terms, right_terms = _terms(left_core), _terms(right_core)
         substantial = min(len(left_terms - {"summary", "key", "points", "knowledge", "node"}),
                           len(right_terms - {"summary", "key", "points", "knowledge", "node"})) >= 8
-        if (left_core and left_core == right_core
-                or substantial and score is not None and score >= .93 and _coverage(left_terms, right_terms) >= .62):
+        if not substantial:
+            continue
+        score = similarity(a, b) if content_similarity.score(a, b) else None
+        if left_core == right_core or (score is not None and score >= .93 and _coverage(left_terms, right_terms) >= .62):
             groups.append(review_group("inbox_redundant", [left, right], "采集内容存在重复，请核对各条保留的来源和细节。",
                                        similarity=score))
     ignored = dismissals(root)
@@ -826,7 +833,7 @@ def _den_overlap(left, right):
 
 
 def _den_objects_conflict(left, right):
-    from memory_den_claims import MULTI_VALUE, normalize_label
+    from memory_den_claims import MULTI_VALUE, compare_admin_regions, normalize_label
 
     a, b = (_den_json(row["object_json"], row["object_json"]) for row in (left, right))
     if a is None or b is None:
@@ -839,6 +846,8 @@ def _den_objects_conflict(left, right):
         exclusive = a.get("exclusive", exclusive) and b.get("exclusive", exclusive)
         a, b = (value.get("value", value) for value in (a, b))
     if isinstance(a, str) and isinstance(b, str):
+        if left["predicate_key"] == "location" and compare_admin_regions(a, b) == "same":
+            return left["polarity"] != right["polarity"]
         if a[:4].isdigit() and b[:4].isdigit() and (
                 a.startswith(b + "-") or b.startswith(a + "-")):
             return False  # Compatible year and more precise date.
@@ -891,6 +900,17 @@ def _den_explained(left, right, supports, edges, revisions):
     return any((x, y) in revisions or (y, x) in revisions for x in supports[a][0] for y in supports[b][0])
 
 
+def _revision_pairs(prior):
+    """Only traverse the authorized subgraph, including visible indirect revisions."""
+    for sid in prior:
+        parent = prior[sid]
+        visited = {sid}
+        while parent in prior and parent not in visited:
+            yield sid, parent
+            visited.add(parent)
+            parent = prior[parent]
+
+
 def find_claim_conflicts(conn, *, project, visible_claim_ids, as_of=None, nli=None):
     """Detect conflicts and homonyms inside an already authorized claim set."""
     import memory_den as den
@@ -938,48 +958,20 @@ def find_claim_conflicts(conn, *, project, visible_claim_ids, as_of=None, nli=No
         SELECT src_kind, src_id, dst_kind, dst_id, span_id FROM den_relations
         WHERE project = ? AND predicate IN ('supersedes', 'exception_to')""", (project,)) if span_id in visible_spans]
     visible_sources = set().union(*(supports[cid][0] for cid in claims))
-    revisions = {(sid, prior) for sid, prior in conn.execute(
+    revisions = set(_revision_pairs({sid: prior for sid, prior in conn.execute(
         "SELECT source_id, supersedes_source_id FROM den_sources WHERE project = ?", (project,))
-                 if sid in visible_sources and prior in visible_sources}
+                 if sid in visible_sources}))
     contested = []
-    seen_pairs = set()
     for peers in by_slot.values():
         for left, right in combinations(peers, 2):
             if not (_den_overlap(left, right) and _den_conditions(left["scope_condition"], right["scope_condition"])
                     and _den_objects_conflict(left, right) and not _den_explained(left, right, supports, edges, revisions)):
                 continue
             pair = sorted([left["claim_id"], right["claim_id"]])
-            seen_pairs.add(tuple(pair))
             contested.append({"kind": "contested", "claim_ids": pair, "method": "slot",
                               "source_ids": sorted(supports[pair[0]][0] | supports[pair[1]][0])})
-    if nli is not None and nli.available():
-        nli_candidates = []
-        for entity_claims in by_entity.values():
-            rows = [claims[cid] for cid in entity_claims]
-            for left, right in combinations(rows, 2):
-                pair = tuple(sorted([left["claim_id"], right["claim_id"]]))
-                if pair in seen_pairs:
-                    continue
-                if left["statement"].strip().casefold() == right["statement"].strip().casefold():
-                    continue
-                if not (_den_overlap(left, right) and _den_conditions(left["scope_condition"], right["scope_condition"])
-                        and not _den_explained(left, right, supports, edges, revisions)):
-                    continue
-                nli_candidates.append((pair, left["statement"], right["statement"]))
-        if nli_candidates:
-            scored = nli.score_contradiction_pairs([(a, b) for _, a, b in nli_candidates])
-            if scored is not None:
-                for (pair, _, _), score in zip(nli_candidates, scored):
-                    if score["contradiction"] >= 0.72 and score["entailment"] <= 0.25:
-                        seen_pairs.add(pair)
-                        contested.append({
-                            "kind": "contested",
-                            "claim_ids": list(pair),
-                            "method": "nli_claim",
-                            "contradiction_score": round(score["contradiction"], 4),
-                            "entailment_score": round(score["entailment"], 4),
-                            "source_ids": sorted(supports[pair[0]][0] | supports[pair[1]][0]),
-                        })
+    # NLI is reserved for unstructured excerpts. All selected facts above have
+    # typed objects; cross-predicate comparisons cannot override that contract.
     if not day:
         conn.executemany("INSERT OR IGNORE INTO den_homonyms VALUES (?, ?, ?)",
                          ((project, *decision["entity_ids"]) for decision in homonyms))
@@ -988,50 +980,70 @@ def find_claim_conflicts(conn, *, project, visible_claim_ids, as_of=None, nli=No
     return {"contested": contested, "ambiguous_homonym": homonyms}
 
 
-def _split_sentences(text):
-    parts = [part.strip() for part in re.split(r"(?<=[.!?。！？])\s+|\n+", text or "") if part.strip()]
-    return parts or ([text.strip()] if (text or "").strip() else [])
+def _masked_rows(rows, masks):
+    """Preserve the character coordinates of surviving evidence after masking."""
+    result = []
+    for row in rows:
+        text = row["text"]
+        if cuts := masks.get(row["span_id"]):
+            chars = list(text)
+            for start, end in cuts:
+                if 0 <= start < end <= len(chars):
+                    chars[start:end] = "\n" + " " * (end - start - 1)
+            text = "".join(chars)
+        if text.strip():
+            result.append(dict(row, text=text))
+    return result
 
 
-def _focus_snippet(text, query=None, max_chars=420, max_sentences=2):
-    cleaned = " ".join((text or "").split())
-    if not cleaned:
-        return ""
-    if len(cleaned) <= max_chars and not query:
-        return cleaned
-    sentences = _split_sentences(text)
-    if not sentences:
-        return cleaned[:max_chars]
-    if not query:
-        out = " ".join(sentences[:max_sentences])
-        return out[:max_chars]
-    q_words = set(content_words(query))
-    if not q_words:
-        return " ".join(sentences[:max_sentences])[:max_chars]
-    scored = []
-    for idx, sent in enumerate(sentences):
-        s_words = set(content_words(sent))
-        overlap = len(q_words & s_words)
-        scored.append((overlap, -idx, idx, sent))
-    scored.sort(reverse=True)
-    chosen = sorted(scored[:max_sentences], key=lambda item: item[2])
-    snippet = " ".join(item[3] for item in chosen)
-    return snippet[:max_chars]
+def _focus_window(text, terms, max_chars=220):
+    """Return a literal quote and its unmodified span-relative start."""
+    best, score = ("", 0), -1
+    for match in re.finditer(r".+?(?:[。！？\n]|[.!?](?=\s|$)|$)", text):
+        sentence = match[0].strip()
+        if not sentence:
+            continue
+        overlap = len(terms & set(content_words(sentence)))
+        if overlap > score:
+            best = (sentence[:max_chars], match.start() + match[0].find(sentence))
+            score = overlap
+    return best
 
 
 def _era_fingerprint(text):
-    """Extract birth/death lifespan or explicit lifespan-range years to separate homonyms from different eras."""
-    years = set()
-    for match in re.finditer(r"\(\s*(?:born\s+|b\.\s*)?(1[4-9]\d{2}|20[0-2]\d)\s*[–—-]\s*(1[4-9]\d{2}|20[0-2]\d)\s*\)", text or "", re.IGNORECASE):
-        years.add(int(match.group(1)))
-        years.add(int(match.group(2)))
-    for match in re.finditer(r"\b(?:born|died)\s+(?:on\s+|in\s+)?(?:[A-Za-z]+\s+\d{1,2},?\s+|(?:\d{1,2}\s+[A-Za-z]+\s+))?(1[4-9]\d{2}|20[0-2]\d)\b", text or "", re.IGNORECASE):
-        years.add(int(match.group(1)))
-    return years
+    """Extract birth/death lifespan years to separate homonyms from different eras."""
+    births, deaths = set(), set()
+    for match in re.finditer(
+        r"\(\s*(?:[^()]{0,32}?)?\b(1[4-9]\d{2}|20[0-2]\d)\s*[–—-]\s*(?:[^()]{0,25}?)?\b(1[4-9]\d{2}|20[0-2]\d)\s*\)",
+        text or "", re.IGNORECASE,
+    ):
+        b, d = int(match.group(1)), int(match.group(2))
+        if b <= d:
+            births.add(b)
+            deaths.add(d)
+    for match in re.finditer(
+        r"\b(?:born|date of birth)\s*(?:on\s+|in\s+|[:=]\s*)?(?:[A-Za-z]+\s+\d{1,2},?\s+|(?:\d{1,2}\s+[A-Za-z]+\s+))?(1[4-9]\d{2}|20[0-2]\d)\b",
+        text or "", re.IGNORECASE,
+    ):
+        births.add(int(match.group(1)))
+    for match in re.finditer(
+        r"\b(?:died|date of death)\s*(?:on\s+|in\s+|[:=]\s*)?(?:[A-Za-z]+\s+\d{1,2},?\s+|(?:\d{1,2}\s+[A-Za-z]+\s+))?(1[4-9]\d{2}|20[0-2]\d)\b",
+        text or "", re.IGNORECASE,
+    ):
+        deaths.add(int(match.group(1)))
+    return {"births": births, "deaths": deaths, "all": births | deaths}
 
 
-def _incompatible_eras(left_years, right_years, *, query=None):
-    """Flag different-era homonyms only when the question itself is NOT asking for a birth/death year."""
+def _incompatible_eras(left_era, right_era, *, query=None, predicates=()):
+    """Separate different-era homonyms without using the queried answer date itself."""
+    predicates = set(predicates or ())
+    if predicates == {"death_date"}:
+        lb, rb = left_era["births"], right_era["births"]
+        return bool(lb and rb and not (lb & rb) and abs(min(lb) - min(rb)) >= 20 and abs(max(lb) - max(rb)) >= 20)
+    if predicates == {"birth_date"}:
+        ld, rd = left_era["deaths"], right_era["deaths"]
+        return bool(ld and rd and not (ld & rd) and abs(min(ld) - min(rd)) >= 20 and abs(max(ld) - max(rd)) >= 20)
+    left_years, right_years = left_era["all"], right_era["all"]
     if not left_years or not right_years or (left_years & right_years):
         return False
     if query and re.search(r"\b(?:when|year|born|die|died|birth|death|built|founded|incorporated)\b", query, re.IGNORECASE):
@@ -1053,6 +1065,9 @@ def _text_qualifiers(text):
         if name not in {"the", "university", "state", "city", "town", "county", "province", "republic", "united"}:
             qualifiers[f"of:{name}"].add(place)
     for match in re.finditer(r"\b(\d+(?:st|nd|rd|th))\s+(Viscount|Baron|Earl|Duke|Marquess|Pope|King)\b", text or "", re.IGNORECASE):
+        prefix = (text or "")[max(0, match.start() - 48):match.start()]
+        if re.search(r"\b(?:follows|followed by|preceded by|succeeded by|son of|father of|brother of)\b", prefix, re.IGNORECASE):
+            continue
         qualifiers[f"ord:{match.group(2).casefold()}"].add(match.group(1).casefold())
     return qualifiers
 
@@ -1061,7 +1076,7 @@ def _geo_kinds(text):
     lower = (text or "").casefold()
     kinds = set()
     for kind in ("village", "township", "province", "county", "municipality", "commune", "borough"):
-        if re.search(rf"\bis a(?:n)?\s+(?:civil\s+|unincorporated\s+|incorporated\s+)?{kind}\b", lower):
+        if re.search(rf"\b(?:is a(?:n)?\s+(?:civil\s+|unincorporated\s+|incorporated\s+)?|as a(?:n)?\s+|this\s+){kind}\b", lower):
             kinds.add(kind)
     return kinds
 
@@ -1078,8 +1093,8 @@ def find_nli_span_conflicts(
     *,
     project,
     visible_source_ids=None,
-    query=None,
-    homonym_source_pairs=(),
+    query=None, model_version=None, dimensions=None,
+    homonym_source_pairs=(), excluded_windows=None, typed_predicates=(),
     revisions=(),
     nli=None,
     max_pairs=32,
@@ -1088,27 +1103,33 @@ def find_nli_span_conflicts(
     contradiction_threshold=0.90,
     min_bidirectional_contradiction=0.45,
     entailment_cap=0.12,
+    diagnostics=None,
 ):
     """Two-stage conflict detection: graph/E5 candidate pruning -> bidirectional ONNX NLI."""
     import memory_den as den
     import memory_embeddings as embeddings
-    from memory_den_query import _records
+    from memory_den_query import _records, fact_predicates
+    import memory_disputes as review
 
+    if diagnostics is not None:
+        diagnostics.update(model="unavailable", scored_windows=0, omitted_windows=0)
     if nli is None or not nli.available():
         return []
+    if diagnostics is not None:
+        diagnostics["model"] = "available"
     den.project_name(project)
     if visible_source_ids is not None:
         source_ids = sorted(set(visible_source_ids))
         if len(source_ids) < 2:
             return []
         span_rows = _records(conn, """
-            SELECT s.span_id, s.source_id, s.seq_no, s.text, d.supersedes_source_id
+            SELECT s.span_id, s.source_id, s.seq_no, s.text, d.supersedes_source_id, d.visibility
             FROM evidence_spans s JOIN den_sources d USING(source_id)
             WHERE s.project = ? AND s.source_id IN (SELECT value FROM json_each(?)) AND s.text <> ''
             ORDER BY s.source_id, s.seq_no""", (project, den.json_text(source_ids)))
     else:
         span_rows = _records(conn, """
-            SELECT s.span_id, s.source_id, s.seq_no, s.text, d.supersedes_source_id
+            SELECT s.span_id, s.source_id, s.seq_no, s.text, d.supersedes_source_id, d.visibility
             FROM evidence_spans s JOIN den_sources d USING(source_id)
             WHERE s.project = ? AND s.text <> ''
             ORDER BY s.source_id, s.seq_no""", (project,))
@@ -1117,30 +1138,19 @@ def find_nli_span_conflicts(
 
     by_source = defaultdict(list)
     rev_pairs = {tuple(sorted(pair)) for pair in revisions if len(pair) == 2}
+    prior = {row["source_id"]: row["supersedes_source_id"] for row in span_rows}
+    rev_pairs.update(tuple(sorted(pair)) for pair in _revision_pairs(prior))
     for row in span_rows:
         by_source[row["source_id"]].append(row)
-        if row["supersedes_source_id"]:
-            rev_pairs.add(tuple(sorted((row["source_id"], row["supersedes_source_id"]))))
     if len(by_source) < 2:
         return []
 
     homonym_pairs = {tuple(sorted(pair)) for pair in homonym_source_pairs if len(pair) == 2}
-    # Pull persisted homonyms from den_homonyms -> source_ids via den_claim_spans.
-    entity_sources = defaultdict(set)
-    for eid, sid in conn.execute("""
-        SELECT DISTINCT c.subject_entity_id, s.source_id
-        FROM memory_claims c JOIN den_claim_spans p USING(claim_id)
-        JOIN evidence_spans s USING(span_id)
-        WHERE c.project = ? AND c.subject_entity_id IS NOT NULL""", (project,)):
-        if sid in by_source:
-            entity_sources[eid].add(sid)
-    for left_eid, right_eid in conn.execute(
-        "SELECT left_entity_id, right_entity_id FROM den_homonyms WHERE project = ?", (project,)
-    ):
-        for a in entity_sources[left_eid]:
-            for b in entity_sources[right_eid]:
-                if a != b:
-                    homonym_pairs.add(tuple(sorted((a, b))))
+    # Do not expand persisted entity-level homonyms into whole-document exclusions.
+    # Authorized query callers provide exact claim ranges keyed by opposing source.
+    excluded = defaultdict(lambda: defaultdict(set))
+    for (span, against), cuts in (excluded_windows or {}).items():
+        excluded[against][span].update(cuts)
 
     # Load span embeddings if available for fast cosine pruning.
     import struct
@@ -1148,29 +1158,71 @@ def find_nli_span_conflicts(
     all_span_ids = [row["span_id"] for row in span_rows]
     vectors = {}
     blobs = {}
-    for span_id, blob in conn.execute("""
-        SELECT span_id, embedding FROM evidence_span_embeddings
-        WHERE span_id IN (SELECT value FROM json_each(?))""", (den.json_text(all_span_ids),)):
+    spec = embeddings.resolve_spec(Path(__file__).resolve().parents[1])
+    for span_id, blob, prefix, text, digest in conn.execute("""
+        SELECT v.span_id, v.embedding, s.contextual_prefix, s.text, v.content_hash
+        FROM evidence_span_embeddings v JOIN evidence_spans s USING(span_id)
+        JOIN den_sources d USING(source_id) WHERE v.model_name=? AND length(v.embedding)=?
+        AND v.source_hash=d.content_hash AND v.span_id IN (SELECT value FROM json_each(?))""",
+        (model_version or spec["version"], (dimensions or spec["dimensions"])*4, den.json_text(all_span_ids))):
+        if den.embedding_hash(prefix,text) != digest:
+            continue
         blobs[span_id] = blob
         vectors[span_id] = struct.unpack(f"<{len(blob) // 4}f", blob)
 
     # Pick one representative span & focused snippet per source.
     reps = {}
     q_words = set(content_words(query or ""))
-    for sid, rows in by_source.items():
+    focus_terms = q_words.difference(typed_predicates) or q_words
+    predicates = fact_predicates(query or "")
+    masked = set()
+    for sid in by_source:
+        if any(row["span_id"] in excluded[None] for row in by_source[sid]):
+            masked.add(sid)
+        by_source[sid] = _masked_rows(by_source[sid], excluded[None])
+
+    def representative(sid, against):
+        rows = by_source[sid]
+        if against in excluded and any(row["span_id"] in excluded[against] for row in rows):
+            rows = _masked_rows(rows, excluded[against])
+        elif sid in reps:
+            return reps[sid]
+        if not rows:
+            return None
+        focused = review.sections(rows, predicates, q_words, content_words)
         if q_words and len(rows) > 1:
-            best = max(rows, key=lambda r: (len(q_words & set(content_words(r["text"]))), -r["seq_no"]))
+            focused_span = focused["span_id"] if focused else None
+            best = max(
+                rows,
+                key=lambda r: (
+                    r["span_id"] == focused_span,
+                    len(q_words & set(content_words(r["text"]))),
+                    -r["seq_no"],
+                ),
+            )
         else:
             best = rows[0]
-        full_text = " ".join(r["text"] for r in rows[:3])
-        snippet = _focus_snippet(best["text"], query=query, max_chars=220, max_sentences=1)
+        lead_rows = list(rows[:3])
+        if best not in lead_rows:
+            lead_rows.append(best)
+        full_text = " ".join(r["text"] for r in lead_rows)
+        snippet, offset = _focus_window(best["text"], q_words)
         full_words = set(content_words(full_text))
-        reps[sid] = {
-            "source_id": sid,
+        if ((sid in masked or rows is not by_source[sid]) and focus_terms and
+                not focus_terms.intersection(full_words) and (not focused or focus_terms != q_words)):
+            # A shared predicate alone cannot re-open a different subject after
+            # masking the only relevant statement in this source.
+            return None
+        result = {
+            "offset": offset, "source_id": sid,
             "span_id": best["span_id"],
             "snippet": snippet,
             "words": set(content_words(snippet)),
             "context_words": full_words - q_words,
+            "visibility":best["visibility"],
+            "text":full_text,
+            "focused":focused,
+            "aligned": review.aligned_windows(rows, q_words, content_words) if len(q_words) >= 2 else {},
             "vector": vectors.get(best["span_id"]),
             "blob": blobs.get(best["span_id"]),
             "qualifiers": _text_qualifiers(full_text),
@@ -1178,53 +1230,105 @@ def find_nli_span_conflicts(
             "era_years": _era_fingerprint(full_text),
         }
 
+        if rows is by_source[sid]:
+            reps[sid] = result
+        return result
+
     # Stage 1: Graph/E5 same-entity candidate pruning + homonym guard.
-    candidates = []
-    for left_sid, right_sid in combinations(sorted(reps), 2):
+    candidates, alternatives = [], []
+    asks_location = bool(predicates & {"location", "birthplace"}) or bool(
+        query and re.search(r"\bwhere\b[^?]*\b(?:located|situated|based|born)\b", query, re.IGNORECASE)
+    )
+    for left_sid, right_sid in combinations(sorted(by_source), 2):
         pair_key = (left_sid, right_sid)
         if pair_key in rev_pairs or pair_key in homonym_pairs:
             continue
-        left, right = reps[left_sid], reps[right_sid]
-        if not left["snippet"] or not right["snippet"]:
+        left = representative(left_sid, right_sid)
+        right = representative(right_sid, left_sid)
+        if not left or not right or left["visibility"] != right["visibility"]:
             continue
-        if left["snippet"].strip().casefold() == right["snippet"].strip().casefold():
+        if not left["snippet"] or not right["snippet"]:
             continue
         if _incompatible_qualifiers(left["qualifiers"], right["qualifiers"]):
             continue
-        if left["geo_kinds"] and right["geo_kinds"] and left["geo_kinds"].isdisjoint(right["geo_kinds"]):
+        if not asks_location and left["geo_kinds"] and right["geo_kinds"] and left["geo_kinds"].isdisjoint(right["geo_kinds"]):
             continue
-        if _incompatible_eras(left["era_years"], right["era_years"], query=query):
+        if _incompatible_eras(left["era_years"], right["era_years"], query=query, predicates=predicates):
             continue
         shared_context = len(left["context_words"] & right["context_words"])
+        if (review.different_periods(left["snippet"],right["snippet"])
+                or review.separate_context(left["text"],right["text"],predicates,query=query)):
+            continue
+        if predicates == {"sport"} and not any(
+                q_words & set(content_words(x["text"])) - {"sport","associated"} for x in (left,right)):
+            continue
         if left["vector"] is not None and right["blob"] is not None:
             sim = embeddings.cosine(left["vector"], right["blob"])
             floor = min_similarity if min_similarity is not None else (0.62 if len(left["vector"]) >= 1024 else 0.84)
-            if sim < floor or shared_context < min_context_overlap:
-                continue
+            regular = sim >= floor and shared_context >= min_context_overlap
         else:
             union = left["words"] | right["words"]
             sim = len(left["words"] & right["words"]) / max(1, len(union))
-            if sim < 0.15:
+            regular = sim >= 0.15
+        if min_similarity is not None and sim < min_similarity:
+            continue
+        if regular and left["snippet"].strip().casefold()!=right["snippet"].strip().casefold():
+            candidates.append((sim, left, right))
+        for anchors, first in left["aligned"].items():
+            other = right["aligned"].get(anchors)
+            if not other or first == left["focused"] and other == right["focused"]:
                 continue
-        candidates.append((sim, left, right))
+            a, b = first["snippet"], other["snippet"]
+            if (a.casefold() == b.casefold() or (a, b) == (left["snippet"], right["snippet"])
+                    or review.different_periods(a, b)):
+                continue
+            x, y = set(content_words(a)), set(content_words(b))
+            overlap = len(x & y) / max(1, len(x | y))
+            if overlap >= 0.5:
+                alternatives.append((overlap, dict(left, **first), dict(right, **other)))
+        if shared_context >= min_context_overlap:
+            for one,two in review.substitutions(left["snippet"],right["snippet"])[:1]:
+                # A normalized substitution is derived from its original window.
+                alternatives.append((sim, dict(left, snippet=one, quote=left["snippet"]),
+                                     dict(right, snippet=two, quote=right["snippet"])))
+        focus_a, focus_b = left["focused"], right["focused"]
+        if focus_a and focus_b and (regular or shared_context>=min_context_overlap or
+                len(q_words & set(content_words(left["text"])) & set(content_words(right["text"])))>=2):
+            a,b = focus_a["snippet"],focus_b["snippet"]
+            if (a.casefold()!=b.casefold() and not review.different_periods(a,b)
+                    and (a,b)!=(left["snippet"],right["snippet"])):
+                alternatives.append((sim,dict(left,**focus_a),dict(right,**focus_b)))
 
+    candidates.extend(alternatives)
     if not candidates:
         return []
     candidates.sort(key=lambda item: item[0], reverse=True)
+    if diagnostics is not None:
+        diagnostics["omitted_windows"] = max(0, len(candidates) - max_pairs)
     candidates = candidates[:max_pairs]
 
     # Stage 2: Bidirectional ONNX NLI adjudication.
     scored = nli.score_contradiction_pairs([(left["snippet"], right["snippet"]) for _, left, right in candidates])
-    if scored is None:
+    if scored is None or len(scored) != len(candidates):
+        if diagnostics is not None:
+            diagnostics["model"] = "scoring_failed"
         return []
-    contested = []
+    if diagnostics is not None:
+        diagnostics["scored_windows"] = len(scored)
+    contested, emitted = [], set()
     for (sim, left, right), score in zip(candidates, scored):
+        windows = [dict(source_id=w["source_id"], span_id=w["span_id"], start=w["offset"],
+                        end=w["offset"] + len(w.get("quote", w["snippet"]))) for w in (left, right)]
+        key = tuple((w["span_id"], w["start"], w["end"]) for w in windows)
+        if key in emitted:
+            continue
         if (score["contradiction"] >= contradiction_threshold
                 and score["min_contradiction"] >= min_bidirectional_contradiction
                 and score["entailment"] <= entailment_cap):
+            emitted.add(key)
             contested.append({
                 "kind": "contested",
-                "method": "nli_span",
+                "method": "nli_span", "windows": windows,
                 "source_ids": [left["source_id"], right["source_id"]],
                 "span_ids": [left["span_id"], right["span_id"]],
                 "similarity": round(float(sim), 4),

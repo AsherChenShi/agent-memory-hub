@@ -69,7 +69,7 @@ class RetrievalTests(unittest.TestCase):
                           "# Design\nMCP depends on OAuth.\n人工审批缓解 Prompt Injection。\n"
                           "OAuth replaces API Key.\nMCP does not replace mTLS.\n"
                           "## Details\nImplements MCP.\n~~~\nFTS5 replaces SQLite.\n~~~",
-                          project="AI&Security", tags=["ai-security", "proposed"])
+                          project="example-project", tags=["example-project", "proposed"])
         self.write("sources/web/reference.md", "reference", "Model Context Protocol depends on OAuth.",
                    status="captured")
         self.write("wiki/nodes/secret.md", "secret", "Keychain implements WebAuthn.", sensitivity="secret")

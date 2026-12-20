@@ -64,7 +64,7 @@ def _decision(root, mcp, record, cap):
     item = mcp.get_memory({"agent": record["sender"], "id_or_path": record["decision_id"]}).get("item", {})
     path = Path(item.get("path", ""))
     if (item.get("access") != "allow" or item.get("status") != "active" or item.get("type") != "decision"
-            or path.parts[:2] != ("wiki", "decisions")):
+            or item.get("layer") != "personal" or path.parts[:2] != ("wiki", "decisions")):
         raise ValueError("delivery requires an active personal decision")
     raw = local_path(root, path).read_bytes()
     metadata, body = mcp.split_frontmatter(raw.decode("utf-8"))
@@ -152,13 +152,14 @@ def status(root, mcp, task_id):
     return _status(record)
 
 
-def _bound(root, mcp, task_id, recipient, grant, *, write=False):
+def _bound(root, mcp, task_id, recipient, grant, *, project=None, write=False):
     mcp.require_agent_access(write=write)
     if memory_delegation.active.get():
         raise PermissionError("handoff access requires a recipient grant")
     path = _path(root, task_id)
     record = _load(path)
-    if (record is None or record["recipient"] != recipient or not isinstance(grant, str)
+    if (record is None or (project is not None and record["project"] != project)
+            or record["recipient"] != recipient or not isinstance(grant, str)
             or not re.fullmatch(GRANT_PATTERN, grant)
             or not hmac.compare_digest(record["grant_sha256"], digest(grant))
             or _now() >= dt.datetime.fromisoformat(record["expires_at"])):
@@ -173,9 +174,9 @@ def _current(root, mcp, record):
     return payload
 
 
-def read(root, mcp, task_id, recipient, grant):
+def read(root, mcp, task_id, recipient, grant, project=None):
     with vault_lock(root):
-        path, record = _bound(root, mcp, task_id, recipient, grant)
+        path, record = _bound(root, mcp, task_id, recipient, grant, project=project)
         payload = _current(root, mcp, record)
         if "delivered_at" not in record:
             mcp.require_agent_access(write=True)
@@ -185,9 +186,9 @@ def read(root, mcp, task_id, recipient, grant):
             "evidence_hashes": record["evidence_hashes"], "expires_at": record["expires_at"]}
 
 
-def ack(root, mcp, task_id, recipient, grant, delivery_version, evidence_hashes):
+def ack(root, mcp, task_id, recipient, grant, delivery_version, evidence_hashes, project=None):
     with vault_lock(root):
-        path, record = _bound(root, mcp, task_id, recipient, grant, write=True)
+        path, record = _bound(root, mcp, task_id, recipient, grant, project=project, write=True)
         if "delivered_at" not in record:
             raise ValueError("read the delivery before acknowledging")
         if delivery_version != record["delivery_version"] or evidence_hashes != record["evidence_hashes"]:

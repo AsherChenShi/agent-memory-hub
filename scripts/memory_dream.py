@@ -126,7 +126,7 @@ def snapshot_event(event, *, local_harvest=False):
 
 
 def prepare(root,mcp,project,agent='codex',max_bytes=96000,exclude_sessions=(),sessions=(),
-            remote_sensitivities=None):
+            remote_sensitivities=None, event_keys=None):
     identifier(project)
     agents=mcp.load_policy().get('agents',{})
     if resolve_agent(agents,agent) not in agents:
@@ -139,6 +139,10 @@ def prepare(root,mcp,project,agent='codex',max_bytes=96000,exclude_sessions=(),s
             return {'status':'unchanged','project':project}
         if any(access(mcp,e,agent)!='allow' for e in pending):
             raise PermissionError('dream input contains reference-only or denied episodes')
+        if event_keys is not None:
+            pending = [e for e in pending if (e['session_id'], e['event_id']) in event_keys]
+            if len(pending) != len(event_keys):
+                raise ValueError("dream batch changed while scheduling")
         snapshot={'project':project,'agent':agent,'events':[snapshot_event(e) for e in pending],
                   'memories':{},'memories_omitted':0}
         budget = min(max_bytes, 256000)
@@ -504,7 +508,10 @@ def plan_local(root, mcp, project=None, *, max_projects=3):
             if status.get('case_keys') and status.get('state') == 'analyzed':
                 show(root, file.parent.name)
                 completed[status['project']].update(status['case_keys'])
+        from memory_v11 import enabled
         for name in projects:
+            if enabled() and name == "unassigned":
+                continue
             paths = sorted((source / name).glob('harvest-*.jsonl'))
             signature = digest(json.dumps([TRACE_VERSION, [
                 (path.name, info.st_size, info.st_mtime_ns) for path in paths for info in (path.stat(),)

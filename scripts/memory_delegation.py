@@ -178,8 +178,12 @@ def revoke(root, identifier, reason=""):
 
 
 @contextmanager
-def bind(root, args, *, read):
+def bind(root, args, *, read, can_register=None):
+    from memory_projects import normalize
     claims = active.get()
+    register = (can_register and claims is None and "delegation_token" not in args
+                and args.get("cwd") and not args.get("strict_read") and can_register())
+    args = normalize(root, args, register=bool(register))
     if "delegation_token" in args:
         verified = verify(root, args["delegation_token"])
         if claims is not None and claims != verified:
@@ -201,11 +205,11 @@ def bind(root, args, *, read):
         active.reset(state)
 
 
-def guarded(root, *, read):
+def guarded(root, *, read, can_register=None):
     def decorate(function):
         @wraps(function)
         def wrapped(args, *rest, **kwargs):
-            with bind(root(), args, read=read) as scoped:
+            with bind(root(), args, read=read, can_register=can_register) as scoped:
                 return function(scoped, *rest, **kwargs)
         return wrapped
     return decorate

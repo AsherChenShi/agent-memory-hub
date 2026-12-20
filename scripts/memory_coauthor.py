@@ -92,21 +92,26 @@ def sections(body):
 
 
 def proposal_parts(body, metadata=None):
-    # Generated summary lines may quote a heading, so prefer the separator
-    # used by the generated wrapper.
-    detail = re.search(r"(?:\A|\n\n)## Detail[ \t]*\n", body)
-    if detail is None:
-        detail = re.search(r"^## Detail[ \t]*\n", body, re.MULTILINE)
-    # The outer provenance is the final one. The authored body can itself use
-    # any of these headings.
-    provenance = list(re.finditer(r"^## Provenance[ \t]*\n", body, re.MULTILINE))
-    if detail is not None and provenance and detail.end() <= provenance[-1].start():
-        boundary = provenance[-1].start()
-        authored = body[detail.end():boundary].strip("\n")
+    headings = list(sections(body))
+    # The generated separator has a blank line before it. The first
+    # occurrence can be a quoted heading from the generated preview.
+    details = [(start, end) for name, start, end in headings if name == "Detail"]
+    detail = next(((start, end) for start, end in details if not start or body[max(0, start - 2):start] == "\n\n"),
+                  details[0] if details else None)
+    provenance = next((start for name, start, _ in reversed(headings) if name == "Provenance"), None)
+    if (not detail or provenance is None) and "\n## Summary\n" in body and "\n## Review\n" in body:
+        # Older generated summaries can truncate a fenced code block, leaving
+        # the wrapper apparently inside it. Recover the generated separators.
+        raw_detail = re.search(r"\n\n## Detail[ \t]*\n", body)
+        raw_provenance = list(re.finditer(r"^## Provenance[ \t]*\n", body, re.MULTILINE))
+        if raw_detail and raw_provenance:
+            detail, provenance = raw_detail.span(), raw_provenance[-1].start()
+    if detail and provenance is not None and detail[1] <= provenance:
+        authored = body[detail[1]:provenance].strip("\n")
         generated = memory_conflicts.render_boundaries(metadata or {})
         if generated:
             authored = authored.removesuffix("\n\n" + generated)
-        return authored, body[boundary:].rstrip("\n")
+        return authored, body[provenance:].rstrip("\n")
     return None, ""
 
 
@@ -150,7 +155,7 @@ def extract_editable_draft(kind, metadata, full_body):
     return {"editable": not reason, "readonly_reason": reason, "draft": draft}
 
 
-def render_proposal_markdown(metadata, authored_body, existing_body):
+def render_proposal_markdown(metadata, authored_body, existing_body, *, summary=None):
     _, suffix = proposal_parts(existing_body, metadata)
     if not suffix:
         headings = list(sections(existing_body))
@@ -162,8 +167,9 @@ def render_proposal_markdown(metadata, authored_body, existing_body):
         suffix = "## Provenance\n" + (("\n" + suffix) if suffix else "- See proposal metadata.")
     if not any(name == "Review" for name, _, _ in sections(suffix)):
         suffix += "\n\n## Review\n- Requires human approval."
-    summary = " ".join(line.strip().lstrip("#").strip() for line in authored_body.splitlines()
-                       if line.strip())[:700]
+    if summary is None:
+        summary = " ".join(line.strip().lstrip("#").strip() for line in authored_body.splitlines()
+                           if line.strip())[:700]
     detail = authored_body.strip("\n")
     parts = [f"# {metadata['title']}", f"## Summary\n{summary}", f"## Detail\n{detail}"]
     if boundaries := memory_conflicts.render_boundaries(metadata):
@@ -240,7 +246,7 @@ def _block_secrets(text):
             raise ValueError("co-authoring refused likely secret content")
 
 
-def _validate_draft(mcp, candidate, baseline, floor):
+def _validate_draft(mcp, candidate, baseline, floor, *, preserve_legacy_type=False):
     if not isinstance(candidate, dict):
         raise ValueError("draft must be a JSON object")
     draft = {}
@@ -257,7 +263,7 @@ def _validate_draft(mcp, candidate, baseline, floor):
     if len(draft["body"]) > 32000:
         raise ValueError("draft body exceeds 32000 characters")
     draft["title"] = mcp.clean_title(draft["title"])
-    if draft["type"] not in mcp.PROPOSAL_TYPES:
+    if draft["type"] not in mcp.PROPOSAL_TYPES and not (preserve_legacy_type and draft["type"] == baseline["type"]):
         raise ValueError("invalid proposal type")
     if draft["scope"] not in ("global", "project") and draft["scope"] != baseline["scope"]:
         raise ValueError("scope must be global or project")
@@ -660,41 +666,48 @@ def _proposal_arguments(draft):
     return {key: value for key, value in draft.items() if value or key not in memory_conflicts.TOPIC_FIELDS}
 
 
+def prepare_proposal_update(mcp, meta, body, draft, *, summary=None):
+    baseline = _require_editable("proposal", meta, body)
+    validated = _validate_draft(mcp, draft, baseline, _source_floor("proposal", meta, baseline),
+                                preserve_legacy_type=summary is not None)
+    _check_pinned(meta, validated, baseline)
+    updated = {key: value for key, value in meta.items() if key not in memory_conflicts.TOPIC_FIELDS}
+    updated.update({key: value for key, value in validated.items() if key != "body"
+                    and (value or key not in memory_conflicts.TOPIC_FIELDS)})
+    if meta.get("project") is None and not validated["project"] and change_plan(meta).get("targets"):
+        updated["project"] = {}
+    if "summary" in updated:
+        updated["summary"] = mcp.build_summary(summary or validated["body"], limit=700)
+    rendered = render_proposal_markdown(updated, validated["body"], body, summary=summary)
+    _block_secrets(rendered)
+    security.scan_proposal(updated, validated["body"] + "\n" + (summary or ""), preserve_flags=True)
+    return updated, rendered
+
+
+def proposal_update_markdown(mcp, updated, rendered, raw):
+    markdown = mcp.markdown_with_frontmatter(updated, rendered)
+    if markdown.encode("utf-8") != raw:
+        updated["updated_at"] = mcp.now_iso()
+        updated["revision_sha256"] = security.revision_sha256(mcp.markdown_with_frontmatter(updated, rendered))
+        markdown = mcp.markdown_with_frontmatter(updated, rendered)
+    return markdown
+
+
 def update_proposal(root, mcp, proposal_id, draft, *, if_revision):
     root = Path(root).resolve()
     mcp.require_agent_access(write=True)
     with vault_lock(root):
         memory_changes.recover(root)
-        path, meta, body = memory_tiers.read_pending(root, mcp, proposal_id)
+        path, _, _ = memory_tiers.read_pending(root, mcp, proposal_id)
         raw = path.read_bytes()
         check_revision(raw, if_revision)
         meta, body = mcp.split_frontmatter(raw.decode("utf-8").replace("\r\n", "\n"))
-        baseline = _require_editable("proposal", meta, body)
-        validated = _validate_draft(mcp, draft, baseline, _source_floor("proposal", meta, baseline))
-        _check_pinned(meta, validated, baseline)
-        updated = {key: value for key, value in meta.items() if key not in memory_conflicts.TOPIC_FIELDS}
-        updated.update({key: value for key, value in validated.items() if key != "body"
-                        and (value or key not in memory_conflicts.TOPIC_FIELDS)})
-        if meta.get("project") is None and not validated["project"] and change_plan(meta).get("targets"):
-            # The writer emits a bare project field for an empty mapping;
-            # the parser reads it as null, as required by the target pin.
-            updated["project"] = {}
-        if "summary" in updated:
-            updated["summary"] = mcp.build_summary(validated["body"], limit=700)
-        rendered = render_proposal_markdown(updated, validated["body"], body)
-        _block_secrets(rendered)
-        security.scan_proposal(updated, validated["body"], preserve_flags=True)
-        # Keep the original bytes and revision for a no-op edit.
-        markdown = mcp.markdown_with_frontmatter(updated, rendered)
-        if markdown.encode("utf-8") != raw:
-            updated["updated_at"] = mcp.now_iso()
-            updated["revision_sha256"] = security.revision_sha256(mcp.markdown_with_frontmatter(updated, rendered))
-            markdown = mcp.markdown_with_frontmatter(updated, rendered)
-        # Existing transaction machinery keeps the Markdown and derived index
-        # recoverable if indexing fails after replacement.
+        updated, rendered = prepare_proposal_update(mcp, meta, body, draft)
+        markdown = proposal_update_markdown(mcp, updated, rendered, raw)
         if markdown.encode("utf-8") != raw:
             check_revision(path.read_bytes(), if_revision)
-            memory_changes._apply_transaction(root, mcp, f"coauthor-update-{proposal_id}", "update", {
+            import secrets
+            memory_changes._apply_transaction(root, mcp, f"coauthor-update-{secrets.token_hex(16)}", "update", {
                 path.relative_to(root).as_posix(): {
                     "before": raw.decode("utf-8").replace("\r\n", "\n"), "after": markdown,
                 },

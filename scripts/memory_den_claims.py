@@ -84,6 +84,59 @@ QID = re.compile(r"\b(?:Wikidata\s*:?\s*|/entity/)(Q\d+)\b", re.I)
 BOILERPLATE = {"from wikipedia", "according to", "in addition", "article talk", "the united states",
                "in the", "the", "as", "in", "his", "her", "he", "she", "it", "they", "official website"}
 MULTI_VALUE = {"director", "sport"}
+PLACE_KIND = (
+    r"(?:unincorporated\s+community|census-designated\s+place(?:\s*\(\s*CDP\s*\))?|"
+    r"village|township|city|town|county|parish|borough|municipality|commune|"
+    r"province|district|subdistrict|hamlet|settlement|locality|CDP)"
+)
+PLACE_MODIFIER = r"(?:(?:civil|charter|unincorporated|incorporated|statutory|rural|urban|municipal|historic|former|small)\s+){0,2}"
+ADMIN_PART = (
+    r"(?:(?:[A-Z]\.){2,3}|St\.|[A-Z][\w’'\-]*)"
+    r"(?:\s+(?:(?:of|the|de|la|del|du|and|van|von|des|sur|en)\s+)?(?:(?:[A-Z]\.){2,3}|St\.|[A-Z][\w’'\-]*)){0,5}"
+)
+ADMIN_REGION = rf"{ADMIN_PART}(?:\s*,\s*{ADMIN_PART}){{0,3}}"
+ADMIN_LEAD_PREFIX = (
+    r"(?:the\s+(?:U\.S\.\s+)?(?:[Ss]tate|[Pp]rovince|[Tt]erritory|[Rr]egion)\s+of\s+|"
+    r"(?:north|south|east|west|northern|southern|eastern|western|central|upper|lower)\s+)"
+)
+PLACE_ADMIN = re.compile(
+    rf"^\s*(?:[“\"']\s*)?(?P<name>{ADMIN_PART})(?:\s*\(\s*[^()]{{1,75}}\s*\))?"
+    rf"(?i:\s+(?:is|was)\s+(?:an?|the)\s+{PLACE_MODIFIER}{PLACE_KIND}\s+(?:(?:located|situated)\s+)?in\s+)"
+    rf"(?:{ADMIN_LEAD_PREFIX})?(?P<region>{ADMIN_REGION})"
+    rf"(?=\s*(?:[,.;:!?。！？\n]|$|\s+(?:and|or|that|which|where|whose|with|near|at|as|on|by|from|for|to|of|having|had|has|is|was|were)\b))"
+)
+PLACE_GENERIC_PREFIXES = frozenset({"this", "that", "these", "those", "such", "there", "here"})
+ADMIN_COUNTRY_SUFFIXES = frozenset({
+    "united states", "u s", "u s a", "usa", "canada", "united kingdom", "u k", "uk",
+    "england", "scotland", "wales", "northern ireland", "ireland", "france", "germany",
+    "australia", "new zealand", "chile", "india", "china", "japan", "brazil", "mexico",
+    "spain", "italy", "poland", "russia", "sweden", "norway", "netherlands", "belgium",
+})
+
+
+def admin_parts(region):
+    """Keep the entire hierarchy, including explicit country evidence."""
+    return tuple(part for chunk in (region or "").split(",") if (part := normalize_label(chunk)))
+
+
+def compare_admin_regions(left_parts, right_parts):
+    """Compare normalized admin hierarchies: 'same', 'partial' (one omits finer level), or 'disjoint'."""
+    if isinstance(left_parts, str):
+        left_parts = admin_parts(left_parts)
+    if isinstance(right_parts, str):
+        right_parts = admin_parts(right_parts)
+    if not left_parts or not right_parts:
+        return "unknown"
+    if left_parts == right_parts:
+        return "same"
+    shorter, longer = (left_parts, right_parts) if len(left_parts) <= len(right_parts) else (right_parts, left_parts)
+    if longer[-1] in ADMIN_COUNTRY_SUFFIXES and longer[:-1] == shorter:
+        return "same"
+    if longer[-len(shorter):] == shorter:
+        return "partial"
+    if any(longer[idx:idx + len(shorter)] == shorter for idx in range(len(longer) - len(shorter) + 1)):
+        return "partial"
+    return "disjoint"
 
 
 def normalize_label(value):
@@ -107,6 +160,8 @@ def normalize_value(raw, predicate):
         return _date_value(raw)
     if predicate == "party" and raw.casefold() == "democrat":
         return "democratic"
+    if predicate == "location":
+        return ", ".join(admin_parts(raw)).removeprefix("the ")
     if m := re.fullmatch(rf"({NUMBER})(?:\s+([a-zA-Z%％\u4e00-\u9fff]+))?", raw):
         value = m[1].replace(",", "")
         return {"value": float(value) if "." in value else int(value),
@@ -120,6 +175,29 @@ def _title_candidate(title):
         return None
     match = re.fullmatch(r"([^(:\n]{2,100}?)\s*\(\s*([^)]+?)\s*\)", title)
     return (match[1].strip(), match[2].strip()) if match else (title, "")
+
+
+def place_admin_contexts(text):
+    """Extract strict (place_name, administrative_region) pairs from place definitions."""
+    results = []
+    for sentence in _quotes(text or ""):
+        match = PLACE_ADMIN.match(sentence)
+        if not match:
+            continue
+        name = SPACE.sub(" ", match["name"]).strip(" ,")
+        region = SPACE.sub(" ", match["region"]).strip(" ,")
+        norm_name = normalize_label(name)
+        norm_region = normalize_label(region)
+        if not norm_name or not norm_region or norm_name in BOILERPLATE:
+            continue
+        first_word = norm_name.split()[0]
+        if first_word in PLACE_GENERIC_PREFIXES or (
+                first_word == "the" and re.fullmatch(rf"the\s+{PLACE_KIND}", norm_name, re.I)):
+            continue
+        if re.fullmatch(MONTH, norm_region, re.I):
+            continue
+        results.append((name, region))
+    return results
 
 
 def _candidate(text, title, known):
@@ -139,7 +217,15 @@ def _candidate(text, title, known):
         return _subject(m["name"], m["qualifier"])
     if m := LEAD.search(text[:900]):
         if normalize_label(m["name"]) not in BOILERPLATE:
-            return _subject(m["name"], m["qualifier"] or "")
+            qualifier = m["qualifier"] or ""
+            if not qualifier:
+                target = normalize_label(m["name"])
+                qualifier = next(
+                    (region for place, region in place_admin_contexts(text[:900])
+                     if normalize_label(place) == target),
+                    "",
+                )
+            return _subject(m["name"], qualifier)
     if m := NAMED_ROLE.search(text):
         return _subject(m["name"], "")
     if m := INLINE_LEAD.search(text[:260]):
@@ -166,7 +252,7 @@ def _subject(name, qualifier):
 def _entity(project, visibility, name, qualifier, text, *, explicit_id=None):
     name = name.strip(" ,")
     canonical = semantics.ALIASES.get(semantics.identity(name), name)
-    qual = normalize_label(qualifier)
+    qual = ", ".join(admin_parts(qualifier))
     qualifiers = {"qualifier": qual} if qual else {}
     if explicit_id:
         qualifiers["external_id"] = explicit_id.upper()
@@ -188,6 +274,12 @@ def _entity(project, visibility, name, qualifier, text, *, explicit_id=None):
 
 
 def _quotes(text):
+    for _, sentence in quote_windows(text):
+        yield sentence
+
+
+def quote_windows(text):
+    """Yield the original start and literal quote, without whitespace normalization."""
     for match in re.finditer(r"[^\n]+", text):
         line = match[0]
         start = 0
@@ -198,12 +290,13 @@ def _quotes(text):
             boundaries.append(stop.span())
         for stop, following in [*boundaries, (len(line), len(line))]:
             sentence = line[start:stop]
+            offset = match.start() + start + len(sentence) - len(sentence.lstrip())
             start = following
             sentence = sentence.strip()
             if 4 <= len(sentence) <= 1200:
-                yield sentence
+                yield offset, sentence
             elif len(sentence) > 1200:
-                yield from (sentence[pos:pos + 1000] for pos in range(0, len(sentence), 850))
+                yield from ((offset + pos, sentence[pos:pos + 1000]) for pos in range(0, len(sentence), 850))
 
 
 def _scope(quote, predicate):
@@ -215,10 +308,12 @@ def _scope(quote, predicate):
     return {}
 
 
-def _fact(quote, name, qualifier, predicate, value, *, span, polarity=1, scope=None):
-    return {"span_id": span["span_id"], "statement": quote, "name": name, "qualifier": qualifier,
-            "predicate": predicate, "value": normalize_value(value, predicate), "polarity": polarity,
-            "scope": _scope(quote, predicate) if scope is None else scope}
+def named_identifier(quote):
+    """Bind an explicit identifier only to its adjacent named subject."""
+    label = QUALIFIED_LEAD.match(quote)
+    if label and (match := QID.search(label["qualifier"])):
+        return normalize_label(label["name"]), match[1].upper()
+    return None
 
 
 def extract(spans, sources):
@@ -241,44 +336,97 @@ def extract(spans, sources):
         sid = span["source_id"]
         raw = span["text"]
         lead = contexts[sid] or _match_subject(raw, candidates.get(sources[sid]["visibility"], ()))
-        for quote in _quotes(raw):
+        span_places = {}
+        for place_name, place_region in place_admin_contexts(raw):
+            norm_place = normalize_label(place_name)
+            if norm_place:
+                span_places.setdefault(norm_place, place_region)
+        active_subject = lead
+        binding = None
+
+        def add(name, qualifier, predicate, value, *, polarity=1, scope=None):
+            external = binding[1] if binding and binding[0] == normalize_label(name) else None
+            output.append({"span_id": span["span_id"], "statement": quote, "offset": offset, "name": name,
+                           "qualifier": qualifier, "explicit_id": external, "predicate": predicate,
+                           "value": normalize_value(value, predicate), "polarity": polarity,
+                           "scope": _scope(quote, predicate) if scope is None else scope})
+
+        for offset, quote in quote_windows(raw):
             cleaned = SPACE.sub(" ", quote)
+            # Anaphoric facts can inherit an ID until the next named subject.
+            if QUALIFIED_LEAD.match(cleaned) or LEAD.match(cleaned) or NAMED_SUBJECT.match(cleaned):
+                binding = named_identifier(cleaned)
             if match := CN_ATTRIBUTE.fullmatch(cleaned.strip(" .。")):
                 predicate = CN_PREDICATES[match["predicate"]]
                 value = match["value"] + " " + match["unit"]
-                output.append(_fact(quote, match["subject"], "", predicate, value, span=span,
-                                    polarity=-1 if match["neg"] else 1))
+                subj_name = match["subject"]
+                subj_qual = span_places.get(normalize_label(subj_name), "") if predicate == "population" else ""
+                add(subj_name, subj_qual, predicate, value, polarity=-1 if match["neg"] else 1)
                 continue
             if match := CN_EVENT.fullmatch(cleaned.strip(" .。")):
-                output.append(_fact(quote, match["subject"], "", "founded", match["year"], span=span))
+                subj_name = match["subject"]
+                subj_qual = span_places.get(normalize_label(subj_name), "")
+                add(subj_name, subj_qual, "founded", match["year"])
                 continue
             match = ATTRIBUTE.fullmatch(cleaned.strip(" .。"))
             if match and len(match["subject"].split()) <= 5 and normalize_label(match["subject"]) not in BOILERPLATE:
-                output.append(_fact(quote, match["subject"].strip(), "", match["predicate"].casefold(),
-                                    match["value"], span=span, polarity=-1 if match["neg"] else 1))
+                subj_name = match["subject"].strip()
+                predicate = match["predicate"].casefold()
+                subj_qual = span_places.get(normalize_label(subj_name), "") if predicate == "population" else ""
+                add(subj_name, subj_qual, predicate, match["value"], polarity=-1 if match["neg"] else 1)
                 continue
+            place_match = PLACE_ADMIN.match(cleaned)
+            place_subject = None
+            if place_match:
+                p_name = SPACE.sub(" ", place_match["name"]).strip(" ,")
+                p_region = SPACE.sub(" ", place_match["region"]).strip(" ,")
+                norm_p = normalize_label(p_name)
+                if (norm_p and normalize_label(p_region) and norm_p not in BOILERPLATE
+                        and norm_p.split()[0] not in PLACE_GENERIC_PREFIXES
+                        and not (norm_p.split()[0] == "the" and re.fullmatch(rf"the\s+{PLACE_KIND}", norm_p, re.I))
+                        and not re.fullmatch(MONTH, normalize_label(p_region), re.I)):
+                    place_subject = _subject(p_name, p_region)
+                    span_places[norm_p] = p_region
             local = NAMED_SUBJECT.match(cleaned)
-            if local and normalize_label(local["name"]) not in BOILERPLATE:
+            if place_subject:
+                name, qualifier = place_subject
+                active_subject = place_subject
+            elif local and normalize_label(local["name"]) not in BOILERPLATE:
                 name, qualifier = _subject(local["name"], "")
-                if lead and normalize_label(lead[0]).endswith(" " + normalize_label(name)):
+                norm_local = normalize_label(name)
+                if active_subject and normalize_label(active_subject[0]).endswith(" " + norm_local):
+                    name, qualifier = active_subject
+                elif active_subject and normalize_label(active_subject[0]) == norm_local:
+                    name, qualifier = active_subject
+                elif lead and normalize_label(lead[0]).endswith(" " + norm_local):
                     name, qualifier = lead
-                elif lead and normalize_label(lead[0]) == normalize_label(name):
+                elif lead and normalize_label(lead[0]) == norm_local:
                     name, qualifier = lead
-            elif lead:
-                name, qualifier = lead
+                elif norm_local in span_places:
+                    qualifier = span_places[norm_local]
+                active_subject = (name, qualifier)
+            elif (label := LEAD.match(cleaned)) and normalize_label(label["name"]) not in BOILERPLATE:
+                cand_name, cand_qual = _subject(label["name"], label["qualifier"] or "")
+                norm_cand = normalize_label(cand_name)
+                if not cand_qual and norm_cand in span_places:
+                    cand_qual = span_places[norm_cand]
+                if active_subject and normalize_label(active_subject[0]) == norm_cand:
+                    name, qualifier = active_subject[0], cand_qual or active_subject[1]
+                else:
+                    name, qualifier = cand_name, cand_qual
+                active_subject = (name, qualifier)
+            elif active_subject:
+                name, qualifier = active_subject
             else:
                 name, qualifier = "", ""
-            if not name and (label := LEAD.match(cleaned)):
-                if normalize_label(label["name"]) not in BOILERPLATE:
-                    name, qualifier = _subject(label["name"], label["qualifier"] or "")
             if not name and (label := QUALIFIED_TITLE.search(cleaned)) and normalize_label(label["name"]) not in BOILERPLATE:
                 name, qualifier = _subject(label["name"], label["qualifier"])
             if name and (birth := BIOGRAPHY_RANGE.search(cleaned)) and cleaned[:birth.start()].casefold().find(
                     name.casefold()) >= 0:
-                output.append(_fact(quote, name, qualifier, "birth_date", birth[1], span=span))
+                add(name, qualifier, "birth_date", birth[1])
             if name and (life := CHRONOLOGY.search(cleaned)) and all(len(g.split()) >= 3 for g in life.groups()):
                 if _date_value(life[1]) < _date_value(life[2]):
-                    output.append(_fact(quote, name, qualifier, "death_date", life[2], span=span))
+                    add(name, qualifier, "death_date", life[2])
             explicit_slots = set()
             for predicate, pattern in (("party", ATTRIBUTION), ("party", ELECTION), ("death_date", NAMED_DEATH),
                                        ("artist", PAREN_ALBUM)):
@@ -291,8 +439,7 @@ def extract(spans, sources):
                         prior = cleaned[:explicit.start() + len(subject)]
                         if office := next((m for m in OFFICE.finditer(prior) if m.end() == len(prior)), None):
                             subject = office[0]
-                    output.append(_fact(quote, subject, qual, predicate,
-                                        "Republican" if value == "GOP" else value, span=span))
+                    add(subject, qual, predicate, "Republican" if value == "GOP" else value)
                     explicit_slots.add(predicate)
             for predicate, pattern in PATTERNS.items():
                 if predicate in explicit_slots:
@@ -308,11 +455,10 @@ def extract(spans, sources):
                                 re.search(r"\b(?:district|county|province)\b", name, re.I)):
                             continue
                         polarity = -1 if local and local["neg"] else 1
-                        output.append(_fact(quote, name, qualifier, predicate, value, span=span, polarity=polarity))
+                        add(name, qualifier, predicate, value, polarity=polarity)
             if "census" in raw.casefold() and len(list(TABLE.finditer(cleaned))) >= 2:
                 for match in TABLE.finditer(cleaned):
-                    output.append(_fact(quote, name, qualifier, "population", match["value"], span=span,
-                                        scope={"census_year": match["year"]}))
+                    add(name, qualifier, "population", match["value"], scope={"census_year": match["year"]})
     return _resolve_fragments(output, spans, sources)
 
 
@@ -412,10 +558,11 @@ def subject_entities(facts, spans, sources, project):
     by_name = {}
     for i, fact in enumerate(facts):
         span = spans[fact["span_id"]]
-        match = QID.search(span["text"][:360])
+        binding = named_identifier(fact["statement"])
+        external = binding[1] if binding and binding[0] == normalize_label(fact["name"]) else None
         visibility = sources[span["source_id"]]["visibility"]
         entity = _entity(project, visibility, fact["name"], fact["qualifier"], span["text"],
-                         explicit_id=match[1] if match else None)
+                         explicit_id=fact.get("explicit_id", external))
         proposals[i] = entity
         by_name.setdefault((visibility, normalize_label(entity["canonical_name"])), []).append((i, entity))
     by_level = {}
@@ -468,7 +615,21 @@ def subject_entities(facts, spans, sources, project):
                     proposals[i] = next(iter(candidates.values()))
     for peers in by_name.values():
         typed = Counter(entity["entity_type"] for _, entity in peers if entity["entity_type"] != "unknown")
+        # A missing suffix is compatible with one explicit completion. Never
+        # bridge two different countries through an underspecified third source.
+        completions = {}
+        for _, other in peers:
+            ids = other["identifiers_json"]
+            parts = admin_parts(ids.get("qualifier"))
+            if (other["entity_type"] == "place" and "external_id" not in ids and
+                    len(parts) > 1 and parts[-1] in ADMIN_COUNTRY_SUFFIXES):
+                completions.setdefault(parts[:-1], {})[other["entity_id"]] = other
         for i, entity in peers:
+            ids = entity["identifiers_json"]
+            matches = completions.get(admin_parts(ids.get("qualifier")), {})
+            if entity["entity_type"] == "place" and "external_id" not in ids and len(matches) == 1:
+                proposals[i] = next(iter(matches.values()))
+                continue
             if entity["identifiers_json"] or proposals[i]["entity_id"] != entity["entity_id"]:
                 continue
             candidates = {other["entity_id"]: other for _, other in peers

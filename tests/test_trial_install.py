@@ -32,6 +32,7 @@ class TrialInstallTests(unittest.TestCase):
                      "packs", "policies", "scripts", "secrets", "web"):
             shutil.copytree(ROOT / name, self.source / name,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copy2(ROOT / "VERSION", self.source / "VERSION")
         shutil.copy2(ROOT / "install.sh", self.source / "install.sh")
 
     def install(self, check=True):
@@ -45,6 +46,11 @@ class TrialInstallTests(unittest.TestCase):
 
     def test_install_and_reinstall_preserve_vault_and_bootstrap(self):
         self.install()
+        self.assertEqual("1.2.0", (self.target / "VERSION").read_text().strip())
+        for folder in ("scripts", "web"):
+            for file in (self.source / folder).rglob("*"):
+                if file.is_file() and "__pycache__" not in file.parts:
+                    self.assertEqual(file.read_bytes(), (self.target / file.relative_to(self.source)).read_bytes())
         for path in ("wiki/nodes", "sources/conversations", "inbox/proposals",
                      "indexes/vectors"):
             self.assertTrue((self.target / path).is_dir())

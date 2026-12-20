@@ -282,41 +282,9 @@ def _resolve_approval_target(target: Optional[str], mem_type: str) -> Path:
     return memory_tiers.resolve_approval_target(ROOT, target, mem_type)
 
 
-def _similar_active(conn, mcp, query_text: str, exclude_id: str, limit: int = 3) -> List[Dict[str, Any]]:
-    """Active memories textually similar to a proposal — a dedup/conflict hint.
-
-    Read-only: surfaces possible duplicates/conflicts so a human can merge,
-    supersede, or reject a near-copy instead of promoting it. Never blocks or
-    changes the write; an empty list just means "nothing obviously similar".
-    """
-    fts_query = mcp.safe_fts_query(query_text or "")
-    if not fts_query:
-        return []
-    try:
-        rows = conn.execute(
-            """
-            SELECT m.id, m.path, m.type
-            FROM memory_fts f
-            JOIN memories m ON m.id = f.memory_id
-            WHERE memory_fts MATCH ? AND m.status = 'active' AND m.id != ?
-            ORDER BY bm25(memory_fts)
-            LIMIT ?
-            """,
-            (fts_query, exclude_id or "", limit),
-        ).fetchall()
-    except Exception:
-        return []  # similarity is advisory; never break the review over it
-    return [{"id": r["id"], "path": r["path"], "type": r["type"]} for r in rows]
-
-
-def _proposal_query_text(meta: Dict[str, Any], body: str) -> str:
-    text = " ".join(str(meta.get(k) or "") for k in ("title", "summary")).strip()
-    return text or (body or "")[:200]
-
-
 def proposals_list(args: argparse.Namespace) -> int:
     from memory_provenance import RootProvenance
-    from memory_review import active_pool, describe_scope, rank_candidates
+    from memory_review import describe_scope, proposal_pool, rank_similar
 
     mcp = _mcp()
     provenance = RootProvenance(ROOT, mcp.split_frontmatter)
@@ -357,15 +325,15 @@ def proposals_list(args: argparse.Namespace) -> int:
                     agent = str(meta.get("proposed_by") or "codex")
                     project = str(meta.get("project") or "")
                     if (project, agent) not in pools:
-                        pools[project, agent] = list(active_pool(conn, mcp, project, agent))
-                    pool = [item for item in pools[project, agent] if item["id"] != row["id"]]
-                    candidates = rank_candidates(conn, mcp, pool,
-                                                 [str(meta.get("title") or ""), body], source=meta,
-                                                 provenance=provenance)
+                        pools[project, agent] = proposal_pool(conn, mcp, project, agent)
+                    candidates = rank_similar(pools[project, agent], {**meta, "body": body},
+                                              limit=10, include_subject=True)
+                    for item in candidates:
+                        item["distinct_root_evidence_count"] = len(provenance.resolve("memory:" + item["id"]))
                     row["review_scope"] = describe_scope(meta)
                     row["review_candidates"] = candidates
-                    row["similar"] = [{key: candidate[key] for key in ("id", "path", "type")}
-                                      for candidate in candidates[:3]]
+                    matches = [item for item in candidates if "content" in item["signals"]]
+                    row["similar"] = [{key: item[key] for key in ("id", "path", "type")} for item in matches[:3]]
                 rows.append(row)
     _print({"count": len(rows), "proposals": rows})
     return 0
@@ -417,10 +385,13 @@ def _proposals_approve(args: argparse.Namespace) -> int:
     # against the pre-promotion index so a near-copy is visible in the result.
     similar: List[Dict[str, Any]] = []
     try:
-        conn = mcp.connect_db()
-        similar = _similar_active(conn, mcp, _proposal_query_text(meta, body), str(meta.get("id") or ""))
-        conn.close()
-    except Exception:
+        from memory_review import proposal_pool, rank_similar
+
+        with closing(mcp.connect_db()) as conn:
+            pool = proposal_pool(conn, mcp, meta.get("project"), meta.get("proposed_by") or "codex")
+            similar = [{key: item[key] for key in ("id", "path", "type")}
+                       for item in rank_similar(pool, {**meta, "body": body})]
+    except (sqlite3.Error, ValueError):
         similar = []
 
     try:
@@ -1214,6 +1185,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--json", action="store_true")
     skill_candidates = hsub.add_parser("skill-candidates", help="List procedural skill promotions and revisions")
     skill_candidates.add_argument("--project")
+    skill_candidates.add_argument("--receipts", type=Path, help="Assess approved cross-session reuse using private receipts")
     export_skill = hsub.add_parser("export-skill", help="Compile one active procedure to SKILL.md")
     export_skill.add_argument("id")
     export_skill.add_argument("--out", type=Path, help="Output skill directory")
@@ -1435,7 +1407,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:
                 mcp = _mcp()
                 if args.action == "skill-candidates":
-                    _print(memory_feedback.skill_candidates(ROOT, mcp, project=args.project))
+                    if args.receipts:
+                        from memory_outcomes import skill_review
+                        if not args.project:
+                            raise ValueError("receipt review requires a project")
+                        _print(skill_review(ROOT, mcp, args.project, json.loads(args.receipts.read_text(encoding="utf-8"))))
+                    else:
+                        _print(memory_feedback.skill_candidates(ROOT, mcp, project=args.project))
                 else:
                     from memory_startup import export_skill
                     _print(export_skill(ROOT, mcp, args.id, out=args.out, name=args.name))

@@ -1,17 +1,20 @@
 """Advisory, project-scoped recall and comparison. No approval decisions."""
 
 import json
+import posixpath
 import re
 import sqlite3
 import unicodedata
 
 from memory_episodes import clean_content
+from memory_similarity import ContentSimilarity, cleaned_text, compatible_projects, known_project
 from memory_topics import REVIEW_TOPICS, topic_hints
 
 SCOPE_FIELDS = ("subject", "value", "version_axis", "version")
 VERSION = r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){0,2}"
 RANGE = re.compile(rf"\[({VERSION})?,\s*({VERSION})?\)")
 TOKENS = re.compile(r"[a-z0-9]+|[\u3400-\u4dbf\u4e00-\u9fff]+")
+MEMORY_LINK = re.compile(r"\]\(([^\s()#]+\.md)(?:#[^)]+)?\)")
 # Vocabulary bridges for general engineering usage. They create candidates,
 # never assert equivalence or determine whether a claim can be approved.
 ALIASES = (
@@ -178,7 +181,7 @@ def _agreement(left, right):
     return len(left & right) / len(left | right) if left and right else 0.0
 
 
-def active_pool(conn, mcp, project, agent, remote_sensitivities=None):
+def active_pool(conn, mcp, project, agent, remote_sensitivities=None, *, include_body=False):
     """Access filter before scoring; the result stays within the caller's project."""
     for row in conn.execute(
         """SELECT m.*, f.file_hash FROM memories m JOIN files f USING (path)
@@ -195,7 +198,64 @@ def active_pool(conn, mcp, project, agent, remote_sensitivities=None):
                "type": row["type"], "project": row["project"], "scope": row["scope"],
                "summary": row["summary"], "review_scope": evidence.get("review_scope"),
                "file_hash": row["file_hash"],
+               **({"body": row["body"]} if include_body else {}),
                **{key: evidence[key] for key in ("topic_key", "valid_from", "valid_until") if key in evidence}}
+
+
+def proposal_pool(conn, mcp, project, agent):
+    return [item for item in active_pool(conn, mcp, known_project(project), agent, include_body=True)
+            if item["path"].startswith(("wiki/", "profile/", "agents/", "projects/"))]
+
+
+def local_review_pool(conn, mcp, notes_by_path, agent):
+    """Comparison in the local owner view, including reference-only notes."""
+    for row in conn.execute("SELECT * FROM memories WHERE status IN ('active', 'proposed') ORDER BY path"):
+        note = notes_by_path.get(row["path"])
+        if note is None or row["sensitivity"] == "secret" or mcp.authorize(row, agent) == "deny":
+            continue
+        yield {**note.meta, **{key: row[key] for key in ("id", "path", "title", "type", "summary", "body", "status")}}
+
+
+def review_links(item):
+    parent = posixpath.dirname(item.get("path", ""))
+    body = cleaned_text(item.get("body"), item.get("title") or "", keep_refs=True, ident=item.get("id"))
+    return {posixpath.normpath(posixpath.join(parent, ref)) for ref in MEMORY_LINK.findall(body)}
+
+
+def rank_similar(pool, source, *, limit=3, include_subject=False, review=False, pending=False):
+    """Rank actual content matches, optionally including explicit comparison subjects."""
+    if review:
+        source = {**source, "project": known_project(source.get("project"))}
+        pool = [{**item, "project": known_project(item.get("project"))} for item in pool]
+    pool = [item for item in pool if item["id"] != source.get("id")
+            and compatible_projects(source, item)]
+    if not pool:
+        return []
+    query = {**source, "path": ""}
+    compare = ContentSimilarity([query, *pool], review=review)
+    links = review_links(source) if review and not pending else set()
+    source_scope = describe_scope({**source, "project": known_project(source.get("project"))})
+    subject = _normalize(source_scope.get("subject", ""))
+    ranked = []
+    for item in pool:
+        same_project = bool(source.get("project") and source["project"] == item.get("project"))
+        score = (compare.review_score("", item["path"], pending=pending, same_project=same_project) if review
+                 else compare.score("", item["path"]))
+        linked = item["path"] in links
+        scope = describe_scope({**item, "project": known_project(item.get("project"))})
+        same_subject = bool(subject and subject == _normalize(scope.get("subject", "")))
+        relation, overlap = relationship(source_scope, scope, same_subject)
+        subject_match = include_subject and same_subject and (not pending or overlap != "disjoint")
+        if not (score or linked or subject_match):
+            continue
+        candidate = {key: item[key] for key in ("id", "path", "type", "title")}
+        candidate.update(scope=scope, relation=relation, scope_overlap=overlap,
+                         signals=[name for name, present in (("content", score), ("reference", linked),
+                                                            ("subject", same_subject))
+                                  if present])
+        ranked.append((max(score, .5 if linked else 0), candidate))
+    ranked.sort(key=lambda entry: (-entry[0], entry[1]["path"]))
+    return [candidate for _, candidate in ranked[:limit]]
 
 
 def fts_matches(conn, mcp, queries, eligible_ids):

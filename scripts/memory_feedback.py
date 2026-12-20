@@ -330,9 +330,12 @@ def followup(root, row, agent, args, *, from_pack_history=False):
             candidates.append((time, entry))
     if not candidates and not from_pack_history:
         return []
+    pack_id = None
     if candidates:
         _, latest = max(candidates, key=lambda pair: (bool(session and pair[1].get("session_key") == session), pair[0]))
         session = valid_session(latest.get("session_key"), strict=False)
+        if latest.get("tool") == "context_pack":
+            pack_id = latest.get("recall_id")
     with vault_lock(root):
         if not session:
             for entry in feedback_events(root):
@@ -341,7 +344,7 @@ def followup(root, row, agent, args, *, from_pack_history=False):
                         and now - LOOKBACK <= stamp(entry["created_at"]) <= now):
                     return []
         return record(root, [event(ident, "followup_get", "telemetry", "followup_get",
-                                   agent=agent, session_key=session or uuid4().hex, window=not session)])
+                                   agent=agent, session_key=session or uuid4().hex, window=not session, pack_id=pack_id)])
 
 
 def init_db(conn):

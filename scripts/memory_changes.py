@@ -10,7 +10,7 @@ import memory_feedback
 import memory_semantics
 import memory_security as security
 from memory_conflicts import DISMISSALS, conflict_target, dismissals, governing_rule, topic_metadata
-from memory_episodes import LEVELS, clean_content, digest, get_event, private_write, safe_path
+from memory_episodes import LEVELS, clean_content, digest, verify_local_ref, private_write, safe_path
 from memory_provenance import RootProvenance
 from memory_tombstones import LEDGER, check_tombstones, ledger_change, record_for
 from memory_trace import references
@@ -33,8 +33,9 @@ def recover(root):
             file=safe_path(root,rel)
             current = None
             if file.exists():
-                current = (file.read_bytes().decode("utf-8") if entry.get("operation") in {"renew", "web-edit"} or "resolution" in entry
-                           else file.read_text(encoding="utf-8"))
+                exact = (entry.get("operation") in {"renew", "web-edit"} or "resolution" in entry
+                         or ("web_edit" in entry and Path(rel).parent == Path("inbox/proposals")))
+                current = file.read_bytes().decode("utf-8") if exact else file.read_text(encoding="utf-8")
             if current not in (change['before'],change['after']):
                 raise ValueError('recovery conflict; review transaction '+path.stem)
         for rel,change in entry['files'].items():
@@ -77,11 +78,28 @@ def _flush_feedback(root, journal, record):
     private_write(journal, json.dumps(record, ensure_ascii=False, indent=2))
 
 
-def _apply_transaction(root, mcp, transaction_id, operation, changes, *, resolution=None, feedback=(), vectors=False):
+def _apply_transaction(root, mcp, transaction_id, operation, changes, *, resolution=None, feedback=(), vectors=False, web_edit=None):
     journal = safe_path(root, f"inbox/transactions/{transaction_id}.json")
     record = {"state": "prepared", "operation": operation, "files": changes}
+    def revision(text):
+        return digest(text) if text is not None else None
+
+    request = digest(json.dumps([operation, changes, resolution, web_edit], sort_keys=True))
+    if journal.exists():
+        existing = json.loads(journal.read_text(encoding="utf-8"))
+        if existing["state"] == "committed":
+            if existing.get("request_hash") != request:
+                raise ValueError("operation id conflict")
+            return existing["receipt"]
+        if existing["state"] != "rolled_back":
+            raise ValueError("recover pending operation first")
+    record.update(operation_id=transaction_id, request_hash=request,
+                  revisions={key: {"parent_revision": revision(value["before"]),
+                                   "revision": revision(value["after"])} for key, value in changes.items()})
     if resolution is not None:
         record["resolution"] = resolution
+    if web_edit is not None:
+        record["web_edit"] = web_edit
     if feedback:
         record["feedback_events"] = feedback
     private_write(journal, json.dumps(record, ensure_ascii=False, indent=2))
@@ -97,7 +115,9 @@ def _apply_transaction(root, mcp, transaction_id, operation, changes, *, resolut
         result = mcp._refresh_index()
         if vectors:
             mcp.embedding_index(update=True)
+        record["receipt"] = result
         record["state"] = "committed"
+        record["committed_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
         private_write(journal, json.dumps(record, ensure_ascii=False, indent=2))
     except Exception:
         recover(root)
@@ -283,7 +303,8 @@ def adjudicate(root, mcp, group, action, keep, reason):
     return {"ok": True, "action": action, "transaction": transaction}
 
 
-def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=False, expected_sha256=None):
+def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=False, expected_sha256=None,
+            edited_markdown=None, web_edit=None):
     """Apply one reviewed proposal. Caller serializes via vault_lock()."""
     raw = proposal.read_bytes()
     current = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
@@ -292,6 +313,14 @@ def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=Fal
         raise security.ApprovalError("REVISION_CONFLICT: proposal changed during review")
     if expected_sha256 is not None:
         security.check_revision(current, expected_sha256)
+    if edited_markdown is not None:
+        if (by != "web_ui" or web_edit is None or digest(raw) != web_edit["before_sha256"]
+                or digest(edited_markdown) != web_edit["after_sha256"]):
+            raise security.ApprovalError("REVISION_CONFLICT: proposal changed during web edit")
+        current = edited_markdown
+        meta, current_body = mcp.split_frontmatter(current)
+        if meta.get("id") != proposal.stem or meta.get("status") != "proposed":
+            raise security.ApprovalError("edited proposal identity or status mismatch")
     checked = security.scan_pending(meta, current_body)
     if security.is_auto(by):
         reasons = security.evaluate_auto_approve_policy(checked)
@@ -325,11 +354,7 @@ def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=Fal
         raise ValueError('merge needs at least two targets')
     project=meta.get('project','')
     for ref,expected in plan.get('evidence_hashes',{}).items():
-        event=get_event(root,mcp,project,ref,meta.get('proposed_by','codex'))
-        if event.get('access')!='allow' or event.get('content_hash')!=expected:
-            raise ValueError('evidence unavailable or changed')
-        if event.get("is_recall_echo"):
-            raise ValueError("RECALL_FEEDBACK_LOOP: non_independent_evidence")
+        verify_local_ref(root, mcp, project, ref, meta.get('proposed_by','codex'), expected)
     target=safe_path(root,(target_dir.relative_to(Path(root).resolve()) / proposal.name).as_posix())
     if target.exists():
         raise ValueError('approved target already exists')
@@ -406,7 +431,7 @@ def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=Fal
             approved.pop(field, None)
         approved.update(semantics)
         changes[destination]={'before':None,'after':mcp.markdown_with_frontmatter(approved,body)}
-    before = raw.decode("utf-8") if conflict_resolution else current
+    before = raw.decode("utf-8") if conflict_resolution or web_edit is not None else current
     changes[source]={'before':before,'after':None}
     resolution = dict(approved_by=by, approved_at=today, successor=successor_id) if conflict_resolution else None
     if operation == "retract":
@@ -421,7 +446,7 @@ def approve(root,mcp,proposal,meta,body,target_dir,by, *, override_tombstone=Fal
         feedback += memory_feedback.corrections(root, targets, operation, successor_id)
     if proposal.read_bytes() != raw:
         raise security.ApprovalError("REVISION_CONFLICT: proposal changed during approval")
-    result = _apply_transaction(root, mcp, meta['id'], operation, changes, resolution=resolution, feedback=feedback)
+    result = _apply_transaction(root, mcp, meta['id'], operation, changes, resolution=resolution, feedback=feedback, web_edit=web_edit)
     _refresh_obsidian(root, mcp, "approval")
     return {'approved':meta['id'],'from':source,'to':successor_path,'status':approved['status'],
             'operation':operation,'indexed_total':result['total'],'similar':[]}

@@ -5,6 +5,8 @@ from math import fsum, log, sqrt
 import re
 import unicodedata
 
+from memory_lexicon import authored
+
 
 FRONTMATTER = re.compile(r"\A\s*---[ \t]*\n(?=[\w-]+[ \t]*:).*?^---[ \t]*(?:\n|$)", re.M | re.S)
 HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
@@ -53,9 +55,10 @@ def compatible_projects(left, right):
     return not (a and b and a != b)
 
 
-def cleaned_text(text, title="", *, keep_refs=False):
+def cleaned_text(text, title="", *, keep_refs=False, ident=None):
     """Keep headings and prose that describe the subject, with link labels only."""
     text = FRONTMATTER.sub("", (text or "").replace("\r\n", "\n"), count=1)
+    text = authored(text, ident)
     lines, fence = [], None
     title = normalize(title).strip()
     for line in text.splitlines():
@@ -89,15 +92,11 @@ def cleaned_text(text, title="", *, keep_refs=False):
 def content_parts(item):
     title = str(item.get("title") or "")
     return (cleaned_text(title),
-            cleaned_text(item.get("body"), title) or cleaned_text(item.get("summary"), title))
+            cleaned_text(item.get("body"), title, ident=item.get("id")) or cleaned_text(item.get("summary"), title))
 
 
 def focus_terms(item, title, body):
-    authored = item.get("body") or ""
-    summary = re.search(r"^#{1,6}[ \t]+(?:Summary|摘要)[ \t]*\n", authored, re.M | re.I)
-    lead = (re.split(r"^#{1,6}[ \t]+(?:Detail|详情|Provenance|Review)[ \t]*$", authored[summary.end():],
-                     maxsplit=1, flags=re.M | re.I)[0] if summary
-            else item.get("summary") or body.split("\n", 1)[0])
+    lead = item.get("summary") or body.split("\n", 1)[0]
     return terms(title + "\n" + cleaned_text(lead)[:420] + "\n" +
                  cleaned_text(str(item.get("applies_when") or ""))[:300])
 

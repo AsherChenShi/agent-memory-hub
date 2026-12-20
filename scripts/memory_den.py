@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS den_claim_spans (
 CREATE TABLE IF NOT EXISTS den_card_claims (
   memory_id TEXT NOT NULL,
   claim_id TEXT NOT NULL REFERENCES memory_claims(claim_id) ON DELETE CASCADE,
+  card_revision TEXT,
   dirty_flag INTEGER DEFAULT 0,
   dirty_reason TEXT DEFAULT '',
   PRIMARY KEY(memory_id, claim_id)
@@ -191,6 +192,8 @@ def init_den_schema(conn):
         for statement in SCHEMA.split(";"):
             if statement.strip():
                 conn.execute(statement)
+        if "card_revision" not in {col[1] for col in conn.execute("PRAGMA table_info(den_card_claims)")}:
+            conn.execute("ALTER TABLE den_card_claims ADD COLUMN card_revision TEXT")
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         has_cards = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'memories'").fetchone()
         if 15 <= version < DEN_VERSION or (not has_cards and version < DEN_VERSION):
@@ -494,9 +497,9 @@ def _sync_project(conn, root, project):
         if name.endswith(".spans.jsonl"):
             if name in before and before[name][0] == fingerprint:
                 sid = before[name][1]["source_id"]
-                predecessor = conn.execute("SELECT supersedes_source_id FROM den_sources WHERE source_id = ?",
-                                           (sid,)).fetchone()
-                sources[name] = (sid, predecessor[0] if predecessor else None, None, None)
+                # The database drops dangling foreign keys. The manifest retains the original edge.
+                header = json.loads(next(line for line in raw.splitlines() if line.strip()))
+                sources[name] = (sid, header.get("supersedes_source_id"), None, None)
                 continue
             source, spans = load_manifest(path, project, raw.decode("utf-8"))
             sources[name] = (source["source_id"], source["supersedes_source_id"], source, spans)

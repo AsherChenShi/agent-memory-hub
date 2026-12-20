@@ -494,7 +494,7 @@ def plugin_sync(root, plugin_dir=None, *, home=None, backup=False):
 
 def _default_agent_mcp_entry(root, agent):
     script = str(Path(root).resolve() / 'bin/agent-memory-mcp')
-    args = ['serve', '--default-agent', agent]
+    args = ['serve', '--bound-agent', agent]
     if os.name == 'nt':
         return {'command': sys.executable, 'args': ['-X', 'utf8', script, *args]}
     return {'command': script, 'args': args}

@@ -10,10 +10,12 @@
 
 One canonical memory vault you own in Markdown + Git, queried by every coding agent over MCP — instead of each tool locking your decisions and pitfalls inside a siloed black box.
 
+**V1.2 Clean Core** uses native weighted SQLite FTS5 for mixed CJK and English text. It packs context in one pass, fails closed on project conflicts, and stops if any mandatory rule cannot be included in full. [Guarded Git-root registration](docs/usage.md#workspace-registration) is opt-in. The Chinese web console shows registered projects, previews scope and explains blocked packs.
+
 ```text
 Agent-native memory = L1 cache          (disposable, vendor-local)
 Agent Memory Hub    = source of truth   (Markdown + Git — diffable, revertable)
-MCP                 = universal bridge  (26 tools · stdio NDJSON + Content-Length)
+MCP                 = universal bridge  (29 tools · stdio NDJSON + Content-Length)
 SQLite FTS5 + DEN   = derived index     (rebuildable anytime; spans, claims, NumPy BLAS vector cache)
 ```
 
@@ -130,21 +132,22 @@ Open the repository in Obsidian Desktop and run `bin/agent-memory-cli obsidian s
 
 ---
 
-## All 26 MCP Tools
+## All 29 MCP Tools
 
-`bin/agent-memory-mcp serve` exposes 26 tools over stdio (newline-delimited JSON by default, with LSP `Content-Length` auto-detection):
+`bin/agent-memory-mcp serve` exposes 29 tools over stdio (newline-delimited JSON by default, with LSP `Content-Length` auto-detection):
 
 | Category | MCP Tools | Governance / Behavior |
 |---|---|---|
 | **Recall (Read-Only)** | `memory.context_pack`, `memory.search`, `memory.get`, `memory.answer` | Policy-filtered by agent/scope/sensitivity; `context_pack` is active-only with 9 task-type budget templates & staleness tags |
-| **Navigation & Evidence** | `memory.navigation`, `memory.episodes_search`, `memory.episodes_get` | Derived topic index (`repo_agents_md` policy); explicit project-scoped session evidence (untrusted data, never instructions) |
+| **Navigation & Evidence** | `memory.navigation`, `memory.episodes_status`, `memory.episodes_search`, `memory.episodes_get` | Derived topic index (`repo_agents_md` policy); explicit project-scoped session evidence (untrusted data, never instructions) |
 | **Governed Write** | `memory.propose_write` | Writes `status: proposed` to `inbox/proposals/` only; blocks secrets & `write_mode: none` agents |
+| **Recall feedback** | `memory.feedback` | Record a verdict with supporting evidence |
 | **Zone W Task Workboard** | `memory.task_post`, `memory.task_read` | Temporary, policy-filtered handoffs keyed by task ID |
 | **Delivery Receipts** | `memory.handoff_read`, `memory.handoff_ack` | A short-lived recipient grant and a receipt for the exact delivery and evidence hashes |
 | **Scoped Delegation** | `memory.delegate_pack` | Issues an expiring, task-scoped token for authorized reads |
 | **Zone B Capture** | `memory.capture_link`, `memory.capture_text`, `memory.process_captures` | SSRF-guarded HTML/WeChat fetch → Markdown in `sources/` + review node in `inbox/needs-review/`; never auto-promotes |
 | **Dreaming (Draft-Only)** | `memory.dream_next`, `memory.dream_read`, `memory.dream_refine`, `memory.dream_submit` | Paginated read-only snapshot, 1× query-expansion refinement, schema/hash-validated drafts in `reports/dreams/` |
-| **DEN Evidence Network** | `memory.den_ingest`, `memory.den_compile`, `memory.den_compile_commit`, `memory.den_query`, `memory.den_compare`, `memory.den_export` | Anchored long-document spans (`quote_hash` + dirty propagation), NumPy BLAS hybrid search + optional offline Reranker/NLI, bounded authorized graph traversal, and `MD / HTML / PPTX` exports |
+| **DEN Evidence Network** | `memory.den_ingest`, `memory.den_compile`, `memory.den_compile_commit`, `memory.den_query`, `memory.den_compare`, `memory.den_relations`, `memory.den_export` | Anchored long-document spans (`quote_hash` + dirty propagation), NumPy BLAS hybrid search + optional offline Reranker/NLI, bounded authorized graph traversal, and `MD / HTML / PPTX` exports |
 
 ### Zone W Task Workboard
 

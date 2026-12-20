@@ -34,6 +34,9 @@ import memory_feedback
 import memory_handoff
 import memory_obsidian
 import memory_overlay
+import memory_projection
+import memory_review_card
+import memory_security
 import memory_tiers
 import memory_workboard
 from memory_episodes import clean_content, digest, identifier, local_path, private_write, read_events, vault_lock
@@ -49,8 +52,10 @@ SESSION_REQUIRED = "launch the console from its local CLI session"
 LOG = logging.getLogger(__name__)
 ASSETS = {
     "/": ("index.html", "text/html"),
+    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
     "/styles.css": ("styles.css", "text/css"),
-    **{f"/{name}.js": (f"{name}.js", "text/javascript") for name in ("app", "graph", "studio")},
+    **{f"/{name}.js": (f"{name}.js", "text/javascript")
+       for name in ("app", "graph", "graph-space", "studio", "markdown", "review")},
 }
 WEB_ROOT = Path(__file__).resolve().parents[1] / "web"
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -74,6 +79,20 @@ def required_text(payload, key, limit=4000):
     if not isinstance(text, str) or not text.strip() or len(text) > limit:
         raise ValueError(f"{key} must be non-empty and at most {limit} characters")
     return text.strip()
+
+
+def simulation_scope(payload):
+    project = payload.get("project")
+    if project not in (None, "") and (
+            not isinstance(project, str) or len(project) > 128 or not project.isprintable()
+            or project != project.strip() or project in (".", "..") or "/" in project or "\\" in project):
+        raise ValueError("invalid project")
+    cwd = payload.get("cwd")
+    if cwd not in (None, "") and (
+            not isinstance(cwd, str) or len(cwd) > 1024 or not cwd.isprintable()
+            or cwd != cwd.strip() or not Path(cwd).is_absolute() or ".." in Path(cwd).parts):
+        raise ValueError("invalid cwd")
+    return project or None, cwd or None
 
 
 def expected_revision(payload, *keys):
@@ -167,7 +186,8 @@ class WebSnapshot:
             *root.glob("inbox/transactions/*.json"), *root.glob("logs/*.json"),
             *(root / name for name in ("logs/packs.ndjson", memory_feedback.LEGACY_LOG,
                                        memory_feedback.FEEDBACK_LOG, memory_feedback.RECALL_LOG,
-                                       "indexes/source-index.json", memory_conflicts.DISMISSALS, ".gitignore",
+                                       "indexes/source-index.json", "indexes/projects.local.json",
+                                       memory_conflicts.DISMISSALS, ".gitignore",
                                        *memory_obsidian.CONFIG_PROBES)),
             *(root / "obsidian" / name for name in memory_obsidian.VIEWS),
         )
@@ -350,6 +370,12 @@ class Console:
             inspected = memory_obsidian.inspect_note(self.root, self.mcp, self.approval_target, relative)
             if inspected.get("found"):
                 result.update(inspected)
+            if Path(relative).parent.as_posix() == "inbox/proposals" and result["status"] == "proposed":
+                meta = result["frontmatter"]
+                result["review"] = memory_review_card.note_review(meta, result["body"])
+                result["review"]["editable"] = not meta.get("retained_memory")
+            elif relative.startswith("wiki/"):
+                result["review"] = memory_review_card.note_review(result["frontmatter"], result["body"])
             return result
 
     def simulate(self, payload):
@@ -359,18 +385,17 @@ class Console:
         budget = payload.get("budget", 6000)
         if type(budget) is not int or not 1 <= budget <= 12000:
             raise ValueError("budget must be an integer from 1 to 12000")
+        project, cwd = simulation_scope(payload)
         args = Namespace(
-            agent=agent, task=required_text(payload, "task"), project=payload.get("project") or None,
-            task_id=payload.get("task_id") or None, cwd=None, budget=budget, delegation_sensitivity=None,
+            agent=agent, task=required_text(payload, "task"), project=project,
+            task_id=payload.get("task_id") or None, cwd=cwd, budget=budget, delegation_sensitivity=None,
         )
-        if args.project is not None:
-            identifier(args.project)
         if args.task_id is not None and not re.fullmatch(memory_workboard.TASK_ID_PATTERN, identifier(args.task_id)):
             raise ValueError("invalid task_id")
         cap = payload.get("delegation_sensitivity") or None
         if cap is not None and cap not in (*self.mcp.SENSITIVITY_ORDER,):
             raise ValueError("unknown delegation sensitivity")
-        with vault_lock(self.root):
+        with memory_projection.readonly(self.root):
             full = memory_obsidian.simulate_pack(self.mcp, args)
             args.delegation_sensitivity = cap
             delegated = memory_obsidian.simulate_pack(self.mcp, args) if cap else None
@@ -405,7 +430,7 @@ class Console:
             if item.get("kind") != expected_kind:
                 raise ValueError("incorrect Studio item kind")
             return item
-        if action not in ("approve", "batch-approve", "reject"):
+        if action not in ("approve", "batch-approve", "reject", "preview-edit", "edit", "edit-and-approve"):
             raise ValueError("unknown proposal action")
         with vault_lock(self.root):
             memory_changes.recover(self.root)
@@ -414,10 +439,88 @@ class Console:
             pending = self._pending(payload)
             if action == "approve":
                 return self._approve(pending)
+            if action in ("preview-edit", "edit", "edit-and-approve"):
+                return self._edit_proposal(payload, pending)
             path, meta, body, raw = pending
             reason = required_text(payload, "reason", 2000)
             verify_revision(path.read_bytes(), digest(raw))
             return memory_changes.reject(self.root, self.mcp, path, meta, body, reason)
+
+    def _edit_proposal(self, payload, pending):
+        self.mcp.require_agent_access(write=True)
+        action = payload["action"]
+        path, meta, body, raw = pending
+        edits = payload.get("draft")
+        required_fields = ("title", "type", "applies_when", "summary", "detail")
+        allowed_fields = (*required_fields, "project")
+        if not isinstance(edits, dict) or not set(required_fields).issubset(edits) or not set(edits).issubset(allowed_fields) or not all(
+                isinstance(edits[key], str) for key in edits):
+            raise ValueError("review edit requires title, type, applies_when, summary and detail")
+        fields = (*required_fields, "project") if "project" in edits else required_fields
+        baseline = memory_review_card.proposal_sections(meta, body)
+        baseline.update({key: str(meta.get(key) or "") for key in ("title", "type", "applies_when", "project")})
+        summary = clean_content(edits["summary"]).strip()
+        if any(memory_coauthor.sections(summary)):
+            raise ValueError("summary uses a reserved template heading")
+        detail = memory_review_card.clean_body(clean_content(edits["detail"]), baseline["title"], trim_footer=True)
+        detail = memory_review_card.clean_body(detail, edits["title"].strip(), trim_footer=True)
+        # A summary-only legacy proposal can be edited without duplicating its text.
+        if not detail and summary:
+            detail = summary
+        draft_payload = {**{key: edits[key] for key in ("title", "type", "applies_when")}, "body": detail}
+        if "project" in edits:
+            raw_project = edits["project"].strip()
+            if "/" in raw_project or "\\" in raw_project:
+                raw_project = Path(raw_project.rstrip("/\\")).name
+            draft_payload["project"] = raw_project
+            draft_payload["scope"] = "project" if raw_project else "global"
+        updated, rendered = memory_coauthor.prepare_proposal_update(
+            self.mcp, meta, memory_review_card.clean_body(body, baseline["title"], trim_footer=True),
+            draft_payload,
+            summary=summary,
+        )
+        memory_security.scan_pending(updated, rendered)
+        target = self.approval_target(None, updated["type"])
+        target_path = (target / path.name).relative_to(self.root).as_posix()
+        safe_note(self.root, target_path)
+        self.mcp._refresh_index()
+        with closing(self.mcp.connect_db()) as conn:
+            pool = list(memory_tiers.governance_pool(conn))
+            tier, reasons = memory_tiers.proposal_risk(conn, self.mcp, updated, rendered, pool)
+        normalized = {**updated, "summary": summary, "detail": detail}
+        fields_changed = [key for key in fields if baseline[key] != (normalized.get(key) or "")]
+        proposed = self.mcp.markdown_with_frontmatter(updated, rendered)
+        review = memory_review_card.note_review(updated, rendered)
+        revision = digest(raw)
+        confirmation = digest(json.dumps([revision, tier, reasons, target_path, digest(proposed)]))
+        result = {"id": meta["id"], "path": path.relative_to(self.root).as_posix(),
+                  "revision": revision, "tier": tier, "risk_reasons": reasons,
+                  "target_path": target_path, "title": updated["title"], "type": updated["type"],
+                  "applies_when": updated.get("applies_when"), "scope": updated["scope"],
+                  "project": updated.get("project"), "sensitivity": updated["sensitivity"],
+                  "risk_flags": updated.get("risk_flags", []),
+                  "review": review, "changed_fields": fields_changed, "confirmation": confirmation}
+        if action == "preview-edit":
+            return result
+        if action == "edit-and-approve" and (
+                payload.get("confirmed") is not True or payload.get("confirmation") != confirmation):
+            raise RequestError(409, "edited proposal requires confirmation of the current preview")
+        markdown = memory_coauthor.proposal_update_markdown(self.mcp, updated, rendered, raw)
+        audit = {"proposal_id": meta["id"], "actor": "web_ui", "at": self.mcp.now_iso(),
+                 "before_sha256": revision, "after_sha256": digest(markdown), "fields": fields_changed,
+                 "tier": tier, "target": target_path}
+        verify_revision(path.read_bytes(), revision)
+        if action == "edit-and-approve":
+            return {**result, "approval": memory_changes.approve(
+                self.root, self.mcp, path, meta, body, target, "web_ui",
+                edited_markdown=markdown, web_edit=audit,
+            )}
+        if markdown.encode("utf-8") != raw:
+            memory_changes._apply_transaction(
+                self.root, self.mcp, f"web-edit-{meta['id']}-{secrets.token_hex(8)}", "web-edit",
+                {result["path"]: {"before": raw.decode("utf-8"), "after": markdown}}, web_edit=audit,
+            )
+        return {**result, "revision": digest(markdown)}
 
     def _batch_approve(self, payload):
         entries = payload.get("entries")
@@ -971,7 +1074,13 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if url.path not in ASSETS:
             raise RequestError(404, "route not found")
         name, content_type = ASSETS[url.path]
-        body = (self.server.assets / name).read_bytes()
+        asset = self.server.assets / name
+        if name == "favicon.svg" and not asset.exists():
+            body = (b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+                    b'<rect width="32" height="32" rx="7" fill="#245953"/>'
+                    b'<path d="M7 24V8l9 10 9-10v16" stroke="white" stroke-width="3" fill="none"/></svg>')
+        else:
+            body = asset.read_bytes()
         self._headers(200, content_type + "; charset=utf-8", len(body))
         self.wfile.write(body)
 

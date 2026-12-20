@@ -32,8 +32,12 @@ class ObsidianTests(unittest.TestCase):
             (self.root / "policies/agent-permissions.yaml").read_text(encoding="utf-8")
         )
         repo = foundation.ROOT
-        for name in (".gitignore", "policies/agent-permissions.yaml", "agents/registry.md"):
+        for name in (".gitignore", "policies/agent-permissions.yaml"):
             self.write(name, (repo / name).read_text(encoding="utf-8"))
+        # Avoid the registry's historical authoring date aging the copied test fixture.
+        registry = (repo / "agents/registry.md").read_text(encoding="utf-8")
+        self.write("agents/registry.md", registry.replace(
+            "\nupdated_at:", f"\nlast_validated_at: {date.today().isoformat()}\nupdated_at:", 1))
 
     def write(self, name, content):
         path = self.root / name
@@ -106,17 +110,17 @@ class ObsidianTests(unittest.TestCase):
         self.install_cli()
         self.write("projects/ours/overview.md", "# Project overview")
         old = self.memory("legacy", "ours", "project", status="superseded", superseded_by="current")
-        current = self.memory("current", "ours", "project", title="Review process")
-        self.memory("hidden", "ours", "project", sensitivity="confidential", title="Review process")
-        self.memory("elsewhere", "other", "project", title="Review process")
+        current = self.memory("current", "ours", "project", title="Deployment checklist")
+        self.memory("hidden", "ours", "project", sensitivity="confidential", title="Deployment checklist")
+        self.memory("elsewhere", "other", "project", title="Deployment checklist")
         proposal = self.m.propose_write({
-            "title": "Review process", "project": "ours", "body": "Review process update.",
+            "title": "Deployment checklist", "project": "ours", "body": "Deployment checklist update.",
         })
         self.write("sources/web/src_example.md", self.m.markdown_with_frontmatter(
             {"id": "src_example", "status": "proposed", "type": "source"}, "Original evidence",
         ))
         self.write("inbox/needs-review/node_example.md", self.m.markdown_with_frontmatter(
-            {"id": "node_example", "title": "Review process evidence", "status": "proposed",
+            {"id": "node_example", "title": "Deployment checklist evidence", "status": "proposed",
              "type": "knowledge_node", "sensitivity": "project-public", "project": "ours"},
             "Pending evidence",
         ))
@@ -157,10 +161,10 @@ class ObsidianTests(unittest.TestCase):
         self.assertIn("## 日常维护", headings)
         self.assertIn("## 待审收件箱（B 区）", headings)
         ident = proposal["proposal_id"]
-        self.assertIn(f"[[inbox/proposals/{ident}|Review process]]", dashboard)
+        self.assertIn(f"[[inbox/proposals/{ident}|Deployment checklist]]", dashboard)
         self.assertIn(f"proposals approve {ident}", dashboard)
         self.assertIn(f'proposals reject {ident} --reason "..."', dashboard)
-        self.assertIn("[[inbox/needs-review/node_example|Review process evidence]]", dashboard)
+        self.assertIn("[[inbox/needs-review/node_example|Deployment checklist evidence]]", dashboard)
         matches = [line for line in dashboard.splitlines() if "相似正式记忆 ·" in line]
         self.assertEqual(2, len(matches))
         self.assertTrue(all("[[wiki/nodes/current|current]]" in line for line in matches))
@@ -168,8 +172,8 @@ class ObsidianTests(unittest.TestCase):
         self.assertIn("[[wiki/nodes/current|current]] — ", dashboard.split("## 超期记忆预警")[1])
         graph = (directory / "Lineage-Graph.md").read_text()
         self.assertIn("[[projects/ours/overview|ours]]", graph)
-        self.assertRegex(graph, r"\[\[wiki/nodes/legacy\|.*?\]\] — 覆盖演化 → \[\[wiki/nodes/current\|Review process\]\]")
-        self.assertIn("[[sources/web/src_example|src_example]] — 拆解切片 → [[inbox/needs-review/node_example|Review process evidence]]", graph)
+        self.assertRegex(graph, r"\[\[wiki/nodes/legacy\|.*?\]\] — 覆盖演化 → \[\[wiki/nodes/current\|Deployment checklist\]\]")
+        self.assertIn("[[sources/web/src_example|src_example]] — 拆解切片 → [[inbox/needs-review/node_example|Deployment checklist evidence]]", graph)
         for file, state, label, last_column in (
             ("Active-Memories.base", "active", "Active Canonical Memories", "note.updated_at"),
             ("Review-Inbox.base", "proposed", "Pending Review Queue", "note.created_at"),
@@ -635,10 +639,30 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual("2030-01-01T00:05:00Z", timeline[-1]["timestamp"])
         self.assertTrue(all(event["kind"] == "feedback" for event in timeline))
 
+    def test_review_snapshot_links_only_eligible_pending_peers(self):
+        self.install_cli()
+        metadata = {"type": "knowledge_node", "scope": "project", "project": "identity",
+                    "status": "proposed", "sensitivity": "local-private", "proposed_by": "codex"}
+        title = "IAM federation and workload identity"
+        body = "Identity provider federation and workload identity for service accounts."
+        for ident, extra in (("left", {}), ("right", {}), ("denied", {"agent_visibility": {"codex": False}}),
+                             ("history", {"status": "rejected"}), ("foreign", {"project": "website"})):
+            self.write(f"inbox/proposals/{ident}.md", self.m.markdown_with_frontmatter(
+                {**metadata, **extra, "id": ident, "title": title}, body))
+        self.write("wiki/nodes/private.md", self.m.markdown_with_frontmatter(
+            {**metadata, "id": "private", "title": title, "status": "active"}, body))
+        snapshot = self.command("obsidian", "data")
+        proposals = {entry["id"]: entry for entry in snapshot["proposals"]}
+        self.assertEqual(["right"], [peer["id"] for peer in proposals["left"]["similar_pending"]])
+        self.assertEqual(["left"], [peer["id"] for peer in proposals["right"]["similar_pending"]])
+        self.assertEqual(["private"], [peer["id"] for peer in proposals["left"]["similar"]])
+        self.assertEqual([], proposals["foreign"]["similar_pending"])
+        self.assertNotIn("history", proposals)
+
     def test_cli_data_uses_engine_policy_and_reports_reviews_and_lineage(self):
         self.install_cli()
         self.memory("private", sensitivity="local-private", title="本地私有记忆")
-        self.memory("public", title="Shared review process")
+        self.memory("public", title="Shared deployment checklist")
         self.memory("legacy", status="superseded", superseded_by="public")
         self.memory("restricted", "ours", "project", sensitivity="project-public",
                     agent_visibility={"codex": False}, updated_at="")
@@ -646,13 +670,13 @@ class ObsidianTests(unittest.TestCase):
             {"id": "raw_source", "title": "Raw source", "status": "active"}, "Zone B.",
         ))
         proposal = self.m.propose_write({
-            "type": "decision", "title": "Shared review process", "project": "ours",
-            "body": "Shared review process update.",
+            "type": "decision", "title": "Shared deployment checklist", "project": "ours",
+            "body": "Shared deployment checklist update.",
             "evidence_refs": ["raw_source", "sources/web/active.md", "memory:public",
                               "session:event", "../outside.md"],
         })
         capture = self.m.write_capture_source("text", {
-            "text": "Shared review process and supporting evidence.", "project": "ours",
+            "text": "Shared deployment checklist and supporting evidence.", "project": "ours",
         })
         snapshot = self.command("obsidian", "data")
         self.assertIsNotNone(datetime.fromisoformat(snapshot["generated_at"]).tzinfo)
@@ -692,12 +716,12 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(proposal["proposal_id"], entry["id"])
         self.assertEqual(proposal["path"], entry["path"])
         self.assertEqual("codex", entry["proposed_by"])
-        self.assertIn("Shared review process update.", entry["summary"])
+        self.assertIn("Shared deployment checklist update.", entry["summary"])
         self.assertEqual({"id": "public", "path": "wiki/nodes/public.md", "type": "pitfall",
-                          "title": "Shared review process"}, entry["similar"][0])
+                          "title": "Shared deployment checklist"}, entry["similar"][0])
         self.assertEqual([
             {"title": "Raw source", "path": "sources/web/active.md"},
-            {"title": "Shared review process", "path": "wiki/nodes/public.md"},
+            {"title": "Shared deployment checklist", "path": "wiki/nodes/public.md"},
             {"title": "session:event", "path": None},
             {"title": "../outside.md", "path": None},
         ], entry["evidence"])

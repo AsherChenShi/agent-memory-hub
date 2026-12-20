@@ -3,6 +3,7 @@ from contextlib import closing, redirect_stderr
 from datetime import date, timedelta
 from hashlib import sha256
 import io
+import os
 import json
 from pathlib import Path
 import subprocess
@@ -88,11 +89,19 @@ class MemoryConflictsTemporalTests(unittest.TestCase):
         for item in result["items"]:
             self.assertEqual("cache", item["topic_key"])
             self.assertEqual(list(self.item_ids(result) - {item["id"]}), item["conflict_with"])
-        pack = self.pack(agent="chatgpt")
+        with patch.dict(os.environ, AMH_V11="all"):
+            blocked = self.pack(agent="chatgpt")
+            self.assertEqual(["rule_unavailable"], blocked["rules_incomplete_reasons"])
+            self.assertNotIn("denied-", json.dumps(blocked))
+        with patch.dict(os.environ, AMH_V11="off"):
+            pack = self.pack(agent="chatgpt")
+            self.pack(agent="chatgpt", record_log=True)
         self.assertTrue({"first", "second"} <= set(pack["source_ids"]))
         warning = "  [CONFLICT: first vs second on topic 'cache' — 同级记忆冲突，请人工裁决]"
         self.assertIn(warning, pack["content"].splitlines())
         self.assertNotIn("denied-", json.dumps([result, pack]))
+        last = json.loads((self.root/"logs/packs.ndjson").read_text().splitlines()[-1])
+        self.assertEqual(1, last["conflict_warnings"])
 
     def test_proposal_conflicts_block_batch_and_governing_rules_force_l3(self):
         self.install_cli()

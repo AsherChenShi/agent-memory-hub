@@ -3,10 +3,10 @@ set -euo pipefail
 
 scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 destination=${1:-"$scripts/../dist"}
-version=${2:-v0.3.0}
+version=${2:-v$(cat "$scripts/../VERSION")}
 [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9.-]+)?$ ]] || exit 2
 mkdir -p -- "$destination"
-sed "s/^version=v0\.3\.0$/version=$version/" "$scripts/Install-Agent-Memory-Hub.command" >"$destination/Install-Agent-Memory-Hub.command"
+sed "s/^version=v[0-9].*$/version=$version/" "$scripts/Install-Agent-Memory-Hub.command" >"$destination/Install-Agent-Memory-Hub.command"
 chmod 0755 "$destination/Install-Agent-Memory-Hub.command"
 python3 - "$scripts/macos-install-readme.txt" "$destination" <<'PY'
 from pathlib import Path

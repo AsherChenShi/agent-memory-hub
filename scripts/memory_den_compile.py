@@ -227,6 +227,11 @@ def build_compiled(project, spans, sources, *, facts=None, cards=(), backend="of
         stamp = sources[span["source_id"]]["updated_at"]
         previous = rows["entities"].setdefault(eid, entity)
         previous["aliases_json"] = sorted(set(previous["aliases_json"]) | set(entity["aliases_json"]))
+        offsets = []
+        if "offset" in fact and span["text"].startswith(fact["statement"], fact["offset"]):
+            offsets.append(fact["offset"])
+        if cid in rows["claims"] and rows["claims"][cid]["statement"] == fact["statement"]:
+            offsets.extend(rows["claims"][cid]["compiler_meta_json"]["offsets"])
         rows["claims"][cid] = {
             "claim_id": cid, "topic_key": span["topic_key"] or predicate, "statement": fact["statement"],
             "verification_kind": "source_backed" if backend == "offline" else "model_inferred",
@@ -234,11 +239,10 @@ def build_compiled(project, spans, sources, *, facts=None, cards=(), backend="of
             "effective_from": sources[span["source_id"]]["effective_date"], "updated_at": stamp,
             "subject_entity_id": eid, "predicate_key": predicate, "object_json": den.json_text(fact["value"]),
             "polarity": fact["polarity"], "scope_condition": den.json_text(fact["scope"]) if fact["scope"] else "",
-            "compiler_meta_json": {"backend": backend, "visibility": sources[span["source_id"]]["visibility"]},
+            "compiler_meta_json": {"backend": backend, "visibility": sources[span["source_id"]]["visibility"],
+                                   "binding_version": 2, "offsets": sorted(set(offsets))},
         }
         rows["claim_spans"][cid, sid] = {"claim_id": cid, "span_id": sid, "quote_hash_at_compile": span["quote_hash"]}
-        for card in cards:
-            rows["card_claims"][card, cid] = {"memory_id": card, "claim_id": cid}
         rid = den.stable_id("rel", sid, "mentions", eid)
         if backend == "offline":
             rows["relations"][rid] = {"relation_id": rid, "src_kind": "span", "src_id": sid,
@@ -296,6 +300,15 @@ def compile_snapshot(mcp, *, project, snapshot_id, agent="codex", local=False, b
     nli_model = memory_nli.runtime(root) if nli is None else nli
     compiled = build_compiled(project, spans, sources, facts=facts, cards=data["cards"], backend=backend,
                               nli=nli_model)
+    # Only an exact, standalone statement in the approved card can be
+    # auto-linked. Paraphrases require an independent review.
+    for card, (relative, revision) in data["cards"].items():
+        text = local_path(root, relative).read_text(encoding="utf-8")
+        lines = {den.clean_text(s) for s in mcp.split_frontmatter(text)[1].splitlines()}
+        for claim in compiled["claims"]:
+            if den.clean_text(claim["statement"]) in lines:
+                compiled["card_claims"].append({"memory_id": card, "claim_id": claim["claim_id"],
+                                                "card_revision": revision})
     result = _seal({"snapshot_id": snapshot_id, "input_hash": prepared["hash"], "backend": backend,
                     "snapshot": compiled})
     with vault_lock(root), closing(mcp.connect_db()) as conn:
@@ -342,6 +355,13 @@ def commit_compile(mcp, *, project, snapshot_id, agent="codex", local=False, sna
             raise ValueError("DEN verified claim has no supporting quote")
         if any(binding["memory_id"] not in data["cards"] for binding in compiled["card_claims"]):
             raise PermissionError("DEN compiled card is outside the snapshot")
+        for binding in compiled["card_claims"]:
+            relative, revision = data["cards"][binding["memory_id"]]
+            text = local_path(root, relative).read_text(encoding="utf-8")
+            if (binding.get("card_revision") != revision or
+                    claims[binding["claim_id"]]["statement"] not in
+                    {den.clean_text(s) for s in mcp.split_frontmatter(text)[1].splitlines()}):
+                raise ValueError("DEN binding requires review")
         qualifier = ".private" if data["visibility"] == "local-private" else ""
         target = local_path(root, den.BASE / project / f"{snapshot_id}{qualifier}.compiled.json")
         body = den.json_text(compiled).encode()

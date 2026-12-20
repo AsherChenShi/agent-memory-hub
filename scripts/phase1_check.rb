@@ -107,20 +107,30 @@ check("antigravity, workbuddy and gemini_cli read project rules while gemini web
 end
 
 check("context-pack command is scoped and redacts private profile") do
+  # Unlogged packs still consult prior exposures. Exercise redaction even
+  # when repeated runs have demoted the profile from ordinary recall.
   result = run_json(
     BIN,
     "context-pack",
     "--task",
-    "Update Example Project architecture docs",
+    "Update Example Project architecture docs for User Profile",
     "--cwd",
     "/work/example-project",
     "--agent",
     "codex",
     "--budget-tokens",
-    "1000"
+    "6000",
+    "--include-demoted",
+    "--no-record-log"
   )
   content = result.fetch("content")
+  assert(result.fetch("project") == "example-project", "context pack resolved the wrong project")
   assert(content.include?("Project Rules"), "context pack missing project rules")
+  assert(result.fetch("source_ids").include?("profile_user"), "missing profile reference")
+  profile = result.fetch("items").find { |item| item.fetch("id") == "profile_user" }
+  assert(profile && profile.values_at("access", "render_kind") == %w[reference reference],
+         "profile must be rendered as a reference only")
+  assert(!content.include?("Name / handle:"), "context pack leaked private profile text")
   assert(content.include?("Reference available"), "context pack should reference local-private profile content")
   assert(!content.include?("recall-tests"), "context pack must not include eval test files")
   assert(!content.include?("policies/agent-permissions.yaml"), "context pack should not include raw policy YAML by default")

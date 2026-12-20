@@ -46,6 +46,7 @@ class LocalReranker:
         else:
             venv_python = base / DEFAULT_VENV_PYTHON
             self.python = str(venv_python) if venv_python.is_file() else sys.executable
+        self.root = base
         self.scorer = scorer
         self._lock = Lock()
         self._future = None
@@ -55,6 +56,9 @@ class LocalReranker:
         self._retry_at = 0
 
     def available(self):
+        from memory_inference_policy import client_only
+        if client_only(self.root):
+            return False
         return self.scorer is not None or bool(
             time.monotonic() >= self._retry_at and self.model and (self.model / "tokenizer.json").is_file()
             and ((self.model / "model.onnx").is_file()
